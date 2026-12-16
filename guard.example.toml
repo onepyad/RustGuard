@@ -1,0 +1,16 @@
+# observe | enforce | cleanup
+firewall = "observe"
+database = "guard.sqlite3"
+poll_secs = 2
+retention_secs = 604800
+trusted = []
+
+# All omitted protocols are disabled. Only RDP has an event collector.
+[protocols.rdp]
+enabled = true
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+
+[protocols.openssh]
+enabled = false

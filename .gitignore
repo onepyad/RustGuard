@@ -1,0 +1,5 @@
+/target/
+/guard.toml
+*.sqlite3
+*.sqlite3-*
+*.last-error.txt

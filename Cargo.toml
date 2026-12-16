@@ -1,0 +1,32 @@
+[package]
+name = "guard-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+default-run = "guard-core"
+
+[[bin]]
+name = "RustGuard"
+path = "src/desktop/main.rs"
+
+[dependencies]
+clap = {version="4.5",features=["derive"]}
+serde_json = "1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+toml = "0.9"
+roxmltree = "0.21"
+anyhow = "1"
+time = { version = "0.3", features = ["parsing"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = "0.8"
+windows-sys = { version = "0.61", features = ["Win32_UI_Controls","Win32_UI_HiDpi","Win32_UI_WindowsAndMessaging","Win32_UI_Input_KeyboardAndMouse","Win32_System_LibraryLoader","Win32_Graphics_Gdi","Win32_UI_Shell","Win32_System_Pipes","Win32_System_IO","Win32_Storage_FileSystem","Win32_Security","Win32_Security_Authorization","Win32_System_EventLog", "Win32_Foundation"] }
+windows = {version="0.62", features=["Win32_NetworkManagement_WindowsFirewall","Win32_Foundation","Win32_System_Com","Win32_System_Ole","Win32_System_Variant"]}
+
+
+
+
+
+[build-dependencies]
+embed-manifest = "1.4"

@@ -1,0 +1,142 @@
+use std::net::IpAddr;
+use std::str::FromStr;
+
+/// Treat IPv4 and its IPv4-mapped IPv6 representation as one source.
+pub fn normalize(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V4(_) => ip,
+    }
+}
+
+/// A host or CIDR range. Native IPv6 ranges never match IPv4 sources.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Network {
+    base: IpAddr,
+    prefix: u8,
+}
+
+impl Network {
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        match (self.base, normalize(ip)) {
+            (IpAddr::V4(a), IpAddr::V4(b)) => {
+                (u32::from(a) ^ u32::from(b)).leading_zeros() >= u32::from(self.prefix)
+            }
+            (IpAddr::V6(a), IpAddr::V6(b)) => {
+                (u128::from(a) ^ u128::from(b)).leading_zeros() >= u32::from(self.prefix)
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.base)?;
+        if self.prefix != if self.base.is_ipv4() { 32 } else { 128 } {
+            write!(f, "/{}", self.prefix)?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for Network {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let (host, bits) = match value.split_once('/') {
+            Some((host, bits)) => (host, Some(bits)),
+            None => (value, None),
+        };
+        let ip = host.parse::<IpAddr>().map_err(|_| "invalid IP address")?;
+        let width = if ip.is_ipv4() { 32 } else { 128 };
+        let mut prefix = match bits {
+            None => width,
+            Some(s) if s.bytes().all(|b| b.is_ascii_digit()) => {
+                s.parse::<u8>().map_err(|_| "invalid prefix length")?
+            }
+            _ => return Err("invalid prefix length"),
+        };
+        if prefix > width {
+            return Err("prefix exceeds address width");
+        }
+        let addr = normalize(ip);
+        if ip.is_ipv6() && addr.is_ipv4() {
+            prefix = prefix
+                .checked_sub(96)
+                .ok_or("mapped prefix shorter than /96")?;
+        }
+        // Clear host bits so equivalent ranges compare equal, including /0.
+        let base = match addr {
+            IpAddr::V4(v4) => {
+                let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V4((u32::from(v4) & mask).into())
+            }
+            IpAddr::V6(v6) => {
+                let mask = u128::MAX.checked_shl(128 - u32::from(prefix)).unwrap_or(0);
+                IpAddr::V6((u128::from(v6) & mask).into())
+            }
+        };
+        Ok(Self { base, prefix })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(input: &str) -> Network {
+        input.parse().unwrap()
+    }
+
+    fn ip(input: &str) -> IpAddr {
+        input.parse().unwrap()
+    }
+
+    #[test]
+    fn zero_prefixes_keep_families_separate() {
+        assert!(net("0.0.0.0/0").contains(ip("255.255.255.255")));
+        assert!(!net("0.0.0.0/0").contains(ip("::1")));
+        assert!(net("::/0").contains(ip("ffff::1")));
+        assert!(!net("::/0").contains(ip("::ffff:192.0.2.1")));
+    }
+
+    #[test]
+    fn hosts_and_subnet_boundaries() {
+        assert_eq!(net("::1"), net("::1/128"));
+        assert!(!net("::1").contains(ip("::")));
+        assert_eq!(net("192.0.2.1"), net("192.0.2.1/32"));
+        assert!(!net("192.0.2.1").contains(ip("192.0.2.2")));
+        let range = net("2001:db8::3/127");
+        assert!(range.contains(ip("2001:db8::2")));
+        assert!(!range.contains(ip("2001:db8::4")));
+    }
+
+    #[test]
+    fn mapped_sources_and_ranges() {
+        let range = net("::ffff:192.0.2.33/120");
+        assert_eq!(range, net("192.0.2.0/24"));
+        assert!(range.contains(ip("192.0.2.255")));
+        assert!(range.contains(ip("::ffff:192.0.2.255")));
+        assert!(!range.contains(ip("192.0.3.0")));
+        assert_eq!(net("::ffff:192.0.2.33"), net("192.0.2.33"));
+        assert_eq!(net("::ffff:0:0/96"), net("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn invalid_ranges() {
+        for value in [
+            "",
+            "192.0.2.256",
+            "192.0.2.1/33",
+            "::/129",
+            "::/256",
+            "::/",
+            "::/+8",
+            "::/1/1",
+            "::ffff:0:0/95",
+        ] {
+            assert!(value.parse::<Network>().is_err(), "{value}");
+        }
+    }
+}
