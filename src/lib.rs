@@ -52,6 +52,26 @@ impl Engine {
         }
     }
 
+    /// Replay a previously decided ban without applying a new threshold or extending it.
+    pub fn restore_ban(&mut self, ip: IpAddr, until: u64) {
+        let ip = normalize(ip);
+        self.clear(ip);
+        if until > self.now && !self.trusted.iter().any(|net| net.contains(ip)) {
+            self.releases.insert((until, ip));
+            self.blocked.insert(ip);
+        }
+    }
+
+    /// Apply a rule without disturbing other counters or existing bans.
+    pub fn configure(&mut self, p: Protocol, rule: Option<Rule>) {
+        self.attempts.retain(|(_, module), _| *module != p);
+        self.next.retain(|(_, (_, module))| *module != p);
+        match rule {
+            Some(r) => self.policy.enable(p, r),
+            None => self.policy.disable(p),
+        }
+    }
+
     /// Replace the combined configuration and runtime exemptions.
     pub fn set_trusted(&mut self, trusted: Vec<Network>) {
         self.trusted = trusted;
@@ -60,8 +80,9 @@ impl Engine {
     /// Clear a single address and its pending counters.
     pub fn clear(&mut self, ip: IpAddr) {
         let ip = normalize(ip);
-        self.blocked.remove(&ip);
-        self.releases.retain(|&(_, addr)| addr != ip);
+        if self.blocked.remove(&ip) {
+            self.releases.retain(|&(_, addr)| addr != ip);
+        }
         for module in Protocol::ALL {
             let k = (ip, module);
             if let Some(q) = self.attempts.remove(&k)

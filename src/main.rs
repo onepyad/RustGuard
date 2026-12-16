@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use guard_core::{Decision, Engine, Network, Policy, Protocol, Rule};
 use std::path::Path;
 mod cli;
+mod collectors;
 mod config;
 #[cfg(windows)]
 mod control;
@@ -10,6 +11,7 @@ mod events;
 mod firewall;
 mod ipc;
 mod lists;
+mod log_web;
 mod request;
 #[cfg(windows)]
 mod service;
@@ -30,6 +32,7 @@ struct Monitor {
 }
 
 impl Monitor {
+    #[cfg(test)]
     fn baseline(db: &mut Store, latest: u64) -> Result<()> {
         match db.cursor()? {
             None => db.checkpoint(latest)?,
@@ -47,8 +50,13 @@ impl Monitor {
         trusted.extend(db.lists(now)?.allow);
         let mut engine = Engine::new(cfg.policy, trusted);
         let mut last = 0;
-        for (at, ip, proto) in db.history(since)? {
+        for (at, ip, proto, until) in db.recover(since)? {
             last = last.max(at.min(now));
+            if let Some(deadline) = until {
+                engine.advance(last).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                engine.restore_ban(ip, deadline);
+                continue;
+            }
             engine
                 .failure(last, proto, ip)
                 .map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -62,14 +70,26 @@ impl Monitor {
     }
 
     fn process(&mut self, ev: events::Event, now: u64) -> Result<Option<Decision>> {
-        if self.db.cursor()?.is_some_and(|id| ev.record <= id) {
+        self.receive(Protocol::Rdp, ev, now)
+    }
+    fn receive(
+        &mut self,
+        protocol: Protocol,
+        ev: events::Event,
+        now: u64,
+    ) -> Result<Option<Decision>> {
+        if self
+            .db
+            .cursor_for(protocol)?
+            .is_some_and(|id| ev.record <= id)
+        {
             return Ok(None);
         }
         let Some(ip) = ev
             .ip
             .filter(|_| ev.at >= now.saturating_sub(self.retention))
         else {
-            self.db.checkpoint(ev.record)?;
+            self.db.checkpoint_for(protocol, ev.record)?;
             return Ok(None);
         };
         let at = self.last.max(ev.at.min(now));
@@ -78,10 +98,10 @@ impl Monitor {
         self.last = at;
         let decision = self
             .engine
-            .failure(at, Protocol::Rdp, ip)
+            .failure(at, protocol, ip)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         anyhow::ensure!(
-            self.db.record(ev.record, at, ip, Protocol::Rdp, decision)?,
+            self.db.record(ev.record, at, ip, protocol, decision)?,
             "concurrent observer on same database"
         );
         Ok(Some(decision))

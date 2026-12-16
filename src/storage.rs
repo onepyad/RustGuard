@@ -1,12 +1,13 @@
-//! Journal for a single source delivering strictly increasing record numbers.
+//! Durable per-protocol cursors and atomic failure journal.
 use crate::Protocol;
 use rusqlite::{Connection, Error, Result, TransactionBehavior, params, types::Type};
 use std::{net::IpAddr, path::Path};
 
 pub struct Store(pub(crate) Connection);
+type Recovered = (u64, IpAddr, Protocol, Option<u64>);
 
 // Persist stable names independently of enum order and Debug output.
-fn label(protocol: Protocol) -> &'static str {
+pub fn label(protocol: Protocol) -> &'static str {
     match protocol {
         Protocol::Rdp => "rdp",
         Protocol::Ftp => "ftp",
@@ -48,25 +49,45 @@ impl Store {
              ) STRICT;
 
              INSERT OR IGNORE INTO checkpoint(id) VALUES(1);
+             CREATE TABLE IF NOT EXISTS sources(
+                protocol TEXT PRIMARY KEY, source TEXT NOT NULL DEFAULT '', pos INTEGER,
+                header TEXT, CHECK(pos IS NULL OR pos>=0)
+             ) STRICT;
+             INSERT OR IGNORE INTO sources(protocol,source,pos) SELECT 'rdp','event',last_record FROM checkpoint WHERE id=1;
+             CREATE TABLE IF NOT EXISTS overrides(
+                protocol TEXT PRIMARY KEY, settings TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS counter_reset(protocol TEXT PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
+             CREATE TRIGGER IF NOT EXISTS forget_module_reset AFTER DELETE ON failures
+             BEGIN DELETE FROM counter_reset WHERE protocol=OLD.protocol AND through_seq=OLD.seq; END;
+             UPDATE checkpoint SET last_record=NULL;
              COMMIT;",
         )?;
         Ok(Self(db))
     }
 
     pub fn cursor(&self) -> Result<Option<u64>> {
-        self.0
-            .query_row("SELECT last_record FROM checkpoint WHERE id=1", [], |row| {
-                row.get(0)
-            })
+        self.cursor_for(Protocol::Rdp)
     }
-
-    /// Also supports an explicit reset after log rotation.
-    pub fn checkpoint(&mut self, record: u64) -> Result<()> {
-        self.0
-            .execute("UPDATE checkpoint SET last_record=?1 WHERE id=1", [record])?;
+    pub fn cursor_for(&self, p: Protocol) -> Result<Option<u64>> {
+        self.0.query_row(
+            "SELECT (SELECT pos FROM sources WHERE protocol=?1)",
+            [label(p)],
+            |r| r.get(0),
+        )
+    }
+    pub fn checkpoint_for(&self, p: Protocol, pos: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO sources(protocol,pos) VALUES(?1,?2)
+        ON CONFLICT(protocol) DO UPDATE SET pos=excluded.pos",
+            params![label(p), pos],
+        )?;
         Ok(())
     }
-
+    #[cfg(test)]
+    pub fn checkpoint(&self, record: u64) -> Result<()> {
+        self.checkpoint_for(Protocol::Rdp, record)
+    }
     #[cfg(test)]
     fn append(&mut self, record: u64, at: u64, ip: IpAddr, protocol: Protocol) -> Result<bool> {
         self.record(record, at, ip, protocol, crate::Decision::Counted(1))
@@ -93,9 +114,10 @@ impl Store {
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE checkpoint SET last_record=?1 WHERE id=1 AND
-             (last_record IS NULL OR last_record < ?1)",
-            [record],
+            "INSERT INTO sources(protocol,pos) VALUES(?1,?2)
+             ON CONFLICT(protocol) DO UPDATE SET pos=excluded.pos
+             WHERE sources.pos IS NULL OR sources.pos<excluded.pos",
+            params![label(protocol), record],
         )?;
         if changed == 0 {
             return Ok(false);
@@ -108,9 +130,19 @@ impl Store {
         Ok(true)
     }
 
+    #[cfg(test)]
     pub fn history(&self, since: u64) -> Result<Vec<(u64, IpAddr, Protocol)>> {
+        Ok(self
+            .recover(since)?
+            .into_iter()
+            .map(|(at, ip, p, _)| (at, ip, p))
+            .collect())
+    }
+
+    pub fn recover(&self, since: u64) -> Result<Vec<Recovered>> {
         let mut stmt = self.0.prepare(
-            "SELECT at, ip, protocol FROM failures WHERE at >= ?1 AND NOT EXISTS (SELECT 1 FROM reset_log r WHERE r.ip=failures.ip AND r.through_seq>=failures.seq) AND decision IN ('counted','would_block') ORDER BY seq",
+            "SELECT at, ip, protocol, until_at FROM failures WHERE at >= ?1
+              AND (decision='would_block' OR NOT EXISTS (SELECT 1 FROM counter_reset c WHERE c.protocol=failures.protocol AND c.through_seq>=failures.seq)) AND NOT EXISTS (SELECT 1 FROM reset_log r WHERE r.ip=failures.ip AND r.through_seq>=failures.seq) AND decision IN ('counted','would_block') ORDER BY seq",
         )?;
         stmt.query_map([since], |row| {
             let ip = row
@@ -124,7 +156,7 @@ impl Store {
                 .ok_or_else(|| {
                     Error::FromSqlConversionFailure(2, Type::Text, "unknown protocol".into())
                 })?;
-            Ok((row.get(0)?, ip, protocol))
+            Ok((row.get(0)?, ip, protocol, row.get(3)?))
         })?
         .collect()
     }

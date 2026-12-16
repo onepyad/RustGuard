@@ -1,6 +1,8 @@
 //! Local Security log adapter. Network logons (type 3) are ambiguous and
 //! require separate correlation before they can be classified as RDP.
-use std::net::IpAddr;
+use guard_core::Protocol;
+use regex::Regex;
+use std::{net::IpAddr, sync::LazyLock};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Event {
@@ -10,6 +12,14 @@ pub struct Event {
 }
 
 pub fn parse(xml: &str) -> Result<Event, String> {
+    parse_inner(Protocol::Rdp, xml, false)
+}
+
+pub fn parse_module(p: Protocol, xml: &str) -> Result<Event, String> {
+    parse_inner(p, xml, true)
+}
+
+fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
     let root = doc.root_element();
     let system = root
@@ -46,20 +56,64 @@ pub fn parse(xml: &str) -> Result<Event, String> {
         .and_then(|n| n.text())
         .map(str::trim)
     };
-    let ip = if value("EventID") == Some("4625") && field("LogonType") == Some("10") {
-        field("IpAddress").and_then(|v| v.parse().ok())
-    } else {
+    let (channel, _) = source(p)?;
+    let provider = system
+        .children()
+        .find(|n| n.has_tag_name("Provider"))
+        .and_then(|n| n.attribute("Name"))
+        .unwrap_or("");
+    let id = value("EventID").unwrap_or("");
+    let mut parts = data
+        .into_iter()
+        .flat_map(|d| d.children())
+        .filter(|n| n.has_tag_name("Data"))
+        .map(|n| n.text().unwrap_or("").trim());
+    let ip = if (strict || value("Channel").is_some()) && value("Channel") != Some(channel) {
         None
+    } else {
+        match p {
+            Protocol::Rdp
+                if id == "4625"
+                    && (provider == "Microsoft-Windows-Security-Auditing"
+                        || (!strict && provider.is_empty()))
+                    && field("LogonType") == Some("10") =>
+            {
+                field("IpAddress").and_then(|v| v.parse().ok())
+            }
+            Protocol::OpenSsh if id == "4" && provider == "OpenSSH" => {
+                parts.find_map(|s| log_failure(p, s))
+            }
+            Protocol::MsSql
+                if id == "18456"
+                    && (provider == "MSSQLSERVER" || provider.starts_with("MSSQL$")) =>
+            {
+                field("ClientIP")
+                    .and_then(|s| s.parse().ok())
+                    .or_else(|| parts.next_back().and_then(sql_client))
+            }
+            Protocol::MsVpn if id == "20271" && provider == "RemoteAccess" => field("ClientIP")
+                .or_else(|| field("IpAddress"))
+                .or_else(|| field("RemoteAddress"))
+                .or_else(|| parts.nth(1))
+                .and_then(|v| v.parse().ok()),
+            Protocol::MySql
+                if matches!(id, "0" | "100" | "1045" | "10926")
+                    && provider.to_ascii_lowercase().starts_with("mysql") =>
+            {
+                parts.find_map(|s| log_failure(p, s))
+            }
+            _ => None,
+        }
     };
     Ok(Event { record, at, ip })
 }
 
 #[cfg(windows)]
-pub use win::poll;
+pub use win::{poll, poll_module};
 
 #[cfg(windows)]
 mod win {
-    use super::{Event, parse};
+    use super::{Event, Protocol, parse_module, source};
     use std::io::Error;
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS},
@@ -112,17 +166,27 @@ mod win {
     /// None selects only the most recent failed logon for initial cursor setup.
     /// Some selects subsequent failed logons in ascending record order.
     pub fn poll(after: Option<u64>, limit: usize) -> Result<Vec<Event>, String> {
+        poll_module(Protocol::Rdp, after, limit)
+    }
+
+    pub fn poll_module(
+        p: Protocol,
+        after: Option<u64>,
+        limit: usize,
+    ) -> Result<Vec<Event>, String> {
+        let (channel, selector) = source(p)?;
+        let path: Vec<u16> = channel.encode_utf16().chain([0]).collect();
         if limit == 0 {
             return Ok(Vec::new());
         }
         let (xpath, direction, max) = match after {
             None => (
-                "*[System[EventID=4625]]".to_owned(),
+                format!("*[System[{selector}]]"),
                 EvtQueryReverseDirection,
                 1,
             ),
             Some(id) => (
-                format!("*[System[EventID=4625 and EventRecordID > {id}]]"),
+                format!("*[System[({selector}) and EventRecordID > {id}]]"),
                 EvtQueryForwardDirection,
                 limit,
             ),
@@ -132,13 +196,13 @@ mod win {
         let raw = unsafe {
             EvtQuery(
                 0,
-                windows_sys::w!("Security"),
+                path.as_ptr(),
                 query.as_ptr(),
                 EvtQueryChannelPath | direction,
             )
         };
         if raw == 0 {
-            return Err(format!("Security EvtQuery: {}", Error::last_os_error()));
+            return Err(format!("{channel} EvtQuery: {}", Error::last_os_error()));
         }
         let handle = Handle(raw);
         let mut output = Vec::new();
@@ -151,12 +215,12 @@ mod win {
                 if err.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
                     break;
                 }
-                return Err(format!("Security EvtNext: {err}"));
+                return Err(format!("{channel} EvtNext: {err}"));
             }
             if returned != 1 || record == 0 {
                 return Err("EvtNext returned no handle".into());
             }
-            output.push(parse(&render(&Handle(record))?)?);
+            output.push(parse_module(p, &render(&Handle(record))?)?);
         }
         Ok(output)
     }
@@ -200,5 +264,171 @@ mod tests {
             );
         }
         assert!(parse("<Event/>").is_err());
+    }
+}
+
+fn source(p: Protocol) -> Result<(&'static str, &'static str), String> {
+    Ok(match p {
+        Protocol::Rdp => ("Security", "EventID=4625"),
+        Protocol::MsSql => ("Application", "EventID=18456"),
+        Protocol::MySql => (
+            "Application",
+            "EventID=0 or EventID=100 or EventID=1045 or EventID=10926",
+        ),
+        Protocol::MsVpn => ("System", "EventID=20271"),
+        Protocol::OpenSsh => ("OpenSSH/Operational", "EventID=4"),
+        _ => return Err(format!("Unsupported event channel: {p:?}")),
+    })
+}
+
+fn sql_client(s: &str) -> Option<IpAddr> {
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\[(?:CLIENT|КЛИЕНТ):\s*([0-9a-f:.]+)\]\s*$").unwrap());
+    RE.captures(s)?[1].parse().ok()
+}
+
+pub fn log_failure(p: Protocol, line: &str) -> Option<IpAddr> {
+    static SSH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:Failed (?:password|publickey|keyboard-interactive(?:/pam)?) for .+|Invalid user .+) from ([0-9a-fA-F:.]+) port [0-9]+(?: ssh2)?(?: \[preauth\])?\s*$").unwrap()
+    });
+    static MYSQL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"Access denied for user '.+'@'([0-9A-Fa-f:.]+)' \(using password: (?:YES|NO)\)")
+            .unwrap()
+    });
+    static SIP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"RemoteAddress="IPV[46]/(?:UDP|TCP|TLS|WS|WSS)/([0-9a-fA-F:.]+)/[0-9]+""#)
+            .unwrap()
+    });
+    match p {
+        Protocol::MySql => MYSQL.captures(line)?[1].parse().ok(),
+        Protocol::MsSql
+            if line.contains("Login failed for user")
+                || line.contains("Ошибка входа пользователя") =>
+        {
+            sql_client(line)
+        }
+        Protocol::OpenSsh => SSH.captures(line)?[1].parse().ok(),
+        Protocol::Sip
+            if [
+                "InvalidPassword",
+                "InvalidAccountID",
+                "ChallengeResponseFailed",
+            ]
+            .iter()
+            .any(|e| line.contains(&format!("SecurityEvent=\"{e}\"")))
+                && (line.contains("Service=\"PJSIP\"") || line.contains("Service=\"SIP\"")) =>
+        {
+            SIP.captures(line)?[1].parse().ok()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod sources {
+    use super::*;
+    use Protocol::*;
+    #[test]
+    fn text_sources() {
+        for (p, msg) in [
+            (
+                OpenSsh,
+                "sshd: Failed password for invalid user guest from 192.0.2.1 port 41000 ssh2",
+            ),
+            (OpenSsh, "sshd: Invalid user test from 192.0.2.1 port 3000"),
+            (
+                MsSql,
+                "Logon Login failed for user 'foo'. [CLIENT: 192.0.2.1]",
+            ),
+            (
+                MySql,
+                "Access denied for user 'foo'@'192.0.2.1' (using password: YES)",
+            ),
+            (
+                Sip,
+                r#"SecurityEvent="InvalidPassword",Service="PJSIP",RemoteAddress="IPV4/UDP/192.0.2.1/5060""#,
+            ),
+        ] {
+            assert_eq!(log_failure(p, msg), Some("192.0.2.1".parse().unwrap()));
+            assert_eq!(log_failure(p, &msg.replace("192.0.2.1", "unknown")), None);
+            assert_eq!(
+                log_failure(p, "Accepted password for test from 192.0.2.1 port 345 ssh2"),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn xml_sources() {
+        for (p, id, provider, body) in [
+            (
+                OpenSsh,
+                4,
+                "OpenSSH",
+                "<Data Name='payload'>Invalid user test from 2001:db8::1 port 3045</Data>",
+            ),
+            (
+                MsSql,
+                18456,
+                "MSSQL$DB",
+                "<Data>foo</Data><Data>[CLIENT: 2001:db8::1]</Data>",
+            ),
+            (
+                MsVpn,
+                20271,
+                "RemoteAccess",
+                "<Data>example</Data><Data>2001:db8::1</Data><Data>reason</Data>",
+            ),
+            (
+                MySql,
+                100,
+                "MySQL80",
+                "<Data>Access denied for user 'foo'@'2001:db8::1' (using password: NO)</Data>",
+            ),
+            (
+                Rdp,
+                4625,
+                "Microsoft-Windows-Security-Auditing",
+                "<Data Name='LogonType'>10</Data><Data Name='IpAddress'>2001:db8::1</Data>",
+            ),
+        ] {
+            let channel = source(p).unwrap().0;
+            let xml = format!(
+                "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='{provider}'/><Channel>{channel}</Channel><EventID>{id}</EventID><EventRecordID>1</EventRecordID></System><EventData>{body}</EventData></Event>"
+            );
+            assert_eq!(
+                parse_module(p, &xml).unwrap().ip,
+                Some("2001:db8::1".parse().unwrap())
+            );
+            assert_eq!(
+                parse_module(p, &xml.replace(provider, "OTHER")).unwrap().ip,
+                None
+            );
+            assert_eq!(
+                parse_module(p, &xml.replace("<Channel>", "<Channel>other-"))
+                    .unwrap()
+                    .ip,
+                None
+            );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+#[ignore = "Read-only check of the local Windows log API, no event contents emitted"]
+fn probe_windows_channels() {
+    for p in [
+        Protocol::Rdp,
+        Protocol::MsSql,
+        Protocol::MySql,
+        Protocol::MsVpn,
+        Protocol::OpenSsh,
+    ] {
+        let result = poll_module(p, None, 1).and_then(|v| {
+            let pos = v.first().map_or(0, |e| e.record);
+            poll_module(p, Some(pos), 1).map(|_| ())
+        });
+        println!("{p:?}: {result:?}");
     }
 }

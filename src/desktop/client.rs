@@ -48,11 +48,26 @@ impl Client {
                 let result = (|| -> Result<Snapshot> {
                     // Automatic refresh always uses Status. Never replay a
                     // mutation, including after an ambiguous IPC timeout.
-                    if action != Request::Status {
-                        request(&action)?;
+
+                    let outcome = if action != Request::Status {
+                        Some(request(&action))
+                    } else {
+                        None
+                    };
+                    let mut status = request(&Request::Status).context("Service status")?;
+                    if status.is_object() {
+                        match outcome {
+                            Some(Err(e)) => {
+                                status["command_error"] = Value::String(format!("{e:#}"))
+                            }
+                            Some(Ok(_)) if matches!(action, Request::Configure { .. }) => {
+                                status["saved"] = Value::Bool(true)
+                            }
+                            _ => {}
+                        }
                     }
                     Ok(Snapshot {
-                        status: request(&Request::Status).context("Service status")?,
+                        status,
                         blocked: request(&Request::Blocked).context("Blocked addresses")?,
                         lists: request(&Request::Lists).context("Address lists")?,
                         history: request(&Request::History { limit: 250 }).context("Event log")?,

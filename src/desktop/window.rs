@@ -288,9 +288,14 @@ impl App {
                 Some("cleanup") => "Очистка",
                 _ => "Неизвестно",
             };
+            let saved = if s.status["saved"] == true {
+                "Настройки сохранены"
+            } else {
+                "Служба подключена"
+            };
             let errors = s.status["firewall_errors"].as_array().map_or(0, Vec::len);
             format!(
-                "Служба подключена     |     {mode}     |     Адресов по правилам: {}     |     Ошибки Firewall: {errors}",
+                "{saved}     |     {mode}     |     Адресов по правилам: {}     |     Ошибки Firewall: {errors}",
                 s.status["desired_count"]
             )
         } else {
@@ -320,7 +325,11 @@ impl App {
                 .filter(|a| a.len() == 13);
             let enabled = std::array::from_fn(|i| {
                 modules
-                    .and_then(|m| m[i]["enabled"].as_bool())
+                    .and_then(|m| {
+                        m[i]["running"]
+                            .as_bool()
+                            .or_else(|| m[i]["enabled"].as_bool())
+                    })
                     .unwrap_or(false)
             });
             sidebar::draw(
@@ -330,6 +339,7 @@ impl App {
                 self.px(235),
                 self.scale,
                 &enabled,
+                &std::array::from_fn(|i| modules.is_some_and(|m| m[i]["error"].is_string())),
                 modules.is_some(),
                 self.selected,
             );
@@ -341,31 +351,26 @@ impl App {
         unsafe {
             InvalidateRect(self.hwnd, null(), 0);
         }
-        let title = sidebar::LABELS[i];
-        let detail = match &self.snap {
-            None => "Нет связи со службой. Состояние неизвестно.".to_string(),
-            Some(s) => {
-                let m = &s.status["protocols"][i];
-                if m["available"] == true {
-                    format!(
-                        "Windows Security · 4625 · LogonType 10\n\nМониторинг: {}\nПорог: {}\nОкно: {} с\nБлокировка: {} с\n\nПараметры задаются в TOML службы.",
-                        if m["enabled"] == true {
-                            "включён"
-                        } else {
-                            "отключён"
-                        },
-                        m["threshold"],
-                        m["window"],
-                        m["duration"]
-                    )
-                } else if m["available"] == false {
-                    "Модуль отключён. Сборщик этого протокола пока не реализован.".into()
-                } else {
-                    "Обновите службу для получения статуса протоколов.".into()
-                }
-            }
+        let Some(s) = self.snap.as_ref() else {
+            info(
+                self.hwnd,
+                "Настройки доступны при подключении к GuardObserver.",
+            );
+            return;
         };
-        info(self.hwnd, &format!("{title}\n\n{detail}"));
+        let module = &s.status["protocols"][i];
+        if !module["revision"].is_u64() {
+            info(self.hwnd, "Обновите службу GuardObserver.");
+            return;
+        }
+        if let Some(q) = super::settings::edit(self.hwnd, i, module)
+            && !self.client.send(q)
+        {
+            info(
+                self.hwnd,
+                "Команда не отправлена. Проверьте соединение со службой.",
+            );
+        }
     }
     fn change(&self, add: bool) -> anyhow::Result<Request> {
         let allow = self.tab == Tab::Allow;
@@ -570,6 +575,9 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if let Some(response) = a.client.poll() {
                         match response {
                             Ok(s) => {
+                                if let Some(message)=s.status["command_error"].as_str(){
+                                    info(h,&format!("Ошибка команды. Проверьте текущее состояние.\n\n{message}"));
+                                }
                                 a.snap = Some(s);
                                 a.error.clear();
                             }

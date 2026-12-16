@@ -67,6 +67,7 @@ pub fn draw(
     width: i32,
     scale: f32,
     enabled: &[bool; 13],
+    errors: &[bool; 13],
     connected: bool,
     selected: Option<usize>,
 ) {
@@ -136,12 +137,20 @@ pub fn draw(
             indicator(dc, x + px(154), y + px(center), scale, on);
             let status = if !connected {
                 "Unknown"
+            } else if errors[index] {
+                "Error"
             } else if on {
                 "Enabled"
             } else {
                 "Disabled"
             };
-            text(dc, x + px(164), top, 0xff8000, status);
+            text(
+                dc,
+                x + px(164),
+                top,
+                if errors[index] { 0x2222bc } else { 0xff8000 },
+                status,
+            );
         }
         RestoreDC(dc, saved);
         DeleteObject(normal);

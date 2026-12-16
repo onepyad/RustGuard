@@ -5,12 +5,91 @@ poll_secs = 2
 retention_secs = 604800
 trusted = []
 
-# All omitted protocols are disabled. Only RDP has an event collector.
+# Defaults for new databases. Desktop overrides are stored in SQLite.
+# Only RDP is enabled in this example. Adjust file paths before enabling.
 [protocols.rdp]
 enabled = true
 threshold = 3
 window_secs = 300
 ban_secs = 3600
 
+[protocols.ftp]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\inetpub\logs\LogFiles\FTPSVC1\u_ex{yyMMdd}.log'
+
+[protocols.http]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\inetpub\logs\LogFiles\W3SVC1\u_ex{yyMMdd}.log'
+
+[protocols.imap]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\Logs\dovecot.log'
+
+[protocols.pop3]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\Logs\dovecot.log'
+
+[protocols.smtp]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\Logs\postfix.log'
+
+[protocols.mysql]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+
+[protocols.mssql]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+
+[protocols.sip]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\Logs\asterisk-security.log'
+
 [protocols.openssh]
 enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+
+[protocols.webforms]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\Logs\application-auth.log'
+pattern = '^FAIL (?P<ip>\S+)$'
+
+[protocols.rdwebaccess]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600
+path = 'C:\inetpub\logs\LogFiles\W3SVC2\u_ex{yyMMdd}.log'
+
+[protocols.msvpn]
+enabled = false
+threshold = 3
+window_secs = 300
+ban_secs = 3600

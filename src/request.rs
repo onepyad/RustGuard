@@ -4,6 +4,16 @@ use std::net::IpAddr;
 #[serde(deny_unknown_fields)]
 pub enum Request {
     Status,
+    Configure {
+        index: usize,
+        enabled: bool,
+        threshold: u32,
+        window: u64,
+        duration: u64,
+        path: Option<String>,
+        pattern: Option<String>,
+        revision: u64,
+    },
     Lists,
     Blocked,
     Sync,

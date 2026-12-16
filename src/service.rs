@@ -93,21 +93,11 @@ fn clock() -> Result<u64> {
 }
 
 fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
-    let cfg = load(path)?;
-    anyhow::ensure!(
-        cfg.firewall == config::Mode::Cleanup || cfg.policy.rule(Protocol::Rdp).is_some(),
-        "RDP collector disabled"
-    );
+    let mut cfg = load(path)?;
     let interval = Duration::from_secs(cfg.poll_secs);
-    let mut db = Store::open(&path.with_file_name(&cfg.database))?;
+    let db = Store::open(&path.with_file_name(&cfg.database))?;
+    cfg.overlays(&db)?;
     let cleanup = cfg.firewall == config::Mode::Cleanup;
-    if !cleanup {
-        let latest = events::poll(None, 1)
-            .map_err(anyhow::Error::msg)?
-            .first()
-            .map_or(0, |e| e.record);
-        Monitor::baseline(&mut db, latest)?;
-    }
     let mut server = ipc::Server::new()?;
     let mut control = control::Control::new(&cfg)?;
     let mut m = Monitor::restore(db, cfg, clock()?)?;
@@ -119,35 +109,17 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
 
         let rescan = now >= maintenance;
         if rescan {
-            if !cleanup {
-                let latest = events::poll(None, 1)
-                    .map_err(anyhow::Error::msg)?
-                    .first()
-                    .map_or(0, |e| e.record);
-                Monitor::baseline(&mut m.db, latest)?;
-            }
             m.db.prune(now.saturating_sub(m.retention))?;
             maintenance = now.saturating_add(60);
         }
-        let batch = if cleanup {
-            Vec::new()
-        } else {
-            events::poll(m.db.cursor()?, 256).map_err(anyhow::Error::msg)?
-        };
-        let full = batch.len() == 256;
-        for ev in batch {
-            if rx.try_recv().is_ok() {
-                return Ok(());
-            }
-            let record = ev.record;
-            if let Some(decision) = m.process(ev, now)? {
-                println!("record={record} observation={decision:?}");
-            }
-        }
+        let full = !cleanup && control.sources.poll(&mut m, now, rescan)?;
         if !full {
             m.idle(now)?;
         }
         if full {
+            if rx.try_recv().is_ok() {
+                return Ok(());
+            }
             first |= rescan;
             server.pump(|q| match q {
                 cli::Request::Status | cli::Request::History { .. } | cli::Request::Lists => {
@@ -161,7 +133,14 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
         first = false;
         let start = std::time::Instant::now();
         loop {
-            server.pump(|q| control.handle(&mut m, clock()?, q))?;
+            let mut configured = false;
+            server.pump(|q| {
+                configured = matches!(q, cli::Request::Configure { .. });
+                control.handle(&mut m, clock()?, q)
+            })?;
+            if configured {
+                break;
+            }
             let Some(left) = interval.checked_sub(start.elapsed()) else {
                 break;
             };

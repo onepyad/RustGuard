@@ -11,7 +11,7 @@ use std::{collections::BTreeSet, net::IpAddr};
 
 pub struct Control {
     mode: Mode,
-    protocols: Value,
+    pub sources: crate::collectors::Sources,
     trusted: Vec<Network>,
     firewall: Option<WindowsFirewall>,
     reconciler: Reconciler,
@@ -28,12 +28,7 @@ impl Control {
         };
         Ok(Self {
             mode: cfg.firewall,
-            protocols: Value::Array(guard_core::Protocol::ALL.into_iter().map(|p|{
-              let rule=cfg.policy.rule(p);
-              let available=p==guard_core::Protocol::Rdp;
-              json!({"module":format!("{p:?}"),"available":available,"enabled":available && rule.is_some() && cfg.firewall!=Mode::Cleanup,
-              "threshold":rule.map(|r|r.threshold()),"window":rule.map(|r|r.window_secs()),"duration":rule.map(|r|r.ban_secs())})
-            }).collect()),
+            sources: crate::collectors::Sources::new(cfg)?,
             trusted: cfg.trusted.clone(),
             firewall,
             reconciler: Reconciler::default(),
@@ -77,9 +72,33 @@ impl Control {
 
     pub fn handle(&mut self, m: &mut Monitor, now: u64, q: Request) -> Result<Value> {
         match q {
+            Request::Configure {
+                index,
+                enabled,
+                threshold,
+                window,
+                duration,
+                path,
+                pattern,
+                revision,
+            } => {
+                return self.sources.configure(
+                    m,
+                    index,
+                    crate::config::Settings {
+                        enabled,
+                        threshold,
+                        window,
+                        duration,
+                        path,
+                        pattern,
+                        revision,
+                    },
+                );
+            }
             Request::Status => {
                 return Ok(
-                    json!({"mode":self.mode,"protocols":self.protocols,"cursor":m.db.cursor()?,"desired_count":self.desired.len(),"firewall_errors":self.errors}),
+                    json!({"mode":self.mode,"protocols":self.sources.status(),"cursor":m.db.cursor()?,"desired_count":self.desired.len(),"firewall_errors":self.errors}),
                 );
             }
             Request::Blocked => {
@@ -205,6 +224,58 @@ mod tests {
                 .len(),
             3
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use crate::{Store, ipc::pipe};
+    #[test]
+    fn configuration_pipe_roundtrip() -> Result<()> {
+        let name = format!(r"\\.\pipe\rustguard-config-{}", std::process::id());
+        let mut server = pipe::Server::bind(&name, "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)")?;
+        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut monitor = Monitor::restore(
+            Store::open(std::path::Path::new(":memory:"))?,
+            cfg.clone(),
+            10,
+        )?;
+        let mut c = Control::new(&cfg)?;
+        let t = std::thread::spawn(move || -> Result<()> {
+            for i in 0..13 {
+                let q = Request::Configure {
+                    index: i,
+                    enabled: true,
+                    threshold: 4,
+                    window: 300,
+                    duration: 600,
+                    path: Some(format!(r"C:\Logs\sample-{i}.log")),
+                    pattern: Some(r"^FAIL (?P<ip>\S+)$".into()),
+                    revision: 0,
+                };
+                assert_eq!(pipe::call(&name, &q)?["revision"], 1);
+                if i == 0 {
+                    assert!(pipe::call(&name, &q).is_err());
+                }
+            }
+            let status = pipe::call(&name, &Request::Status)?;
+            for i in 0..13 {
+                assert_eq!(status["protocols"][i]["threshold"], 4);
+                assert_eq!(status["protocols"][i]["revision"], 1);
+            }
+            Ok(())
+        });
+        while !t.is_finished() {
+            server.pump(|q| c.handle(&mut monitor, 10, q))?;
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
+        t.join().unwrap()?;
+        cfg.overlays(&monitor.db)?;
+        for p in guard_core::Protocol::ALL {
+            assert_eq!(cfg.policy.rule(p).unwrap().threshold(), 4);
+        }
         Ok(())
     }
 }

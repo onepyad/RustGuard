@@ -9,6 +9,8 @@ mod ipc;
 #[path = "../request.rs"]
 mod request;
 #[cfg(windows)]
+mod settings;
+#[cfg(windows)]
 mod sidebar;
 #[cfg(windows)]
 mod table;
