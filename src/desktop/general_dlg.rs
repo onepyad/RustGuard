@@ -2,7 +2,9 @@ use super::{client::Snapshot, dpi, duration, service_dlg};
 use crate::request::Request;
 use std::{
     cell::RefCell,
+    os::windows::process::CommandExt,
     path::{Path, PathBuf},
+    process::Command,
     ptr::{null, null_mut},
 };
 use windows_sys::{
@@ -27,6 +29,8 @@ use windows_sys::{
 const PREFS_SUBKEY: &str = r"Software\RustGuard";
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "RustGuard";
+const AUTOSTART_TASK_NAME: &str = "RustGuardTray";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const ID_POLL: i32 = 301;
 const ID_RETENTION: i32 = 302;
@@ -165,7 +169,38 @@ pub(crate) fn format_autostart_command(exe: &Path) -> String {
     format!("\"{}\" --tray", exe.display())
 }
 
-pub fn is_autostart_enabled() -> bool {
+fn run_schtasks(args: &[&str]) -> std::io::Result<std::process::Output> {
+    Command::new("schtasks.exe")
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+fn has_autostart_task() -> bool {
+    run_schtasks(&["/Query", "/TN", AUTOSTART_TASK_NAME])
+        .is_ok_and(|o| o.status.success())
+}
+
+fn remove_legacy_run_entry() {
+    let subkey_w = wide(RUN_SUBKEY);
+    let value_w = wide(RUN_VALUE_NAME);
+    let mut key: HKEY = null_mut();
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            subkey_w.as_ptr(),
+            0,
+            KEY_SET_VALUE,
+            &mut key,
+        ) == ERROR_SUCCESS
+        {
+            let _ = RegDeleteValueW(key, value_w.as_ptr());
+            RegCloseKey(key);
+        }
+    }
+}
+
+fn has_legacy_run_entry() -> bool {
     let subkey_w = wide(RUN_SUBKEY);
     let value_w = wide(RUN_VALUE_NAME);
     let mut key: HKEY = null_mut();
@@ -195,60 +230,43 @@ pub fn is_autostart_enabled() -> bool {
     }
 }
 
+pub fn is_autostart_enabled() -> bool {
+    has_autostart_task() || has_legacy_run_entry()
+}
+
 pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
-    let subkey_w = wide(RUN_SUBKEY);
-    let value_w = wide(RUN_VALUE_NAME);
-    let mut key: HKEY = null_mut();
-    unsafe {
-        let open_res = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            subkey_w.as_ptr(),
-            0,
-            null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_SET_VALUE,
-            null(),
-            &mut key,
-            null_mut(),
-        );
-        if open_res != ERROR_SUCCESS {
-            return Err(format!(
-                "Не удалось открыть раздел автозапуска в реестре (код {open_res})."
-            ));
-        }
-        let res = if enable {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("Не удалось определить путь к RustGuard.exe: {e}"));
-            match exe {
-                Ok(path) => {
-                    let cmd_w = wide(&format_autostart_command(&path));
-                    let bytes = (cmd_w.len() * std::mem::size_of::<u16>()) as u32;
-                    let code = RegSetValueExW(
-                        key,
-                        value_w.as_ptr(),
-                        0,
-                        REG_SZ,
-                        cmd_w.as_ptr().cast(),
-                        bytes,
-                    );
-                    if code == ERROR_SUCCESS {
-                        Ok(())
-                    } else {
-                        Err(format!("Не удалось записать автозапуск (код {code})."))
-                    }
-                }
-                Err(e) => Err(e),
-            }
+    remove_legacy_run_entry();
+    if enable {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Не удалось определить путь к RustGuard.exe: {e}"))?;
+        let tr = format_autostart_command(&exe);
+        let out = run_schtasks(&[
+            "/Create",
+            "/TN",
+            AUTOSTART_TASK_NAME,
+            "/TR",
+            &tr,
+            "/SC",
+            "ONLOGON",
+            "/RL",
+            "HIGHEST",
+            "/F",
+        ])
+        .map_err(|e| format!("Не удалось запустить Планировщик заданий (schtasks): {e}"))?;
+        if out.status.success() {
+            Ok(())
         } else {
-            let code = RegDeleteValueW(key, value_w.as_ptr());
-            if code == ERROR_SUCCESS || code == ERROR_FILE_NOT_FOUND {
-                Ok(())
-            } else {
-                Err(format!("Не удалось удалить автозапуск (код {code})."))
+            Err("Не удалось создать задачу автозапуска с наивысшими правами. Запустите RustGuard от имени администратора.".to_owned())
+        }
+    } else {
+        if has_autostart_task() {
+            let out = run_schtasks(&["/Delete", "/TN", AUTOSTART_TASK_NAME, "/F"])
+                .map_err(|e| format!("Не удалось удалить задачу автозапуска: {e}"))?;
+            if !out.status.success() {
+                return Err("Не удалось удалить задачу автозапуска из Планировщика заданий. Запустите RustGuard от имени администратора.".to_owned());
             }
-        };
-        RegCloseKey(key);
-        res
+        }
+        Ok(())
     }
 }
 
@@ -566,7 +584,7 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_CHK_AUTOSTART,
             w!("BUTTON"),
-            "Запускать RustGuard при входе в Windows",
+            "Запускать RustGuard при входе в Windows (в трее, с наивысшими правами без UAC)",
             18,
             252,
             484,
@@ -717,7 +735,8 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 };
 
                 let autostart = SendDlgItemMessageW(h, ID_CHK_AUTOSTART, BM_GETCHECK, 0, 0) == 1;
-                if autostart != c.initial_autostart
+                let needs_migrate = autostart && !has_autostart_task();
+                if (autostart != c.initial_autostart || needs_migrate)
                     && let Err(err) = set_autostart_enabled(autostart)
                 {
                     MessageBoxW(

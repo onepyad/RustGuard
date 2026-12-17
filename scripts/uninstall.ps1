@@ -34,6 +34,9 @@ if ($existingSvc) {
 
 Get-Process -Name "RustGuard" -ErrorAction SilentlyContinue | Stop-Process -Force
 
+schtasks.exe /Delete /TN "RustGuardTray" /F 2>$null | Out-Null
+Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "RustGuard" -ErrorAction SilentlyContinue
+
 $startMenuDir = Join-Path $env:ProgramData "Microsoft\Windows\Start Menu\Programs\RustGuard"
 if (Test-Path -LiteralPath $startMenuDir) {
     Remove-Item -LiteralPath $startMenuDir -Recurse -Force
