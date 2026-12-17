@@ -1,4 +1,4 @@
-﻿<#
+<#
 .SYNOPSIS
     Онлайн-установщик RustGuard из GitHub Releases (Windows 7 / Server 2008 R2 — Windows 11 / Server 2025).
 .DESCRIPTION
