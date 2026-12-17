@@ -887,15 +887,11 @@ impl App {
                 mv(id, x, 8, width, 28);
             }
             mv(30, left - 235, 9, 235, 26);
-            for (id, x, width) in [
-                (10, 10, 115),
-                (11, 126, 133),
-                (12, 260, 140),
-                (13, 401, 96),
-                (14, 498, 120),
-            ] {
+            for (id, x, width) in [(10, 10, 120), (13, 131, 105), (14, 237, 124)] {
                 mv(id, x, 45, width, 28);
             }
+            ShowWindow(self.child(11), SW_HIDE);
+            ShowWindow(self.child(12), SW_HIDE);
             self.table.resize(p(10), p(75), p(left - 10), p(h - 153));
             mv(31, 10, h - 68, left - 468, 27);
             mv(32, left - 452, h - 68, 68, 27);

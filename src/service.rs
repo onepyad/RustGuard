@@ -844,7 +844,10 @@ fn run(
 
         let rescan = now >= maintenance;
         if rescan {
-            m.db.prune(now.saturating_sub(m.retention))?;
+            let keep = m
+                .retention
+                .saturating_add(control.sources.config.max_window_secs());
+            m.db.prune(now.saturating_sub(keep))?;
             maintenance = now.saturating_add(60);
         }
         let full = !control.is_cleanup() && control.sources.poll(&mut m, now, rescan)?;

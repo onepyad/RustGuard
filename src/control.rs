@@ -1036,6 +1036,14 @@ impl Control {
                     "invalid duration"
                 );
                 m.db.change(allow, add, &value, seconds.map(|s| now.saturating_add(s)))?;
+                if !allow
+                    && !add
+                    && let Ok(ip) = value.trim().parse::<IpAddr>()
+                {
+                    let _ = m
+                        .db
+                        .record_unblock(now, guard_core::normalize(ip), None, "unblocked");
+                }
                 self.log_debug(&format!(
                     "ipc_mutation action=change list={} op={} value={value} seconds={seconds:?}",
                     if allow { "allow" } else { "deny" },
@@ -1044,6 +1052,7 @@ impl Control {
             }
             Request::Unblock { ip } => {
                 let ip = guard_core::normalize(ip);
+                let proto = m.engine.ban_details().get(&ip).and_then(|info| info.protocol);
                 let tx = m.db.0.transaction()?;
                 tx.execute(
                     "DELETE FROM address_lists WHERE allow=0 AND address=?1",
@@ -1052,6 +1061,7 @@ impl Control {
                 tx.execute("INSERT OR REPLACE INTO reset_log(ip,through_seq) SELECT ip,MAX(seq) FROM failures WHERE ip=?1 GROUP BY ip",[ip.to_string()])?;
                 tx.commit()?;
                 m.engine.clear(ip);
+                let _ = m.db.record_unblock(now, ip, proto, "unblocked");
                 self.log_debug(&format!("ipc_mutation action=unblock ip={ip}"));
             }
             Request::Sync => {
@@ -1109,6 +1119,14 @@ impl Control {
                 }));
             }
             Request::UnblockAll => {
+                let unblocked_ips: Vec<(IpAddr, Option<Protocol>)> = self
+                    .desired
+                    .iter()
+                    .map(|&ip| {
+                        let proto = m.engine.ban_details().get(&ip).and_then(|i| i.protocol);
+                        (ip, proto)
+                    })
+                    .collect();
                 let tx = m.db.0.transaction()?;
                 let cleared_deny = tx.execute("DELETE FROM address_lists WHERE allow=0", [])?;
                 tx.execute(
@@ -1117,6 +1135,9 @@ impl Control {
                 )?;
                 tx.commit()?;
                 m.engine.clear_all();
+                for (ip, proto) in unblocked_ips {
+                    let _ = m.db.record_unblock(now, ip, proto, "unblocked");
+                }
                 self.update(m, now, true)?;
                 ensure!(
                     self.errors.is_empty(),
@@ -1724,9 +1745,9 @@ mod tests {
         assert_eq!(m.retention, 86_400);
         assert_eq!(m.db.get_general_overrides()?, (Some(7), Some(86_400)));
 
-        // ClearHistory wipes failures and resets protocol stats.
+        // ClearHistory wipes failures (4 auth events + 3 unblock events) and resets protocol stats.
         let cleared = c.handle(&mut m, 109, Request::ClearHistory)?;
-        assert_eq!(cleared["cleared"], 4);
+        assert_eq!(cleared["cleared"], 7);
         let st_after = c.handle(&mut m, 109, Request::Status)?;
         assert_eq!(st_after["history_total"], 0);
         assert_eq!(st_after["protocols"][0]["events_seen"], 0);
@@ -1739,7 +1760,7 @@ mod tests {
         assert!(audit_text.contains("import_list list=deny added=2 invalid=50"));
         assert!(audit_text.contains("unblock_all cleared_deny=2"));
         assert!(audit_text.contains("update_general poll_secs=7 retention_secs=86400"));
-        assert!(audit_text.contains("clear_history cleared=4"));
+        assert!(audit_text.contains("clear_history cleared=7"));
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())

@@ -274,10 +274,7 @@ impl Sources {
         cfg.overridden.insert(p);
         let mut raised_retention = false;
         if setting.enabled {
-            let needed = setting
-                .window
-                .checked_add(setting.duration)
-                .context("duration overflow")?;
+            let needed = setting.window.max(setting.duration);
             if needed > cfg.retention_secs {
                 ensure!(needed <= i64::MAX as u64, "duration overflow");
                 cfg.retention_secs = needed;

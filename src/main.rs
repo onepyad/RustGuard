@@ -125,9 +125,20 @@ impl Monitor {
 
     fn idle(&mut self, now: u64) -> Result<()> {
         self.last = self.last.max(now);
+        let expired: Vec<(std::net::IpAddr, Option<Protocol>)> = self
+            .engine
+            .ban_details()
+            .iter()
+            .filter(|(_, info)| info.until <= self.last)
+            .map(|(&ip, info)| (ip, info.protocol))
+            .collect();
         self.engine
             .advance(self.last)
-            .map_err(|e| anyhow::anyhow!("{e:?}"))
+            .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        for (ip, proto) in expired {
+            let _ = self.db.record_unblock(self.last, ip, proto, "expired");
+        }
+        Ok(())
     }
 }
 

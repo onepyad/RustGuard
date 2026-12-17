@@ -397,6 +397,15 @@ fn valid_filename(name: &str) -> bool {
 }
 
 impl Config {
+    pub fn max_window_secs(&self) -> u64 {
+        self.modules
+            .values()
+            .filter(|s| s.enabled)
+            .map(|s| s.window)
+            .max()
+            .unwrap_or(0)
+    }
+
     pub fn rebuild(&mut self) -> Result<(), String> {
         let mut policy = Policy::default();
         let (mut window, mut ban) = (0u64, 0u64);
@@ -411,11 +420,12 @@ impl Config {
                 ban = ban.max(s.duration);
             }
         }
+        window.checked_add(ban).ok_or("duration overflow")?;
         if self.retention_secs == 0
             || self.retention_secs > i64::MAX as u64
-            || self.retention_secs < window.checked_add(ban).ok_or("duration overflow")?
+            || self.retention_secs < window.max(ban)
         {
-            return Err("retention_secs must cover the largest window plus ban duration".into());
+            return Err("Срок хранения журнала должен быть не меньше срока блокировки и окна.".into());
         }
         self.central.validate()?;
         self.policy = policy;
@@ -551,7 +561,7 @@ mod tests {
     #[test]
     fn rejects_invalid_settings() {
         for (from, to) in [
-            ("604800", "3899"),
+            ("604800", "3599"),
             ("threshold = 3", "threshold = 0"),
             ("poll_secs = 2", "poll_secs = 61"),
             ("poll_secs = 2", "poll_secs = 0"),
@@ -623,7 +633,7 @@ mod tests {
         assert_eq!(cfg.retention_secs, orig_ret);
 
         // Valid poll_secs + invalid retention_secs must not partially mutate poll_secs
-        assert!(cfg.apply_general_overrides(Some(10), Some(3899)).is_err());
+        assert!(cfg.apply_general_overrides(Some(10), Some(3599)).is_err());
         assert!(cfg.apply_general_overrides(Some(10), Some(0)).is_err());
         assert!(cfg.apply_general_overrides(Some(10), Some(u64::MAX)).is_err());
         assert_eq!(cfg.poll_secs, orig_poll);

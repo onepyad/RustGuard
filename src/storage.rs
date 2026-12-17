@@ -306,7 +306,9 @@ impl Store {
     pub fn protocol_stats(&self) -> Result<BTreeMap<Protocol, ProtocolStat>> {
         let mut stmt = self.0.prepare(
             "SELECT protocol, COUNT(*), SUM(CASE WHEN decision='would_block' THEN 1 ELSE 0 END), MAX(at)
-             FROM failures GROUP BY protocol",
+             FROM failures
+             WHERE decision NOT IN ('unblocked','expired')
+             GROUP BY protocol",
         )?;
         let mut out = BTreeMap::new();
         let rows = stmt.query_map([], |r| {
@@ -398,6 +400,23 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(true)
+    }
+
+    /// Records an unblock or ban-expiration event in the history journal.
+    pub fn record_unblock(
+        &mut self,
+        at: u64,
+        ip: IpAddr,
+        protocol: Option<Protocol>,
+        decision: &str,
+    ) -> Result<()> {
+        let proto_str = protocol.map(label).unwrap_or("—");
+        self.0.execute(
+            "INSERT INTO failures(record, at, ip, protocol, decision, until_at, username)
+             VALUES(0, ?1, ?2, ?3, ?4, NULL, NULL)",
+            params![at, ip.to_string(), proto_str, decision],
+        )?;
+        Ok(())
     }
 
     #[cfg(test)]

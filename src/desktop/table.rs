@@ -48,22 +48,22 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Источник", 170),
         ],
         (Tab::History, false) => &[
-            ("IP-адрес", 160),
-            ("Пользователь", 130),
+            ("№", 68),
+            ("IP-адрес", 155),
+            ("Пользователь", 125),
             ("Дата (UTC)", 150),
             ("Протокол", 80),
             ("Решение", 135),
             ("До (UTC)", 150),
-            ("№", 85),
         ],
         (Tab::History, true) => &[
-            ("IP-адрес", 160),
-            ("Пользователь", 130),
+            ("№", 68),
+            ("IP-адрес", 155),
+            ("Пользователь", 125),
             ("Дата (местн.)", 150),
             ("Протокол", 80),
             ("Решение", 135),
             ("До (местн.)", 150),
-            ("№", 85),
         ],
         (Tab::ServiceLog, false) => &[("Время (UTC)", 155), ("Событие службы / Отладка", 580)],
         (Tab::ServiceLog, true) => &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)],
@@ -177,10 +177,10 @@ fn date_sort_key(s: &str) -> DateSortKey {
 }
 
 pub(crate) fn sort_rows(tab: Tab, rows: &mut [Vec<String>], col: usize, asc: bool) {
-    let is_numeric = matches!((tab, col), (Tab::History, 6));
+    let is_numeric = matches!((tab, col), (Tab::History, 0));
     let is_date = matches!(
         (tab, col),
-        (Tab::Blocked, 2) | (Tab::Deny, 1) | (Tab::History, 2 | 5) | (Tab::ServiceLog, 0)
+        (Tab::Blocked, 2) | (Tab::Deny, 1) | (Tab::History, 3 | 6) | (Tab::ServiceLog, 0)
     );
     rows.sort_by(|a, b| {
         let ca = a.get(col).map(String::as_str).unwrap_or("");
@@ -353,6 +353,8 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     "counted" => "Учтено",
                     "exempt" => "Исключение",
                     "disabled" => "Отключено",
+                    "unblocked" => "Разблокирован",
+                    "expired" => "Срок истёк",
                     other => other,
                 };
                 let username = entry["username"]
@@ -366,13 +368,13 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into());
                 out.push(vec![
+                    seq_str,
                     entry["ip"].as_str().unwrap_or("—").into(),
                     username.into(),
                     date(&entry["at"], local),
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
                     decision.into(),
                     date(&entry["until"], local),
-                    seq_str,
                 ])
             }
         }
@@ -512,7 +514,9 @@ impl Table {
         self.rows.get(i as usize)
     }
     pub fn selected_ip(&self) -> Option<String> {
-        self.selected_row().and_then(|r| r.first().cloned())
+        let row = self.selected_row()?;
+        let col = if self.tab == Some(Tab::History) { 1 } else { 0 };
+        row.get(col).cloned()
     }
     pub fn selected_log_line(&self) -> Option<String> {
         let row = self.selected_row()?;
@@ -709,15 +713,15 @@ mod tests {
         assert_eq!(rows(Tab::Deny, &s, "")[0][1], "Бессрочно");
         assert_eq!(rows(Tab::Allow, &s, "toml")[0][0], "192.0.2.5/32");
         let rdp_row = &rows(Tab::History, &s, "rdp")[0];
-        assert_eq!(rdp_row[0], "2001:db8::1");
-        assert_eq!(rdp_row[1], "Administrator");
-        assert_eq!(rdp_row[2], "01.01.1970 00:00:00");
-        assert_eq!(rdp_row[6], "42");
+        assert_eq!(rdp_row[0], "42");
+        assert_eq!(rdp_row[1], "2001:db8::1");
+        assert_eq!(rdp_row[2], "Administrator");
+        assert_eq!(rdp_row[3], "01.01.1970 00:00:00");
         assert_eq!(rows(Tab::History, &s, "admin").len(), 1);
         let ssh_row = &rows(Tab::History, &s, "ssh")[0];
-        assert_eq!(ssh_row[1], "—");
-        assert_eq!(ssh_row[6], "2");
-        assert_eq!(rows(Tab::History, &s, "ftp")[0][1], "—");
+        assert_eq!(ssh_row[0], "2");
+        assert_eq!(ssh_row[2], "—");
+        assert_eq!(rows(Tab::History, &s, "ftp")[0][2], "—");
     }
 
     #[test]
@@ -790,46 +794,46 @@ mod tests {
     fn sorts_numeric_chronological_and_text_columns() {
         let mut hist = vec![
             vec![
+                "100".into(),
                 "192.0.2.2".into(),
                 "root".into(),
                 "02.01.2025 10:00:00".into(),
                 "SSH".into(),
                 "Учтено".into(),
                 "—".into(),
-                "100".into(),
             ],
             vec![
+                "9".into(),
                 "192.0.2.1".into(),
                 "Administrator".into(),
                 "01.12.2024 09:00:00".into(),
                 "RDP".into(),
                 "Порог достигнут".into(),
                 "01.12.2024 10:00:00".into(),
-                "9".into(),
             ],
             vec![
+                "20".into(),
                 "192.0.2.3".into(),
                 "—".into(),
                 "01.02.2025 08:00:00".into(),
                 "FTP".into(),
-                "Учтено".into(),
+                "Разблокирован".into(),
                 "Бессрочно".into(),
-                "20".into(),
             ],
         ];
 
-        // Numeric column (Запись): 9 < 20 < 100 (not lexicographical "100" < "20" < "9")
-        sort_rows(Tab::History, &mut hist, 6, true);
-        let records_asc: Vec<&str> = hist.iter().map(|r| r[6].as_str()).collect();
+        // Numeric column (№): 9 < 20 < 100 (not lexicographical "100" < "20" < "9")
+        sort_rows(Tab::History, &mut hist, 0, true);
+        let records_asc: Vec<&str> = hist.iter().map(|r| r[0].as_str()).collect();
         assert_eq!(records_asc, vec!["9", "20", "100"]);
 
-        sort_rows(Tab::History, &mut hist, 6, false);
-        let records_desc: Vec<&str> = hist.iter().map(|r| r[6].as_str()).collect();
+        sort_rows(Tab::History, &mut hist, 0, false);
+        let records_desc: Vec<&str> = hist.iter().map(|r| r[0].as_str()).collect();
         assert_eq!(records_desc, vec!["100", "20", "9"]);
 
         // Chronological date column (Дата): 01.12.2024 < 02.01.2025 < 01.02.2025
-        sort_rows(Tab::History, &mut hist, 2, true);
-        let dates_asc: Vec<&str> = hist.iter().map(|r| r[2].as_str()).collect();
+        sort_rows(Tab::History, &mut hist, 3, true);
+        let dates_asc: Vec<&str> = hist.iter().map(|r| r[3].as_str()).collect();
         assert_eq!(
             dates_asc,
             vec![
@@ -840,8 +844,8 @@ mod tests {
         );
 
         // Expiry column (До): "—" < timestamp < "Бессрочно"
-        sort_rows(Tab::History, &mut hist, 5, true);
-        let until_asc: Vec<&str> = hist.iter().map(|r| r[5].as_str()).collect();
+        sort_rows(Tab::History, &mut hist, 6, true);
+        let until_asc: Vec<&str> = hist.iter().map(|r| r[6].as_str()).collect();
         assert_eq!(until_asc, vec!["—", "01.12.2024 10:00:00", "Бессрочно"]);
 
         // Header sort indicator
@@ -858,13 +862,14 @@ mod tests {
         assert!(parse_display_date(&local).is_some(), "local={local}");
         assert_eq!(columns(Tab::Blocked, false)[2].0, "До (UTC)");
         assert_eq!(columns(Tab::Blocked, true)[2].0, "До (местн.)");
-        assert_eq!(columns(Tab::History, false)[1].0, "Пользователь");
-        assert_eq!(columns(Tab::History, false)[2].0, "Дата (UTC)");
-        assert_eq!(columns(Tab::History, true)[2].0, "Дата (местн.)");
-        assert_eq!(columns(Tab::History, false)[5].0, "До (UTC)");
-        assert_eq!(columns(Tab::History, true)[5].0, "До (местн.)");
-        assert_eq!(columns(Tab::History, false)[6].0, "№");
-        assert_eq!(columns(Tab::History, true)[6].0, "№");
+        assert_eq!(columns(Tab::History, false)[0].0, "№");
+        assert_eq!(columns(Tab::History, true)[0].0, "№");
+        assert_eq!(columns(Tab::History, false)[1].0, "IP-адрес");
+        assert_eq!(columns(Tab::History, false)[2].0, "Пользователь");
+        assert_eq!(columns(Tab::History, false)[3].0, "Дата (UTC)");
+        assert_eq!(columns(Tab::History, true)[3].0, "Дата (местн.)");
+        assert_eq!(columns(Tab::History, false)[6].0, "До (UTC)");
+        assert_eq!(columns(Tab::History, true)[6].0, "До (местн.)");
         assert_eq!(columns(Tab::ServiceLog, false)[0].0, "Время (UTC)");
         assert_eq!(columns(Tab::ServiceLog, true)[0].0, "Время (местн.)");
     }
