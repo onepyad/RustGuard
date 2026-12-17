@@ -2,10 +2,11 @@
 //! from database errors: the latter must stop the worker before enforcement.
 use crate::{
     Monitor, Protocol, Store,
-    config::{Config, Settings},
+    config::{Config, MonitorMode, Settings},
     events::{self, Event},
     log_web,
     storage::label,
+    traffic::TrafficMonitor,
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -15,10 +16,14 @@ use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
     net::IpAddr,
+    path::Path,
 };
 
 const RDP_NLA_KEY: &str = "rdp_nla";
 const RDP_NLA_SOURCE: &str = "event:rdp_nla";
+const RDP_CHAN_SECURITY: u8 = 0;
+const RDP_CHAN_NLA: u8 = 1;
+const RDP_CHAN_TRAFFIC: u8 = 2;
 const RDP_NLA_MISSING_NOTE: &str =
     "Канал RdpCoreTS/Operational отсутствует в этой версии Windows (используется Security 4625)";
 
@@ -59,6 +64,7 @@ impl Config {
 
 pub struct Sources {
     pub config: Config,
+    pub traffic: TrafficMonitor,
     errors: BTreeMap<Protocol, String>,
     patterns: BTreeMap<Protocol, regex::Regex>,
     overridden: BTreeSet<Protocol>,
@@ -66,12 +72,14 @@ pub struct Sources {
     stats_hydrated: bool,
     nla_active: bool,
     rdp_note: Option<String>,
-    recent_rdp: BTreeMap<IpAddr, (u64, bool)>,
+    recent_rdp: BTreeMap<IpAddr, (u64, u8)>,
+    traffic_seq: BTreeMap<Protocol, u64>,
 }
 impl Sources {
-    pub fn new(cfg: &Config) -> Result<Self> {
+    fn new_idle(cfg: &Config) -> Result<Self> {
         let mut s = Self {
             config: cfg.clone(),
+            traffic: TrafficMonitor::new(),
             errors: BTreeMap::new(),
             patterns: BTreeMap::new(),
             overridden: cfg.overridden.clone(),
@@ -80,6 +88,7 @@ impl Sources {
             nla_active: false,
             rdp_note: None,
             recent_rdp: BTreeMap::new(),
+            traffic_seq: BTreeMap::new(),
         };
         for (&p, setting) in &cfg.modules {
             if let Some(expr) = &setting.pattern {
@@ -87,6 +96,37 @@ impl Sources {
             }
         }
         Ok(s)
+    }
+
+    pub fn new(cfg: &Config) -> Result<Self> {
+        let mut s = Self::new_idle(cfg)?;
+        s.traffic.reconfigure(cfg);
+        s.sync_traffic_errors();
+        Ok(s)
+    }
+
+    fn sync_traffic_errors(&mut self) {
+        let err = self.traffic.capture_error().map(str::to_owned);
+        for (&p, setting) in &self.config.modules {
+            if setting.enabled && setting.monitor_mode == MonitorMode::Traffic {
+                match &err {
+                    Some(msg) => {
+                        self.errors.insert(p, msg.clone());
+                    }
+                    None => {
+                        self.errors.remove(&p);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sync_exclusions(&self, engine: &mut guard_core::Engine) -> Result<()> {
+        for (&p, setting) in &self.config.modules {
+            let nets = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
+            engine.set_protocol_trusted(p, nets);
+        }
+        Ok(())
     }
 
     pub fn hydrate_stats(&mut self, db: &Store) -> Result<()> {
@@ -166,12 +206,16 @@ impl Sources {
         cfg.modules.insert(p, setting.clone());
         cfg.overridden.insert(p);
         cfg.rebuild().map_err(anyhow::Error::msg)?;
-        let mut next = Self::new(&cfg)?;
+        let mut next = Self::new_idle(&cfg)?;
+        let exclusions = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
+        let old_paths = old.all_paths();
+        let new_paths = setting.all_paths();
         next.errors = self.errors.clone();
         next.errors.remove(&p);
         next.stats = self.stats.clone();
         next.stats_hydrated = self.stats_hydrated;
-        next.nla_active = if p == Protocol::Rdp && setting.path.is_some() {
+        next.traffic_seq = self.traffic_seq.clone();
+        next.nla_active = if p == Protocol::Rdp && (!new_paths.is_empty() || setting.monitor_mode == MonitorMode::Traffic) {
             false
         } else {
             self.nla_active
@@ -192,14 +236,21 @@ impl Sources {
             params![label(p), serde_json::to_string(&setting)?],
         )?;
         tx.execute("INSERT OR REPLACE INTO counter_reset(protocol,through_seq) SELECT protocol,MAX(seq) FROM failures WHERE protocol=?1 GROUP BY protocol",[label(p)])?;
-        if old.path != setting.path || old.enabled != setting.enabled {
-            tx.execute("DELETE FROM sources WHERE protocol=?1", [label(p)])?;
+        if old_paths != new_paths || old.enabled != setting.enabled {
+            tx.execute(
+                "DELETE FROM sources WHERE protocol=?1 OR protocol LIKE ?2",
+                params![label(p), format!("{}#%", label(p))],
+            )?;
             if p == Protocol::Rdp {
                 tx.execute("DELETE FROM sources WHERE protocol=?1", [RDP_NLA_KEY])?;
             }
         }
         tx.commit()?;
         m.engine.configure(p, cfg.policy.rule(p));
+        m.engine.set_protocol_trusted(p, exclusions);
+        next.traffic = std::mem::take(&mut self.traffic);
+        next.traffic.reconfigure(&cfg);
+        next.sync_traffic_errors();
         *self = next;
         Ok(json!({"saved":true,"revision":setting.revision}))
     }
@@ -211,15 +262,17 @@ impl Sources {
         let new_rev = old.revision.checked_add(1).context("revision overflow")?;
         let mut restored = self.config.defaults.get(&p).cloned().unwrap_or_default();
         restored.revision = new_rev;
+        let exclusions = restored.parsed_exclusions().map_err(anyhow::Error::msg)?;
         let mut cfg = self.config.clone();
         cfg.modules.insert(p, restored);
         cfg.overridden.remove(&p);
         cfg.rebuild().map_err(anyhow::Error::msg)?;
-        let mut next = Self::new(&cfg)?;
+        let mut next = Self::new_idle(&cfg)?;
         next.errors = self.errors.clone();
         next.errors.remove(&p);
         next.stats = self.stats.clone();
         next.stats_hydrated = self.stats_hydrated;
+        next.traffic_seq = self.traffic_seq.clone();
         next.nla_active = if p == Protocol::Rdp {
             false
         } else {
@@ -238,12 +291,19 @@ impl Sources {
         let tx = m.db.0.transaction()?;
         tx.execute("DELETE FROM overrides WHERE protocol=?1", [label(p)])?;
         tx.execute("INSERT OR REPLACE INTO counter_reset(protocol,through_seq) SELECT protocol,MAX(seq) FROM failures WHERE protocol=?1 GROUP BY protocol", [label(p)])?;
-        tx.execute("DELETE FROM sources WHERE protocol=?1", [label(p)])?;
+        tx.execute(
+            "DELETE FROM sources WHERE protocol=?1 OR protocol LIKE ?2",
+            params![label(p), format!("{}#%", label(p))],
+        )?;
         if p == Protocol::Rdp {
             tx.execute("DELETE FROM sources WHERE protocol=?1", [RDP_NLA_KEY])?;
         }
         tx.commit()?;
         m.engine.configure(p, cfg.policy.rule(p));
+        m.engine.set_protocol_trusted(p, exclusions);
+        next.traffic = std::mem::take(&mut self.traffic);
+        next.traffic.reconfigure(&cfg);
+        next.sync_traffic_errors();
         *self = next;
         Ok(json!({"reset": true, "revision": new_rev}))
     }
@@ -291,8 +351,7 @@ impl Sources {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let resolved = resolve_log_path(raw_path, now_secs);
-                match read_tail_sample(&resolved) {
+                match resolve_log_path(raw_path, now_secs).and_then(|resolved| read_tail_sample(&resolved)) {
                     Ok(found) => {
                         file_readable = Some(true);
                         file_sample = found;
@@ -328,13 +387,30 @@ impl Sources {
         if !self.stats_hydrated {
             self.hydrate_stats(&m.db)?;
         }
+        self.traffic.reconfigure(&self.config);
         let mut backlog = false;
         for p in Protocol::ALL {
-            let s = &self.config.modules[&p];
+            let s = self.config.modules[&p].clone();
             if !s.enabled {
                 continue;
             }
-            if p == Protocol::Rdp && s.path.is_none() {
+            if s.monitor_mode == MonitorMode::Traffic {
+                if p == Protocol::Rdp {
+                    self.nla_active = false;
+                    self.rdp_note = None;
+                }
+                match self.traffic.capture_error() {
+                    Some(err) => {
+                        self.errors.insert(p, err.to_owned());
+                    }
+                    None => {
+                        self.errors.remove(&p);
+                    }
+                }
+                continue;
+            }
+            let all_paths = s.all_paths();
+            if p == Protocol::Rdp && all_paths.is_empty() {
                 let sec_prev = load_saved(&m.db, label(p))?;
                 let nla_prev = load_saved(&m.db, RDP_NLA_KEY)?;
                 let sec_res = event_batch(p, sec_prev.as_ref(), rescan);
@@ -376,42 +452,147 @@ impl Sources {
                 self.nla_active = false;
                 self.rdp_note = None;
             }
-            let key = label(p);
-            let previous = load_saved(&m.db, key)?;
-            let result = if let Some(path) = s.path.as_deref() {
-                file_batch(p, path, self.patterns.get(&p), previous.as_ref(), now)
+            if all_paths.is_empty() {
+                let key = label(p);
+                let previous = load_saved(&m.db, key)?;
+                let batch = match event_batch(p, previous.as_ref(), rescan) {
+                    Err(e) => {
+                        self.errors.insert(p, format!("{e:#}"));
+                        continue;
+                    }
+                    Ok(b) => b,
+                };
+                self.errors.remove(&p);
+                backlog |= self.apply_primary_batch(m, p, batch, now)?;
             } else {
-                event_batch(p, previous.as_ref(), rescan)
-            };
-            let batch = match result {
-                Err(e) => {
-                    self.errors.insert(p, format!("{e:#}"));
-                    continue;
+                let mut path_errors = Vec::new();
+                for (idx, path) in all_paths.iter().enumerate() {
+                    let stream_key = if idx == 0 {
+                        label(p).to_owned()
+                    } else {
+                        format!("{}#{idx}", label(p))
+                    };
+                    let previous = load_saved(&m.db, &stream_key)?;
+                    match file_batch(p, path, self.patterns.get(&p), previous.as_ref(), now) {
+                        Err(e) => {
+                            path_errors.push(format!("{path}: {e:#}"));
+                        }
+                        Ok(batch) => {
+                            backlog |= self.apply_file_batch(m, p, &stream_key, batch, now)?;
+                        }
+                    }
                 }
-                Ok(b) => b,
-            };
-            self.errors.remove(&p);
-            backlog |= self.apply_primary_batch(m, p, batch, now)?;
+                if path_errors.is_empty() {
+                    self.errors.remove(&p);
+                } else {
+                    self.errors.insert(p, path_errors.join("; "));
+                }
+            }
         }
+
+        // Drain network traffic detections and feed through the engine & journal.
+        let detections = self.traffic.drain();
+        for (p, raw_ip, detected_at) in detections {
+            let s = &self.config.modules[&p];
+            if !s.enabled || s.monitor_mode == MonitorMode::Logs {
+                continue;
+            }
+            let ip = guard_core::normalize(raw_ip);
+            let at = m.last.max(detected_at.min(now));
+            if p == Protocol::Rdp
+                && self.is_rdp_cross_channel_dup(ip, at, RDP_CHAN_TRAFFIC, now)
+            {
+                continue;
+            }
+            let stream_key = format!("{}:traffic", label(p));
+            let seq = match self.traffic_seq.get(&p) {
+                Some(&cur) => cur.saturating_add(1),
+                None => m
+                    .db
+                    .source_cursor(&stream_key)?
+                    .unwrap_or(0)
+                    .saturating_add(1),
+            };
+            self.traffic_seq.insert(p, seq);
+            m.last = at;
+            let decision = m
+                .engine
+                .failure(at, p, ip)
+                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+            anyhow::ensure!(
+                m.db.record_stream(&stream_key, seq, at, ip, p, decision)?,
+                "concurrent observer on same database"
+            );
+            self.record_stat(p, at, decision);
+        }
+
         Ok(backlog)
     }
 
-    /// Returns `true` if `ip` at `at` duplicates an RDP failure recorded on the
-    /// opposite channel within 3 seconds. Otherwise records `(at, is_nla)` and returns `false`.
-    fn is_rdp_cross_channel_dup(&mut self, ip: IpAddr, at: u64, is_nla: bool, now: u64) -> bool {
+    /// Returns `true` if `ip` at `at` duplicates an RDP failure recorded on a
+    /// different channel (Security=0, NLA=1, Traffic=2) within 3 seconds.
+    /// Otherwise records `(at, channel)` and returns `false`.
+    fn is_rdp_cross_channel_dup(&mut self, ip: IpAddr, at: u64, channel: u8, now: u64) -> bool {
         if self.recent_rdp.len() > 256 {
             let cutoff = now.max(at).saturating_sub(60);
             self.recent_rdp.retain(|_, (ts, _)| *ts >= cutoff);
         }
-        if let Some(&(prev_at, prev_is_nla)) = self.recent_rdp.get(&ip)
-            && prev_is_nla != is_nla
+        if let Some(&(prev_at, prev_channel)) = self.recent_rdp.get(&ip)
+            && prev_channel != channel
             && prev_at.abs_diff(at) <= 3
         {
             self.recent_rdp.remove(&ip);
             return true;
         }
-        self.recent_rdp.insert(ip, (at, is_nla));
+        self.recent_rdp.insert(ip, (at, channel));
         false
+    }
+
+    fn apply_file_batch(
+        &mut self,
+        m: &mut Monitor,
+        p: Protocol,
+        stream_key: &str,
+        batch: Batch,
+        now: u64,
+    ) -> Result<bool> {
+        if batch.source.is_empty() {
+            return Ok(false);
+        }
+        if batch.reset {
+            m.db.0.execute(
+                "INSERT OR REPLACE INTO sources(protocol,source,pos,header) VALUES(?1,?2,?3,?4)",
+                params![stream_key, batch.source, batch.start, batch.header],
+            )?;
+        }
+        for entry in batch.items {
+            match entry {
+                Item::Header(pos, fields) => {
+                    m.db.0.execute(
+                        "UPDATE sources SET header=?2,pos=?3 WHERE protocol=?1",
+                        params![stream_key, fields, pos],
+                    )?;
+                }
+                Item::Success(ip) => {
+                    m.engine.reset_attempts(ip, p);
+                }
+                Item::Failure(ev) => {
+                    if let Some((at, decision)) =
+                        receive_stream(m, stream_key, &batch.source, p, ev, now)?
+                    {
+                        self.record_stat(p, at, decision);
+                    }
+                }
+            }
+        }
+        if batch.end > batch.start && m.db.source_cursor(stream_key)? != Some(batch.end) {
+            m.db.0.execute(
+                "INSERT INTO sources(protocol,source,pos) VALUES(?1,?2,?3)
+                 ON CONFLICT(protocol) DO UPDATE SET pos=excluded.pos",
+                params![stream_key, batch.source, batch.end],
+            )?;
+        }
+        Ok(batch.more)
     }
 
     fn apply_primary_batch(
@@ -448,7 +629,7 @@ impl Sources {
                             .filter(|_| ev.at >= now.saturating_sub(m.retention))
                     {
                         let ip = guard_core::normalize(raw_ip);
-                        if self.is_rdp_cross_channel_dup(ip, ev.at, false, now) {
+                        if self.is_rdp_cross_channel_dup(ip, ev.at, RDP_CHAN_SECURITY, now) {
                             m.db.checkpoint_for(p, ev.record)?;
                             continue;
                         }
@@ -489,7 +670,7 @@ impl Sources {
                         .filter(|_| ev.at >= now.saturating_sub(m.retention))
                 {
                     let ip = guard_core::normalize(raw_ip);
-                    if self.is_rdp_cross_channel_dup(ip, ev.at, true, now) {
+                    if self.is_rdp_cross_channel_dup(ip, ev.at, RDP_CHAN_NLA, now) {
                         m.db.set_source_cursor(stream_key, &batch.source, ev.record)?;
                         continue;
                     }
@@ -672,22 +853,74 @@ fn decode(data: &[u8], utf16: bool) -> String {
     }
 }
 
-fn resolve_log_path(path: &str, now: u64) -> String {
-    let Ok(secs) = i64::try_from(now) else {
-        return path.to_owned();
-    };
-    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) else {
-        return path.to_owned();
-    };
+fn date_stamp_utc(now: u64) -> Option<String> {
+    let secs = i64::try_from(now).ok()?;
+    let dt = time::OffsetDateTime::from_unix_timestamp(secs).ok()?;
     let date = dt.date();
-    let stamp = format!(
+    Some(format!(
         "{:04}{:02}{:02}",
         date.year(),
         u8::from(date.month()),
         date.day()
-    );
-    path.replace("{yyyyMMdd}", &stamp)
-        .replace("{yyMMdd}", &stamp[2..])
+    ))
+}
+
+fn resolve_log_target(raw: &str, now: u64) -> Result<Option<String>> {
+    let stamp = date_stamp_utc(now);
+    let expanded = match &stamp {
+        Some(s) => raw.replace("{yyyyMMdd}", s).replace("{yyMMdd}", &s[2..]),
+        None => raw.to_owned(),
+    };
+    if std::fs::metadata(&expanded).is_ok_and(|m| m.is_dir()) {
+        let dir = Path::new(&expanded);
+        let mut preferred = Vec::new();
+        if let Some(s) = &stamp {
+            preferred.push(format!("u_ex{}.log", &s[2..]));
+            preferred.push(format!("fzs-{s}.log"));
+            preferred.push(format!("hmailserver_{s}.log"));
+        }
+        preferred.push("filezilla-server.log".to_owned());
+        for name in preferred {
+            let candidate = dir.join(name);
+            if std::fs::metadata(&candidate).is_ok_and(|m| m.is_file()) {
+                return Ok(Some(candidate.to_string_lossy().into_owned()));
+            }
+        }
+
+        let mut best: Option<(std::time::SystemTime, String)> = None;
+        for entry in std::fs::read_dir(dir).context("Cannot scan log directory")? {
+            let Ok(entry) = entry else { continue };
+            let Ok(meta) = entry.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let is_log = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("log") || ext.eq_ignore_ascii_case("txt")
+                });
+            if !is_log {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let path_str = path.to_string_lossy().into_owned();
+            if best
+                .as_ref()
+                .is_none_or(|(best_t, best_p)| (mtime, &path_str) > (*best_t, best_p))
+            {
+                best = Some((mtime, path_str));
+            }
+        }
+        return Ok(best.map(|(_, p)| p));
+    }
+    Ok(Some(expanded))
+}
+
+fn resolve_log_path(raw: &str, now: u64) -> Result<String> {
+    resolve_log_target(raw, now)?
+        .ok_or_else(|| anyhow::anyhow!("No .log or .txt files found in directory"))
 }
 
 fn read_tail_sample(resolved: &str) -> Result<Option<(String, String)>> {
@@ -759,17 +992,10 @@ fn file_batch(
     prev: Option<&Saved>,
     now: u64,
 ) -> Result<Batch> {
-    // IIS uses UTC names by default. Keep the template as the logical stream ID.
-    let date = time::OffsetDateTime::from_unix_timestamp(now.try_into()?)?.date();
-    let stamp = format!(
-        "{:04}{:02}{:02}",
-        date.year(),
-        u8::from(date.month()),
-        date.day()
-    );
-    let resolved = path
-        .replace("{yyyyMMdd}", &stamp)
-        .replace("{yyMMdd}", &stamp[2..]);
+    // IIS uses UTC names by default. Keep the template/directory as the logical stream ID.
+    let Some(resolved) = resolve_log_target(path, now)? else {
+        return Ok(Batch::default());
+    };
     let mut f = File::open(&resolved).context("Cannot open local log")?;
     let meta = f.metadata()?;
     ensure!(meta.is_file(), "Not a regular file");
@@ -1223,6 +1449,7 @@ mod tests {
             path: Some(f.0.display().to_string()),
             pattern: None,
             revision: 0,
+            ..Settings::default()
         };
         src.configure(&mut m, 9, setting)?;
         src.poll(&mut m, 100, false)?;
@@ -1273,5 +1500,143 @@ mod tests {
         let other = rdp_nla_fallback_note("Access is denied. (os error 5)");
         assert!(other.contains("Security 4625 only"));
         assert!(other.contains("os error 5"));
+    }
+
+    #[test]
+    fn multi_directory_polling_and_empty_dir_idle() -> Result<()> {
+        let root = std::env::temp_dir().join(format!(
+            "rustguard-multidir-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir1 = root.join("FTPSVC1");
+        let dir2 = root.join("FTPSVC2");
+        let dir_empty = root.join("FTPSVC3");
+        std::fs::create_dir_all(&dir1)?;
+        std::fs::create_dir_all(&dir2)?;
+        std::fs::create_dir_all(&dir_empty)?;
+
+        // 2026-01-02T03:04:05Z -> yyMMdd = 260102
+        let now = 1_767_323_045u64;
+        let log1 = dir1.join("u_ex260102.log");
+        let log2 = dir2.join("custom-ftp.log");
+        std::fs::write(&log1, "#Fields: c-ip cs-method sc-status\n")?;
+        std::fs::write(&log2, "init\n")?;
+
+        let (_, mut m, mut src) = setup()?;
+        // Disable RDP so poll only inspects FTP (index 1)
+        src.configure(
+            &mut m,
+            0,
+            Settings {
+                enabled: false,
+                ..Settings::default()
+            },
+        )?;
+        src.configure(
+            &mut m,
+            1,
+            Settings {
+                enabled: true,
+                threshold: 2,
+                window: 300,
+                duration: 3600,
+                path: Some(dir1.display().to_string()),
+                paths: vec![dir2.display().to_string(), dir_empty.display().to_string()],
+                ..Settings::default()
+            },
+        )?;
+
+        // Baseline poll succeeds with NO error even though dir_empty has no .log files yet
+        src.poll(&mut m, now, false)?;
+        assert!(src.status()[1]["error"].is_null());
+
+        // Append failures to BOTH directories simultaneously
+        OpenOptions::new()
+            .append(true)
+            .open(&log1)?
+            .write_all(b"198.51.100.71 PASS 530\n198.51.100.71 PASS 530\n")?;
+        OpenOptions::new()
+            .append(true)
+            .open(&log2)?
+            .write_all(
+                b"[FTP Session 1 198.51.100.72 u] 530 Login or password incorrect.\n\
+                  [FTP Session 2 198.51.100.72 u] 530 Login or password incorrect.\n",
+            )?;
+
+        src.poll(&mut m, now + 5, false)?;
+        assert!(src.status()[1]["error"].is_null());
+        let ip1: IpAddr = "198.51.100.71".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.72".parse().unwrap();
+        assert!(m.engine.blocked().contains(&ip1));
+        assert!(m.engine.blocked().contains(&ip2));
+        assert!(m.db.source_cursor("ftp")?.is_some());
+        assert!(m.db.source_cursor("ftp#1")?.is_some());
+
+        std::fs::remove_dir_all(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn per_protocol_exclusions_exempt_rdp_only() -> Result<()> {
+        let (_, mut m, mut src) = setup()?;
+        let rdp_file = Temp::new("excl-rdp");
+        let ftp_file = Temp::new("excl-ftp");
+        std::fs::write(&rdp_file.0, "init\n")?;
+        std::fs::write(&ftp_file.0, "init\n")?;
+
+        // RDP (index 0): exempt 192.0.2.50
+        src.configure(
+            &mut m,
+            0,
+            Settings {
+                enabled: true,
+                threshold: 2,
+                window: 300,
+                duration: 3600,
+                path: Some(rdp_file.0.display().to_string()),
+                pattern: Some(r"^FAIL (?P<ip>\S+)$".into()),
+                exclusions: vec!["192.0.2.50".into()],
+                ..Settings::default()
+            },
+        )?;
+        // FTP (index 1): NO exclusion for 192.0.2.50
+        src.configure(
+            &mut m,
+            1,
+            Settings {
+                enabled: true,
+                threshold: 2,
+                window: 300,
+                duration: 3600,
+                path: Some(ftp_file.0.display().to_string()),
+                ..Settings::default()
+            },
+        )?;
+
+        src.poll(&mut m, 100, false)?;
+
+        let ip: IpAddr = "192.0.2.50".parse().unwrap();
+        // 3 RDP failures for 192.0.2.50 -> must stay exempt and NOT block
+        rdp_file.append(b"FAIL 192.0.2.50\nFAIL 192.0.2.50\nFAIL 192.0.2.50\n");
+        src.poll(&mut m, 105, false)?;
+        assert!(!m.engine.blocked().contains(&ip));
+        assert_eq!(m.engine.active_attempts(Protocol::Rdp), 0);
+
+        // 2 FTP failures for 192.0.2.50 -> must count and BLOCK
+        ftp_file.append(
+            b"[FTP Session 1 192.0.2.50 u] 530 Login incorrect.\n\
+              [FTP Session 2 192.0.2.50 u] 530 Login incorrect.\n",
+        );
+        src.poll(&mut m, 106, false)?;
+        assert!(m.engine.blocked().contains(&ip));
+        assert_eq!(
+            m.engine.ban_details().get(&ip).and_then(|b| b.protocol),
+            Some(Protocol::Ftp)
+        );
+        Ok(())
     }
 }

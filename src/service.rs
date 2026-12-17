@@ -788,7 +788,8 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
                     | cli::Request::Snapshot { .. }
                     | cli::Request::Blocked
                     | cli::Request::History { .. }
-                    | cli::Request::Lists => control.handle(&mut m, now, q),
+                    | cli::Request::Lists
+                    | cli::Request::TrafficInfo => control.handle(&mut m, now, q),
                     _ => anyhow::bail!("processing backlog, try again shortly"),
                 })?;
                 if !active {

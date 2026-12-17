@@ -15,6 +15,7 @@ mod log_web;
 mod request;
 mod service;
 mod storage;
+mod traffic;
 use config::Config;
 use storage::Store;
 
@@ -51,6 +52,10 @@ impl Monitor {
             trusted.extend(db.central_lists(now)?.allow);
         }
         let mut engine = Engine::new(cfg.policy, trusted);
+        for (&p, setting) in &cfg.modules {
+            let nets = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
+            engine.set_protocol_trusted(p, nets);
+        }
         let mut last = 0;
         for (at, ip, proto, until) in db.recover(since)? {
             last = last.max(at.min(now));

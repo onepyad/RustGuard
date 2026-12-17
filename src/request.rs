@@ -16,6 +16,18 @@ pub enum Request {
         path: Option<String>,
         pattern: Option<String>,
         revision: u64,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default)]
+        monitor_mode: Option<String>,
+        #[serde(default)]
+        traffic_method: Option<String>,
+        #[serde(default)]
+        ports: Vec<u16>,
+        #[serde(default)]
+        exclusions: Vec<String>,
+        #[serde(default)]
+        server_type: Option<String>,
     },
     ResetProtocol {
         index: usize,
@@ -77,4 +89,5 @@ pub enum Request {
     DiscoverServices {
         apply: bool,
     },
+    TrafficInfo,
 }

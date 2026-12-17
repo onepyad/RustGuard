@@ -66,6 +66,7 @@ const CMD_HISTORY_1000: usize = 45;
 const CMD_RESTART_ADMIN: usize = 46;
 const CMD_CENTRAL: usize = 47;
 const CMD_DISCOVER: usize = 48;
+const CMD_TRAFFIC_INFO: usize = 49;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -549,6 +550,12 @@ fn menu(elevated: bool) -> HMENU {
             MF_STRING,
             CMD_AUDIT_FW,
             wide("Аудит Windows Firewall").as_ptr(),
+        );
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_TRAFFIC_INFO,
+            wide("Диагностика захвата трафика (Npcap / Raw Sockets)").as_ptr(),
         );
         AppendMenuW(
             service,
@@ -1076,7 +1083,7 @@ impl App {
             return;
         }
         let req = match settings::edit(self.hwnd, i, module) {
-            Some(SettingsAction::Save(q)) => q,
+            Some(SettingsAction::Save(q)) => *q,
             Some(SettingsAction::Reset(index)) => Request::ResetProtocol { index },
             None => return,
         };
@@ -1421,6 +1428,10 @@ impl App {
                 service_dlg::run_firewall_audit(self.hwnd);
                 return;
             }
+            CMD_TRAFFIC_INFO => {
+                settings::show_traffic_info(self.hwnd);
+                return;
+            }
             CMD_DISCOVER => {
                 self.discover_services();
                 return;
@@ -1440,7 +1451,7 @@ impl App {
                     return;
                 }
                 match central_dlg::show(self.hwnd, self.snap.as_ref(), self.prefs.local_time) {
-                    Some(CentralAction::Save(q)) => self.send_or_warn(q),
+                    Some(CentralAction::Save(q)) => self.send_or_warn(*q),
                     Some(CentralAction::SyncNow) => self.send_or_warn(Request::CentralSyncNow),
                     None => {}
                 }

@@ -32,7 +32,7 @@ const ID_SYNC_NOW: i32 = 310;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CentralAction {
-    Save(Request),
+    Save(Box<Request>),
     SyncNow,
 }
 
@@ -520,7 +520,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 };
                 match form.validate() {
                     Ok(req) => {
-                        c.result.replace(Some(CentralAction::Save(req)));
+                        c.result.replace(Some(CentralAction::Save(Box::new(req))));
                         EndDialog(h, 1);
                     }
                     Err(err) => {

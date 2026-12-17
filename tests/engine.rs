@@ -293,3 +293,42 @@ fn clear_all_wipes_bans_details_and_attempts() {
     assert_eq!(e.failure(25, OpenSsh, ip2), Ok(Counted(1)));
     assert_eq!(e.failure(25, Rdp, ip3), Ok(Counted(1)));
 }
+
+#[test]
+fn per_protocol_trusted_exempts_single_protocol_only() {
+    let mut policy = Policy::default();
+    policy.enable(Rdp, Rule::new(2, 60, 30).unwrap());
+    policy.enable(Ftp, Rule::new(2, 60, 30).unwrap());
+    let mut e = Engine::new(policy, vec![]);
+
+    let ip: IpAddr = "198.51.100.50".parse().unwrap();
+    let mapped_ip: IpAddr = "::ffff:198.51.100.50".parse().unwrap();
+
+    // Exempt 198.51.100.0/24 on RDP only
+    e.set_protocol_trusted(Rdp, vec!["198.51.100.0/24".parse().unwrap()]);
+
+    assert_eq!(e.failure(10, Rdp, ip), Ok(Exempt));
+    assert_eq!(e.failure(11, Rdp, mapped_ip), Ok(Exempt));
+    assert_eq!(e.active_attempts(Rdp), 0);
+    assert!(!e.blocked().contains(&ip));
+
+    // Same IP is NOT exempt on FTP -> counts and blocks!
+    assert_eq!(e.failure(12, Ftp, ip), Ok(Counted(1)));
+    assert_eq!(e.failure(13, Ftp, ip), Ok(BlockUntil(43)));
+    assert!(e.blocked().contains(&ip));
+    assert_eq!(
+        e.ban_details().get(&ip),
+        Some(&BanInfo {
+            until: 43,
+            protocol: Some(Ftp),
+        })
+    );
+
+    // After ban expires, clearing RDP exclusions causes RDP failures to count again
+    e.advance(45).unwrap();
+    assert!(e.blocked().is_empty());
+    e.set_protocol_trusted(Rdp, vec![]);
+    assert_eq!(e.failure(45, Rdp, ip), Ok(Counted(1)));
+    assert_eq!(e.failure(46, Rdp, ip), Ok(BlockUntil(76)));
+    assert!(e.blocked().contains(&ip));
+}

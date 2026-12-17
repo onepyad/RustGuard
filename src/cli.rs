@@ -77,6 +77,8 @@ enum Command {
     Central(CentralCmd),
     /// Show service state and mode.
     Status,
+    /// Show traffic capture diagnostics, Npcap availability, and detected RDP port.
+    TrafficInfo,
     /// Fetch an atomic snapshot of status, blocked IPs, lists, and history.
     Snapshot {
         #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=1000))]
@@ -436,6 +438,7 @@ fn dispatch(command: Command) -> Result<(Request, Option<&'static str>)> {
     use Command::*;
     let req = match command {
         Status => Request::Status,
+        TrafficInfo => Request::TrafficInfo,
         Snapshot { limit } => Request::Snapshot {
             history_limit: limit,
         },
@@ -1004,6 +1007,11 @@ mod tests {
         assert_eq!(apply_req, (Request::DiscoverServices { apply: true }, None));
         let wire = serde_json::to_string(&apply_req.0).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&wire).unwrap(), apply_req.0);
+
+        let ti_req = dispatch(parse("traffic-info").command).unwrap();
+        assert_eq!(ti_req, (Request::TrafficInfo, None));
+        let wire_ti = serde_json::to_string(&ti_req.0).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&wire_ti).unwrap(), ti_req.0);
     }
 
     #[test]

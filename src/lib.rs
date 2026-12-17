@@ -38,6 +38,7 @@ type Key = (IpAddr, Protocol);
 pub struct Engine {
     policy: Policy,
     trusted: Vec<Network>,
+    protocol_trusted: BTreeMap<Protocol, Vec<Network>>,
     now: u64,
     attempts: BTreeMap<Key, VecDeque<u64>>,
     // Schedule just the oldest pending expiration per source and module.
@@ -52,6 +53,7 @@ impl Engine {
         Self {
             policy,
             trusted,
+            protocol_trusted: BTreeMap::new(),
             now: 0,
             attempts: BTreeMap::new(),
             next: BTreeSet::new(),
@@ -90,6 +92,15 @@ impl Engine {
     /// Replace the combined configuration and runtime exemptions.
     pub fn set_trusted(&mut self, trusted: Vec<Network>) {
         self.trusted = trusted;
+    }
+
+    /// Replace per-protocol exclusions (exemptions applied only to `protocol`).
+    pub fn set_protocol_trusted(&mut self, protocol: Protocol, trusted: Vec<Network>) {
+        if trusted.is_empty() {
+            self.protocol_trusted.remove(&protocol);
+        } else {
+            self.protocol_trusted.insert(protocol, trusted);
+        }
     }
 
     /// Clear a single address and its pending counters.
@@ -197,6 +208,10 @@ impl Engine {
             || ip.is_unspecified()
             || ip.is_multicast()
             || self.trusted.iter().any(|net| net.contains(ip))
+            || self
+                .protocol_trusted
+                .get(&protocol)
+                .is_some_and(|nets| nets.iter().any(|net| net.contains(ip)))
         {
             return Ok(Decision::Exempt);
         }

@@ -14,6 +14,37 @@ pub enum Mode {
     Cleanup,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    Logs,
+    Traffic,
+    Both,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficMethod {
+    #[default]
+    Npcap,
+    RawSockets,
+}
+
+pub fn is_traffic_capable(p: Protocol) -> bool {
+    matches!(
+        p,
+        Protocol::Rdp
+            | Protocol::Ftp
+            | Protocol::Http
+            | Protocol::Imap
+            | Protocol::Pop3
+            | Protocol::Smtp
+            | Protocol::Sip
+            | Protocol::RdWebAccess
+    )
+}
+
 #[allow(dead_code)]
 pub fn default_toml() -> &'static str {
     include_str!("../guard.example.toml")
@@ -27,6 +58,27 @@ pub fn parse_mode(s: &str) -> Result<Mode, String> {
         "cleanup" => Ok(Mode::Cleanup),
         other => Err(format!(
             "invalid mode '{other}': expected observe, enforce, or cleanup"
+        )),
+    }
+}
+
+pub fn parse_monitor_mode(s: &str) -> Result<MonitorMode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "logs" => Ok(MonitorMode::Logs),
+        "traffic" => Ok(MonitorMode::Traffic),
+        "both" => Ok(MonitorMode::Both),
+        other => Err(format!(
+            "invalid monitor_mode '{other}': expected logs, traffic, or both"
+        )),
+    }
+}
+
+pub fn parse_traffic_method(s: &str) -> Result<TrafficMethod, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "npcap" => Ok(TrafficMethod::Npcap),
+        "raw_sockets" | "rawsockets" => Ok(TrafficMethod::RawSockets),
+        other => Err(format!(
+            "invalid traffic_method '{other}': expected npcap or raw_sockets"
         )),
     }
 }
@@ -169,6 +221,17 @@ struct Module {
     ban_secs: Option<u64>,
     path: Option<String>,
     pattern: Option<String>,
+    #[serde(default)]
+    paths: Vec<String>,
+    #[serde(default)]
+    monitor_mode: MonitorMode,
+    #[serde(default)]
+    traffic_method: TrafficMethod,
+    #[serde(default)]
+    ports: Vec<u16>,
+    #[serde(default)]
+    exclusions: Vec<String>,
+    server_type: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize)]
@@ -180,6 +243,18 @@ pub struct Settings {
     pub path: Option<String>,
     pub pattern: Option<String>,
     pub revision: u64,
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub monitor_mode: MonitorMode,
+    #[serde(default)]
+    pub traffic_method: TrafficMethod,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub exclusions: Vec<String>,
+    #[serde(default)]
+    pub server_type: Option<String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -191,24 +266,88 @@ impl Default for Settings {
             path: None,
             pattern: None,
             revision: 0,
+            paths: Vec::new(),
+            monitor_mode: MonitorMode::default(),
+            traffic_method: TrafficMethod::default(),
+            ports: Vec::new(),
+            exclusions: Vec::new(),
+            server_type: None,
         }
     }
 }
+fn validate_local_path(path: &str) -> Result<(), String> {
+    if path.is_empty()
+        || !std::path::Path::new(path).is_absolute()
+        || path.starts_with(r"\\")
+        || path.starts_with("//")
+        || path.contains('\0')
+        || path.len() > 1024
+    {
+        return Err("Specify an absolute local log path".into());
+    }
+    Ok(())
+}
+
 impl Settings {
+    pub fn all_paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing: &String| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        if let Some(p) = &self.path {
+            push_unique(p);
+        }
+        for p in &self.paths {
+            push_unique(p);
+        }
+        out
+    }
+
+    pub fn parsed_exclusions(&self) -> Result<Vec<Network>, String> {
+        self.exclusions
+            .iter()
+            .map(|entry| {
+                let trimmed = entry.trim();
+                trimmed
+                    .parse::<Network>()
+                    .map_err(|e| format!("exclusion '{trimmed}': {e}"))
+            })
+            .collect()
+    }
+
     pub fn validate(&self, p: Protocol) -> Result<(), String> {
         use Protocol::*;
         Rule::new(self.threshold, self.window, self.duration).map_err(str::to_string)?;
-        if let Some(path) = &self.path
-            && (!std::path::Path::new(path).is_absolute()
-                || path.starts_with(r"\\")
-                || path.starts_with("//")
-                || path.contains('\0')
-                || path.len() > 1024)
+        if let Some(path) = &self.path {
+            validate_local_path(path)?;
+        }
+        for path in &self.paths {
+            validate_local_path(path.trim())?;
+        }
+        let all_paths = self.all_paths();
+        if all_paths.len() > 32 {
+            return Err("At most 32 log paths may be configured per protocol".into());
+        }
+        if self.ports.len() > 16 {
+            return Err("At most 16 custom ports may be configured per protocol".into());
+        }
+        if self.ports.contains(&0) {
+            return Err("Custom ports must be in 1..=65535".into());
+        }
+        if self.exclusions.len() > 128 {
+            return Err("At most 128 per-protocol exclusions may be configured".into());
+        }
+        self.parsed_exclusions()?;
+        if let Some(server_type) = &self.server_type
+            && (server_type.len() > 64 || server_type.bytes().any(|b| b < 0x20 || b == 0x7f))
         {
-            return Err("Specify an absolute local log path".into());
+            return Err("server_type must be at most 64 printable bytes".into());
         }
         if let Some(pattern) = &self.pattern {
-            if pattern.len() > 1024 || self.path.is_none() {
+            if pattern.len() > 1024 || all_paths.is_empty() {
                 return Err("Pattern requires a log file and at most 1024 bytes".into());
             }
             let re = regex::RegexBuilder::new(pattern)
@@ -220,13 +359,23 @@ impl Settings {
             }
         }
         if self.enabled {
-            if self.path.is_none() && !matches!(p, Rdp | MsSql | MySql | OpenSsh | MsVpn) {
-                return Err("Log path required".into());
+            if self.monitor_mode != MonitorMode::Logs && !is_traffic_capable(p) {
+                return Err("Traffic monitoring is not supported for this protocol".into());
             }
-            if (p == WebForms || (matches!(p, Rdp | MsVpn) && self.path.is_some()))
-                && self.pattern.is_none()
-            {
-                return Err("Provide a failure regex with (?P<ip>...)".into());
+            match self.monitor_mode {
+                MonitorMode::Traffic => {}
+                MonitorMode::Logs | MonitorMode::Both => {
+                    if all_paths.is_empty()
+                        && !matches!(p, Rdp | MsSql | MySql | OpenSsh | MsVpn)
+                    {
+                        return Err("Log path required".into());
+                    }
+                    if (p == WebForms || (matches!(p, Rdp | MsVpn) && !all_paths.is_empty()))
+                        && self.pattern.is_none()
+                    {
+                        return Err("Provide a failure regex with (?P<ip>...)".into());
+                    }
+                }
             }
         }
         Ok(())
@@ -323,6 +472,12 @@ impl Config {
                 enabled: m.enabled,
                 path: m.path,
                 pattern: m.pattern,
+                paths: m.paths,
+                monitor_mode: m.monitor_mode,
+                traffic_method: m.traffic_method,
+                ports: m.ports,
+                exclusions: m.exclusions,
+                server_type: m.server_type,
                 ..Settings::default()
             };
             match (m.threshold, m.window_secs, m.ban_secs) {
@@ -569,5 +724,187 @@ mod tests {
             };
             assert!(c.validate().is_err(), "expected error for token");
         }
+    }
+
+    #[test]
+    fn extended_settings_paths_traffic_ports_exclusions_and_server_type() {
+        assert_eq!(parse_monitor_mode("logs"), Ok(MonitorMode::Logs));
+        assert_eq!(parse_monitor_mode(" TRAFFIC "), Ok(MonitorMode::Traffic));
+        assert_eq!(parse_monitor_mode("Both"), Ok(MonitorMode::Both));
+        assert!(parse_monitor_mode("invalid").is_err());
+
+        assert_eq!(parse_traffic_method("npcap"), Ok(TrafficMethod::Npcap));
+        assert_eq!(
+            parse_traffic_method("RAW_SOCKETS"),
+            Ok(TrafficMethod::RawSockets)
+        );
+        assert!(parse_traffic_method("libpcap").is_err());
+
+        // all_paths merges path + paths, trimming and deduplicating while preserving order
+        let s = Settings {
+            enabled: true,
+            path: Some(r"C:\inetpub\logs\LogFiles\FTPSVC1".into()),
+            paths: vec![
+                r" C:\inetpub\logs\LogFiles\FTPSVC2 ".into(),
+                r"C:\inetpub\logs\LogFiles\FTPSVC1".into(),
+                r"C:\inetpub\logs\LogFiles\FTPSVC3".into(),
+            ],
+            monitor_mode: MonitorMode::Both,
+            traffic_method: TrafficMethod::RawSockets,
+            ports: vec![21, 2121],
+            exclusions: vec!["192.0.2.50".into(), "10.10.0.0/16".into()],
+            server_type: Some("iis_ftp".into()),
+            ..Settings::default()
+        };
+        assert_eq!(
+            s.all_paths(),
+            vec![
+                r"C:\inetpub\logs\LogFiles\FTPSVC1",
+                r"C:\inetpub\logs\LogFiles\FTPSVC2",
+                r"C:\inetpub\logs\LogFiles\FTPSVC3",
+            ]
+        );
+        assert_eq!(s.parsed_exclusions().unwrap().len(), 2);
+        assert!(s.validate(Protocol::Ftp).is_ok());
+
+        // Traffic-only mode allowed WITHOUT log paths for traffic-capable protocols
+        for proto in [
+            Protocol::Rdp,
+            Protocol::Ftp,
+            Protocol::Http,
+            Protocol::Imap,
+            Protocol::Pop3,
+            Protocol::Smtp,
+            Protocol::Sip,
+            Protocol::RdWebAccess,
+        ] {
+            let traffic_only = Settings {
+                enabled: true,
+                monitor_mode: MonitorMode::Traffic,
+                traffic_method: TrafficMethod::Npcap,
+                ports: vec![8080],
+                ..Settings::default()
+            };
+            assert!(
+                traffic_only.validate(proto).is_ok(),
+                "expected traffic-only valid for {proto:?}"
+            );
+        }
+
+        // Traffic-only rejected for non-traffic-capable protocols
+        for proto in [
+            Protocol::MySql,
+            Protocol::MsSql,
+            Protocol::OpenSsh,
+            Protocol::WebForms,
+            Protocol::MsVpn,
+        ] {
+            let traffic_only = Settings {
+                enabled: true,
+                monitor_mode: MonitorMode::Traffic,
+                ..Settings::default()
+            };
+            assert!(
+                traffic_only.validate(proto).is_err(),
+                "expected traffic-only rejected for {proto:?}"
+            );
+        }
+
+        // Both mode still requires a log path for non-EventLog protocols (e.g. FTP)
+        let both_no_path = Settings {
+            enabled: true,
+            monitor_mode: MonitorMode::Both,
+            ..Settings::default()
+        };
+        assert!(both_no_path.validate(Protocol::Ftp).is_err());
+        assert!(both_no_path.validate(Protocol::Rdp).is_ok());
+
+        // Pattern works when path is None but paths is non-empty
+        let paths_only_pattern = Settings {
+            enabled: true,
+            path: None,
+            paths: vec![r"C:\Logs\custom.log".into()],
+            pattern: Some(r"^FAIL (?P<ip>\S+)$".into()),
+            ..Settings::default()
+        };
+        assert!(paths_only_pattern.validate(Protocol::WebForms).is_ok());
+        assert!(paths_only_pattern.validate(Protocol::Rdp).is_ok());
+
+        // Validation boundaries: >32 paths, UNC path, port 0, >16 ports, bad exclusion, >128 exclusions
+        let too_many_paths = Settings {
+            paths: (0..33).map(|i| format!(r"C:\Logs\dir{i}")).collect(),
+            ..Settings::default()
+        };
+        assert!(too_many_paths.validate(Protocol::Ftp).is_err());
+
+        let unc_extra_path = Settings {
+            paths: vec![r"\\server\share\ftp.log".into()],
+            ..Settings::default()
+        };
+        assert!(unc_extra_path.validate(Protocol::Ftp).is_err());
+
+        let zero_port = Settings {
+            ports: vec![21, 0],
+            ..Settings::default()
+        };
+        assert!(zero_port.validate(Protocol::Ftp).is_err());
+
+        let too_many_ports = Settings {
+            ports: (1..=17).collect(),
+            ..Settings::default()
+        };
+        assert!(too_many_ports.validate(Protocol::Ftp).is_err());
+
+        let bad_excl = Settings {
+            exclusions: vec!["not-a-network".into()],
+            ..Settings::default()
+        };
+        assert!(bad_excl.validate(Protocol::Rdp).is_err());
+
+        let too_many_excl = Settings {
+            exclusions: (0..129).map(|i| format!("192.0.2.{}/32", i % 250 + 1)).collect(),
+            ..Settings::default()
+        };
+        assert!(too_many_excl.validate(Protocol::Rdp).is_err());
+
+        // Legacy JSON override deserializes seamlessly with serde(default)
+        let legacy_json = r#"{"enabled":true,"threshold":5,"window":300,"duration":3600,"path":null,"pattern":null,"revision":2}"#;
+        let legacy: Settings = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.monitor_mode, MonitorMode::Logs);
+        assert_eq!(legacy.traffic_method, TrafficMethod::Npcap);
+        assert!(legacy.paths.is_empty());
+        assert!(legacy.ports.is_empty());
+        assert!(legacy.exclusions.is_empty());
+        assert_eq!(legacy.server_type, None);
+
+        // TOML parsing with new module fields
+        let custom_toml = r#"
+firewall = "observe"
+database = "guard.sqlite3"
+poll_secs = 2
+retention_secs = 86400
+trusted = []
+
+[protocols.ftp]
+enabled = true
+threshold = 4
+window_secs = 300
+ban_secs = 3600
+paths = ["C:\\inetpub\\logs\\LogFiles\\FTPSVC1", "C:\\inetpub\\logs\\LogFiles\\FTPSVC2"]
+monitor_mode = "both"
+traffic_method = "raw_sockets"
+ports = [21, 2121]
+exclusions = ["192.0.2.50/32"]
+server_type = "iis_ftp"
+"#;
+        let parsed = Config::parse(custom_toml).unwrap();
+        let ftp = &parsed.modules[&Protocol::Ftp];
+        assert!(ftp.enabled);
+        assert_eq!(ftp.all_paths().len(), 2);
+        assert_eq!(ftp.monitor_mode, MonitorMode::Both);
+        assert_eq!(ftp.traffic_method, TrafficMethod::RawSockets);
+        assert_eq!(ftp.ports, vec![21, 2121]);
+        assert_eq!(ftp.exclusions, vec!["192.0.2.50/32"]);
+        assert_eq!(ftp.server_type.as_deref(), Some("iis_ftp"));
     }
 }

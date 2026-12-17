@@ -306,12 +306,65 @@ impl Control {
                             .filter(|s| !s.is_empty());
 
                         let cur = &self.sources.config.modules[&proto];
+                        let paths = item
+                            .get("paths")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| cur.paths.clone());
+                        let monitor_mode = match item.get("monitor_mode").and_then(Value::as_str) {
+                            Some(s) => crate::config::parse_monitor_mode(s)
+                                .map_err(anyhow::Error::msg)?,
+                            None => cur.monitor_mode,
+                        };
+                        let traffic_method =
+                            match item.get("traffic_method").and_then(Value::as_str) {
+                                Some(s) => crate::config::parse_traffic_method(s)
+                                    .map_err(anyhow::Error::msg)?,
+                                None => cur.traffic_method,
+                            };
+                        let ports = item
+                            .get("ports")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_u64().and_then(|n| u16::try_from(n).ok()))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| cur.ports.clone());
+                        let exclusions = item
+                            .get("exclusions")
+                            .and_then(Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| cur.exclusions.clone());
+                        let server_type = match item.get("server_type") {
+                            Some(Value::Null) => None,
+                            Some(Value::String(s)) => {
+                                let t = s.trim();
+                                (!t.is_empty()).then(|| t.to_owned())
+                            }
+                            _ => cur.server_type.clone(),
+                        };
+
                         if cur.enabled != enabled
                             || cur.threshold != threshold
                             || cur.window != window
                             || cur.duration != duration
                             || cur.path != path
                             || cur.pattern != pattern
+                            || cur.paths != paths
+                            || cur.monitor_mode != monitor_mode
+                            || cur.traffic_method != traffic_method
+                            || cur.ports != ports
+                            || cur.exclusions != exclusions
+                            || cur.server_type != server_type
                         {
                             let rev = cur.revision;
                             self.sources.configure(
@@ -325,6 +378,12 @@ impl Control {
                                     path,
                                     pattern,
                                     revision: rev,
+                                    paths,
+                                    monitor_mode,
+                                    traffic_method,
+                                    ports,
+                                    exclusions,
+                                    server_type,
                                 },
                             )?;
                         }
@@ -547,6 +606,7 @@ impl Control {
             .filter(|ip| !trusted.iter().any(|net| net.contains(*ip)))
             .collect();
         m.engine.set_trusted(trusted);
+        self.sources.sync_exclusions(&mut m.engine)?;
         if let Some(fw) = &mut self.firewall {
             if rescan {
                 self.reconciler = Reconciler::from_applied(fw.inventory()?);
@@ -691,7 +751,25 @@ impl Control {
                 path,
                 pattern,
                 revision,
+                paths,
+                monitor_mode,
+                traffic_method,
+                ports,
+                exclusions,
+                server_type,
             } => {
+                let monitor_mode = match monitor_mode {
+                    Some(raw) => {
+                        crate::config::parse_monitor_mode(&raw).map_err(anyhow::Error::msg)?
+                    }
+                    None => crate::config::MonitorMode::default(),
+                };
+                let traffic_method = match traffic_method {
+                    Some(raw) => {
+                        crate::config::parse_traffic_method(&raw).map_err(anyhow::Error::msg)?
+                    }
+                    None => crate::config::TrafficMethod::default(),
+                };
                 return self.sources.configure(
                     m,
                     index,
@@ -703,6 +781,12 @@ impl Control {
                         path,
                         pattern,
                         revision,
+                        paths,
+                        monitor_mode,
+                        traffic_method,
+                        ports,
+                        exclusions,
+                        server_type,
                     },
                 );
             }
@@ -946,6 +1030,9 @@ impl Control {
             Request::DiscoverServices { apply } => {
                 return self.discover_services(m, apply, false);
             }
+            Request::TrafficInfo => {
+                return Ok(self.sources.traffic.info());
+            }
         }
         self.update(m, now, true)?;
         ensure!(
@@ -1168,6 +1255,12 @@ mod tests {
                 path: None,
                 pattern: None,
                 revision: 0,
+                paths: vec![],
+                monitor_mode: None,
+                traffic_method: None,
+                ports: vec![],
+                exclusions: vec![],
+                server_type: None,
             },
         )?;
         assert_eq!(saved["revision"], 1);
@@ -1251,6 +1344,12 @@ mod tests {
                 path: None,
                 pattern: None,
                 revision: 0,
+                paths: vec![],
+                monitor_mode: None,
+                traffic_method: None,
+                ports: vec![],
+                exclusions: vec![],
+                server_type: None,
             },
         )?;
         m.receive(
@@ -1713,6 +1812,12 @@ mod tests {
                 path: None,
                 pattern: None,
                 revision: 0,
+                paths: vec![],
+                monitor_mode: None,
+                traffic_method: None,
+                ports: vec![],
+                exclusions: vec![],
+                server_type: None,
             },
         )?;
         assert!(c.sources.is_overridden(Protocol::OpenSsh));
@@ -1789,6 +1894,39 @@ mod tests {
         assert_eq!(ipc_res["applied_count"], 0);
         assert!(ipc_res["detected"].is_array());
 
+        // TrafficInfo IPC handler smoke test & extended Configure fields
+        let ti = c.handle(&mut m, 105, Request::TrafficInfo)?;
+        assert!(ti["rdp_detected_port"].as_u64().unwrap_or(0) > 0);
+        assert!(ti["npcap_available"].is_boolean());
+        assert_eq!(ti["active_capture"], false);
+
+        let ftp_rev = c.sources.config.modules[&Protocol::Ftp].revision;
+        let saved_ext = c.handle(
+            &mut m,
+            106,
+            Request::Configure {
+                index: 1, // FTP
+                enabled: true,
+                threshold: 4,
+                window: 300,
+                duration: 3600,
+                path: Some(r"C:\inetpub\logs\LogFiles\FTPSVC1".into()),
+                pattern: None,
+                revision: ftp_rev,
+                paths: vec![r"C:\inetpub\logs\LogFiles\FTPSVC2".into()],
+                monitor_mode: Some("logs".into()),
+                traffic_method: Some("raw_sockets".into()),
+                ports: vec![21, 2121],
+                exclusions: vec!["192.0.2.50/32".into()],
+                server_type: Some("iis_ftp".into()),
+            },
+        )?;
+        assert_eq!(saved_ext["saved"], true);
+        let st = c.handle(&mut m, 106, Request::Status)?;
+        assert_eq!(st["protocols"][1]["ports"], json!([21, 2121]));
+        assert_eq!(st["protocols"][1]["exclusions"], json!(["192.0.2.50/32"]));
+        assert_eq!(st["protocols"][1]["server_type"], "iis_ftp");
+
         std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
@@ -1820,6 +1958,12 @@ mod integration {
                     path: Some(format!(r"C:\Logs\sample-{i}.log")),
                     pattern: Some(r"^FAIL (?P<ip>\S+)$".into()),
                     revision: 0,
+                    paths: vec![],
+                    monitor_mode: None,
+                    traffic_method: None,
+                    ports: vec![],
+                    exclusions: vec![],
+                    server_type: None,
                 };
                 assert_eq!(pipe::call(&name, &q)?["revision"], 1);
                 if i == 0 {
