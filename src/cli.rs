@@ -69,6 +69,9 @@ enum Command {
     Console {
         #[arg(default_value = "guard.toml")]
         config: PathBuf,
+        /// Enable verbose debug logging and mirror audit log lines to stderr.
+        #[arg(long)]
+        debug: bool,
     },
     /// Inspect owned Windows Firewall rules without making changes.
     FirewallAudit,
@@ -79,6 +82,19 @@ enum Command {
     Status,
     /// Show traffic capture diagnostics, Npcap availability, and detected RDP port.
     TrafficInfo,
+    /// Probe local Npcap/WinPcap DLL, interfaces, and RDP port without IPC.
+    TrafficProbe,
+    /// Show recent GuardObserver service log lines (guard.log).
+    Logs {
+        /// Number of trailing log lines to fetch (1..=1000).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u32).range(1..=1000))]
+        lines: u32,
+    },
+    /// Toggle persistent debug logging in the running GuardObserver service (on/off).
+    Debug {
+        #[arg(value_name = "on|off", action = clap::ArgAction::Set, value_parser = parse_debug_arg)]
+        state: bool,
+    },
     /// Fetch an atomic snapshot of status, blocked IPs, lists, and history.
     Snapshot {
         #[arg(long, default_value_t = 25, value_parser = clap::value_parser!(u32).range(1..=1000))]
@@ -353,6 +369,14 @@ fn parse_list_kind(s: &str) -> Result<ListKind, String> {
     }
 }
 
+fn parse_debug_arg(s: &str) -> Result<bool, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "on" | "true" | "1" => Ok(true),
+        "off" | "false" | "0" => Ok(false),
+        other => Err(format!("invalid debug state '{other}': expected on or off")),
+    }
+}
+
 fn parse_import_entries(raw: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in raw.trim_start_matches('\u{feff}').lines() {
@@ -439,6 +463,8 @@ fn dispatch(command: Command) -> Result<(Request, Option<&'static str>)> {
     let req = match command {
         Status => Request::Status,
         TrafficInfo => Request::TrafficInfo,
+        Logs { lines } => Request::ServiceLog { limit: lines },
+        Debug { state } => Request::SetDebug { enabled: state },
         Snapshot { limit } => Request::Snapshot {
             history_limit: limit,
         },
@@ -548,20 +574,45 @@ fn dispatch(command: Command) -> Result<(Request, Option<&'static str>)> {
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
     use Command::*;
+    let is_logs_cmd = matches!(cli.command, Logs { .. });
     let (req, section) = match cli.command {
         FirewallAudit => {
-            let ips = crate::firewall::WindowsFirewall::new()?.inventory()?;
+            let (inbound, outbound) = crate::firewall::WindowsFirewall::new()?.audit_details()?;
+            let all_ips: std::collections::BTreeSet<IpAddr> =
+                inbound.union(&outbound).copied().collect();
             println!(
                 "{}",
-                serde_json::json!({"managed_rules":ips.len(),"addresses":ips})
+                serde_json::json!({
+                    "managed_rules": inbound.len() + outbound.len(),
+                    "inbound_count": inbound.len(),
+                    "outbound_count": outbound.len(),
+                    "addresses": all_ips,
+                })
             );
             return Ok(());
+        }
+        TrafficProbe => {
+            return crate::local(
+                if cli.json {
+                    "traffic-probe-json"
+                } else {
+                    "traffic-probe"
+                },
+                PathBuf::new(),
+                vec![],
+            );
         }
         Init { path, force } => {
             return crate::local(if force { "init-force" } else { "init" }, path, vec![]);
         }
         Check { config } => return crate::local("check", config, vec![]),
-        Console { config } => return crate::local("console", config, vec![]),
+        Console { config, debug } => {
+            return crate::local(
+                if debug { "console-debug" } else { "console" },
+                config,
+                vec![],
+            );
+        }
         Service { config } => return crate::local("service", config, vec![]),
         Svc(sub) => {
             return match sub {
@@ -674,6 +725,16 @@ pub fn run() -> Result<()> {
         cmd => dispatch(cmd)?,
     };
     let response = crate::ipc::request(&req)?;
+    if is_logs_cmd && !cli.json {
+        if let Some(lines) = response.get("lines").and_then(Value::as_array) {
+            for line in lines {
+                if let Some(s) = line.as_str() {
+                    println!("{s}");
+                }
+            }
+        }
+        return Ok(());
+    }
     let value = match section {
         Some(key) => response
             .get(key)
@@ -1012,6 +1073,32 @@ mod tests {
         assert_eq!(ti_req, (Request::TrafficInfo, None));
         let wire_ti = serde_json::to_string(&ti_req.0).unwrap();
         assert_eq!(serde_json::from_str::<Request>(&wire_ti).unwrap(), ti_req.0);
+
+        // Logs, Debug, TrafficProbe, Console --debug
+        let logs_default = dispatch(parse("logs").command).unwrap();
+        assert_eq!(logs_default, (Request::ServiceLog { limit: 100 }, None));
+        let logs_custom = dispatch(parse("logs --lines 250").command).unwrap();
+        assert_eq!(logs_custom, (Request::ServiceLog { limit: 250 }, None));
+        let wire_logs = serde_json::to_string(&logs_custom.0).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&wire_logs).unwrap(), logs_custom.0);
+
+        let dbg_on = dispatch(parse("debug on").command).unwrap();
+        assert_eq!(dbg_on, (Request::SetDebug { enabled: true }, None));
+        let dbg_off = dispatch(parse("debug OFF").command).unwrap();
+        assert_eq!(dbg_off, (Request::SetDebug { enabled: false }, None));
+        let wire_dbg = serde_json::to_string(&dbg_on.0).unwrap();
+        assert_eq!(serde_json::from_str::<Request>(&wire_dbg).unwrap(), dbg_on.0);
+
+        assert!(matches!(parse("traffic-probe").command, Command::TrafficProbe));
+        assert!(parse("traffic-probe --json").json);
+        assert!(matches!(
+            parse("console guard.toml").command,
+            Command::Console { debug: false, .. }
+        ));
+        assert!(matches!(
+            parse("console guard.toml --debug").command,
+            Command::Console { debug: true, .. }
+        ));
     }
 
     #[test]
@@ -1024,6 +1111,9 @@ mod tests {
             "history --limit 1001",
             "history --protocol invalid",
             "history --decision bogus",
+            "logs --lines 0",
+            "logs --lines 1001",
+            "debug maybe",
             "snapshot --limit 0",
             "snapshot --limit 1001",
             "mode invalid",

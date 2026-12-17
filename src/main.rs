@@ -107,10 +107,19 @@ impl Monitor {
             .engine
             .failure(at, protocol, ip)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        anyhow::ensure!(
-            self.db.record(ev.record, at, ip, protocol, decision)?,
-            "concurrent observer on same database"
-        );
+        let recorded = match ev.username.as_deref() {
+            Some(user) => self.db.record_stream_with_user(
+                storage::label(protocol),
+                ev.record,
+                at,
+                ip,
+                protocol,
+                decision,
+                Some(user),
+            )?,
+            None => self.db.record(ev.record, at, ip, protocol, decision)?,
+        };
+        anyhow::ensure!(recorded, "concurrent observer on same database");
         Ok(Some(decision))
     }
 
@@ -228,6 +237,39 @@ fn run_discover(json_output: bool) -> Result<()> {
     Ok(())
 }
 
+fn run_traffic_probe(json_output: bool) -> Result<()> {
+    let summary = traffic::probe_summary();
+    if json_output {
+        println!("{summary}");
+        return Ok(());
+    }
+    let avail = summary["npcap_available"].as_bool().unwrap_or(false);
+    let rdp_port = summary["rdp_detected_port"].as_u64().unwrap_or(3389);
+    println!("RDP detected port: {rdp_port}");
+    if avail {
+        let path = summary["npcap_path"].as_str().unwrap_or("<unknown>");
+        println!("Npcap/WinPcap: available ({path})");
+    } else {
+        println!("Npcap/WinPcap: unavailable");
+    }
+    if let Some(err) = summary["npcap_error"].as_str() {
+        println!("Npcap error: {err}");
+    }
+    if let Some(ifaces) = summary["npcap_interfaces"].as_array() {
+        println!("Npcap interfaces ({}):", ifaces.len());
+        for (idx, item) in ifaces.iter().enumerate() {
+            let name = item["name"].as_str().unwrap_or("");
+            let desc = item["description"].as_str().unwrap_or("");
+            if desc.is_empty() {
+                println!("  [{idx}] {name}");
+            } else {
+                println!("  [{idx}] {desc} ({name})");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn svc_install(
     path: std::path::PathBuf,
     manual: bool,
@@ -295,7 +337,10 @@ fn local(command: &str, path: std::path::PathBuf, files: Vec<std::path::PathBuf>
             anyhow::ensure!(path.is_absolute(), "absolute configuration path required");
             service::dispatch(path)?;
         }
-        Some("console") => service::console(&path)?,
+        Some("console") => service::console(&path, false)?,
+        Some("console-debug") => service::console(&path, true)?,
+        Some("traffic-probe") => run_traffic_probe(false)?,
+        Some("traffic-probe-json") => run_traffic_probe(true)?,
         Some("svc-uninstall") => {
             service::uninstall()?;
             println!("Uninstalled GuardObserver Windows service");
@@ -333,6 +378,7 @@ mod tests {
             record,
             at: 100 + record,
             ip: Some("192.0.2.1".parse().unwrap()),
+            username: None,
         }
     }
     #[test]

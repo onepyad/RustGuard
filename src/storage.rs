@@ -57,7 +57,8 @@ impl Store {
                 record INTEGER NOT NULL CHECK(record >= 0),
                 at INTEGER NOT NULL CHECK(at >= 0),
                 ip TEXT NOT NULL,
-                protocol TEXT NOT NULL, decision TEXT NOT NULL, until_at INTEGER
+                protocol TEXT NOT NULL, decision TEXT NOT NULL, until_at INTEGER,
+                username TEXT
              ) STRICT;
              CREATE INDEX IF NOT EXISTS failures_time ON failures(at);
              CREATE TABLE IF NOT EXISTS reset_log(ip TEXT PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
@@ -94,6 +95,21 @@ impl Store {
              UPDATE checkpoint SET last_record=NULL;
              COMMIT;",
         )?;
+        let has_username = {
+            let mut stmt = db.prepare("PRAGMA table_info(failures)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for col in cols {
+                if col? == "username" {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_username {
+            db.execute("ALTER TABLE failures ADD COLUMN username TEXT", [])?;
+        }
         Ok(Self(db))
     }
 
@@ -175,6 +191,28 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_debug_logging(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='debug_logging'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    }
+
+    pub fn set_debug_logging(&self, enabled: bool) -> Result<()> {
+        let val = if enabled { "1" } else { "0" };
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('debug_logging',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [val],
+        )?;
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn clear_override(&self, p: Protocol) -> Result<()> {
         self.0
@@ -244,7 +282,7 @@ impl Store {
         decision: Option<&str>,
     ) -> Result<Vec<Value>> {
         let mut stmt = self.0.prepare(
-            "SELECT record, at, ip, protocol, decision, until_at
+            "SELECT record, at, ip, protocol, decision, until_at, username
              FROM failures
              WHERE (?1 IS NULL OR protocol = ?1)
                AND (?2 IS NULL OR decision = ?2)
@@ -259,6 +297,7 @@ impl Store {
                 "protocol": r.get::<_, String>(3)?,
                 "decision": r.get::<_, String>(4)?,
                 "until": r.get::<_, Option<u64>>(5)?,
+                "username": r.get::<_, Option<String>>(6)?,
             }))
         })?;
         rows.collect()
@@ -317,6 +356,21 @@ impl Store {
         protocol: Protocol,
         decision: crate::Decision,
     ) -> Result<bool> {
+        self.record_stream_with_user(stream_key, record, at, ip, protocol, decision, None)
+    }
+
+    /// Records a failure under an explicit cursor stream key with an optional username.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_stream_with_user(
+        &mut self,
+        stream_key: &str,
+        record: u64,
+        at: u64,
+        ip: IpAddr,
+        protocol: Protocol,
+        decision: crate::Decision,
+        username: Option<&str>,
+    ) -> Result<bool> {
         use crate::Decision::*;
         let (action, until) = match decision {
             Counted(_) => ("counted", None),
@@ -338,8 +392,8 @@ impl Store {
             return Ok(false);
         }
         tx.execute(
-            "INSERT INTO failures(record, at, ip, protocol,decision,until_at) VALUES(?1, ?2, ?3, ?4,?5,?6)",
-            params![record, at, ip.to_string(), label(protocol),action,until],
+            "INSERT INTO failures(record, at, ip, protocol, decision, until_at, username) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![record, at, ip.to_string(), label(protocol), action, until, username],
         )?;
         tx.commit()?;
         Ok(true)
@@ -539,7 +593,7 @@ impl Store {
     #[allow(dead_code)]
     pub fn events_since_seq(&self, after_seq: u64, limit: u32) -> Result<Vec<(u64, Value)>> {
         let mut stmt = self.0.prepare(
-            "SELECT seq, at, ip, protocol, decision, until_at
+            "SELECT seq, at, ip, protocol, decision, until_at, username
              FROM failures
              WHERE seq > ?1
              ORDER BY seq ASC
@@ -552,6 +606,7 @@ impl Store {
             let protocol: String = r.get(3)?;
             let decision: String = r.get(4)?;
             let until: Option<u64> = r.get(5)?;
+            let username: Option<String> = r.get(6)?;
             Ok((
                 seq,
                 json!({
@@ -561,6 +616,7 @@ impl Store {
                     "protocol": protocol,
                     "decision": decision,
                     "until": until,
+                    "username": username,
                 }),
             ))
         })?;
@@ -933,6 +989,64 @@ mod tests {
         // Idempotent second call
         db.mark_autodiscovery_done()?;
         assert!(db.is_autodiscovery_done()?);
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_failures_table_and_stores_username() -> Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "guard-legacy-user-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        {
+            let raw = Connection::open(&path)?;
+            raw.execute_batch(
+                "CREATE TABLE failures (
+                    seq INTEGER PRIMARY KEY,
+                    record INTEGER NOT NULL CHECK(record >= 0),
+                    at INTEGER NOT NULL CHECK(at >= 0),
+                    ip TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    decision TEXT NOT NULL,
+                    until_at INTEGER
+                 ) STRICT;
+                 INSERT INTO failures(record, at, ip, protocol, decision, until_at)
+                 VALUES(1, 1000, '192.0.2.1', 'rdp', 'counted', NULL);",
+            )?;
+        }
+
+        let mut db = Store::open(&path)?;
+        let ip: IpAddr = "192.0.2.2".parse().unwrap();
+        assert!(db.record_stream_with_user(
+            "rdp",
+            2,
+            1005,
+            ip,
+            Protocol::Rdp,
+            crate::Decision::BlockUntil(4605),
+            Some("CORP\\Administrator"),
+        )?);
+
+        let rows = db.query_history(10, 0, None, None)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["record"], 2);
+        assert_eq!(rows[0]["username"], "CORP\\Administrator");
+        assert_eq!(rows[1]["record"], 1);
+        assert!(rows[1]["username"].is_null());
+
+        let events = db.events_since_seq(0, 10)?;
+        assert_eq!(events.len(), 2);
+        assert!(events[0].1["username"].is_null());
+        assert_eq!(events[1].1["username"], "CORP\\Administrator");
+
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
         Ok(())
     }
 }

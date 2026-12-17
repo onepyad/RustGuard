@@ -119,38 +119,118 @@ fn wpcap_candidate_paths() -> Vec<String> {
     ]
 }
 
-/// Probes dynamically for Npcap or WinPcap (`wpcap.dll`) without static linking.
-/// Checks `%SystemRoot%\System32\Npcap\wpcap.dll` first, then `%SystemRoot%\System32\wpcap.dll`.
-pub fn probe_npcap() -> (bool, Option<String>) {
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+fn load_wpcap_module(path: &str) -> Result<windows_sys::Win32::Foundation::HMODULE, String> {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW, LoadLibraryW,
+    };
 
+    let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+    // SAFETY: wide is NUL-terminated UTF-16; returned HMODULE is freed by caller.
+    let module =
+        unsafe { LoadLibraryExW(wide.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+    if !module.is_null() {
+        return Ok(module);
+    }
+    let ex_err = std::io::Error::last_os_error();
+    // SAFETY: wide is NUL-terminated UTF-16; returned HMODULE is freed by caller.
+    let fallback = unsafe { LoadLibraryW(wide.as_ptr()) };
+    if !fallback.is_null() {
+        return Ok(fallback);
+    }
+    let fallback_err = std::io::Error::last_os_error();
+    Err(format!(
+        "LoadLibraryExW({path}) failed: {ex_err}; LoadLibraryW fallback failed: {fallback_err}"
+    ))
+}
+
+fn probe_npcap_detailed() -> (bool, Option<String>, Option<String>) {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+
+    let mut errors = Vec::new();
     for candidate in wpcap_candidate_paths() {
-        let wide: Vec<u16> = candidate.encode_utf16().chain([0]).collect();
-        // SAFETY: wide is NUL-terminated UTF-16; handle is freed before returning.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        if module.is_null() {
-            continue;
-        }
+        let module = match load_wpcap_module(&candidate) {
+            Ok(m) => m,
+            Err(err) => {
+                errors.push(err);
+                continue;
+            }
+        };
         // SAFETY: module is a live HMODULE; symbol name is NUL-terminated ASCII.
-        let found = unsafe { GetProcAddress(module, c"pcap_open_live".as_ptr().cast::<u8>()).is_some() };
-        // SAFETY: module was returned by LoadLibraryW above.
+        let found =
+            unsafe { GetProcAddress(module, c"pcap_open_live".as_ptr().cast::<u8>()).is_some() };
+        // SAFETY: module was returned by load_wpcap_module above.
         unsafe {
             FreeLibrary(module);
         }
         if found {
-            return (true, Some(candidate));
+            return (true, Some(candidate), None);
         }
+        errors.push(format!("{candidate}: missing symbol pcap_open_live"));
     }
-    (false, None)
+    let err = (!errors.is_empty()).then(|| errors.join(" | "));
+    (false, None, err)
 }
 
-#[derive(Debug, Clone, Copy)]
+/// Probes dynamically for Npcap or WinPcap (`wpcap.dll`) without static linking.
+/// Checks `%SystemRoot%\System32\Npcap\wpcap.dll` first, then `%SystemRoot%\System32\wpcap.dll`.
+pub fn probe_npcap() -> (bool, Option<String>) {
+    let (avail, path, _) = probe_npcap_detailed();
+    (avail, path)
+}
+
+/// Local traffic-capture environment probe (safe to run without IPC or a running service).
+pub fn probe_summary() -> Value {
+    let (npcap_available, npcap_path, load_error) = probe_npcap_detailed();
+    let (npcap_interfaces, npcap_error) = if npcap_available
+        && let Some(path) = npcap_path.as_deref()
+    {
+        match npcap::enumerate_interfaces(path) {
+            Ok(devs) => {
+                let list: Vec<Value> = devs
+                    .into_iter()
+                    .map(|(name, description)| {
+                        json!({
+                            "name": name,
+                            "description": description,
+                        })
+                    })
+                    .collect();
+                (list, None)
+            }
+            Err(err) => (Vec::new(), Some(err)),
+        }
+    } else {
+        (Vec::new(), load_error)
+    };
+    json!({
+        "npcap_available": npcap_available,
+        "npcap_path": npcap_path,
+        "rdp_detected_port": detect_rdp_port(),
+        "npcap_interfaces": npcap_interfaces,
+        "npcap_error": npcap_error,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrafficEvent {
+    Failure {
+        protocol: Protocol,
+        ip: IpAddr,
+        at: u64,
+        username: Option<String>,
+        reason: &'static str,
+    },
+    DebugLine(String),
+}
+
+#[derive(Debug, Clone)]
 struct RdpFlow {
     started_at: u64,
     last_at: u64,
     saw_handshake: bool,
     bytes: usize,
+    username: Option<String>,
 }
 
 /// Pure-Rust network packet decoder and protocol authentication failure analyzer.
@@ -159,8 +239,11 @@ struct RdpFlow {
 pub struct PacketAnalyzer {
     ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
     rdp_flows: BTreeMap<(IpAddr, u16, u16), RdpFlow>,
+    flow_users: BTreeMap<(Protocol, IpAddr, u16, u16), (u64, String)>,
     sip_challenges: BTreeMap<(IpAddr, String), (u64, u32)>,
     sip_recent_401: BTreeMap<IpAddr, (u64, u32)>,
+    sip_call_users: BTreeMap<(IpAddr, String), (u64, String)>,
+    sip_last_users: BTreeMap<IpAddr, (u64, String)>,
 }
 
 impl PacketAnalyzer {
@@ -168,8 +251,11 @@ impl PacketAnalyzer {
         Self {
             ports_by_proto,
             rdp_flows: BTreeMap::new(),
+            flow_users: BTreeMap::new(),
             sip_challenges: BTreeMap::new(),
             sip_recent_401: BTreeMap::new(),
+            sip_call_users: BTreeMap::new(),
+            sip_last_users: BTreeMap::new(),
         }
     }
 
@@ -179,72 +265,132 @@ impl PacketAnalyzer {
             .is_some_and(|ports| ports.contains(&port))
     }
 
+    fn proto_for_port(&self, port: u16) -> Option<Protocol> {
+        for (&proto, ports) in &self.ports_by_proto {
+            if ports.contains(&port) {
+                return Some(proto);
+            }
+        }
+        None
+    }
+
     /// Strips a 14-byte Ethernet II header plus optional 802.1Q / QinQ VLAN tags
     /// and delegates the IPv4/IPv6 payload to [`Self::inspect_ip_packet`].
-    pub fn inspect_ethernet_frame(&mut self, data: &[u8], now: u64) -> Option<(Protocol, IpAddr)> {
+    pub fn inspect_ethernet_frame(
+        &mut self,
+        data: &[u8],
+        now: u64,
+        debug: bool,
+    ) -> Vec<TrafficEvent> {
         if data.len() < 14 {
-            return None;
+            return Vec::new();
         }
         let mut ethertype = u16::from_be_bytes([data[12], data[13]]);
         let mut offset = 14usize;
         let mut vlan_hops = 0u8;
         while matches!(ethertype, 0x8100 | 0x88A8) && vlan_hops < 4 {
             if offset + 4 > data.len() {
-                return None;
+                return Vec::new();
             }
             ethertype = u16::from_be_bytes([data[offset + 2], data[offset + 3]]);
             offset += 4;
             vlan_hops += 1;
         }
         if matches!(ethertype, 0x0800 | 0x86DD) {
-            self.inspect_ip_packet(&data[offset..], now)
+            self.inspect_ip_packet(&data[offset..], now, debug)
         } else {
-            None
+            Vec::new()
         }
     }
 
     /// Decodes a raw IPv4 or IPv6 packet (with TCP or UDP transport) and inspects
-    /// it for authentication failures on configured protocols.
-    pub fn inspect_ip_packet(&mut self, data: &[u8], now: u64) -> Option<(Protocol, IpAddr)> {
+    /// it for authentication failures and optional debug telemetry on configured protocols.
+    pub fn inspect_ip_packet(&mut self, data: &[u8], now: u64, debug: bool) -> Vec<TrafficEvent> {
         if data.is_empty() {
-            return None;
+            return Vec::new();
         }
         let version = data[0] >> 4;
-        let (src_ip, dst_ip, proto, l4) = match version {
-            4 => decode_ipv4(data)?,
-            6 => decode_ipv6(data)?,
-            _ => return None,
+        let Some((src_ip, dst_ip, proto, l4)) = (match version {
+            4 => decode_ipv4(data),
+            6 => decode_ipv6(data),
+            _ => None,
+        }) else {
+            return Vec::new();
         };
 
         match proto {
             6 => {
                 // TCP
                 if l4.len() < 20 {
-                    return None;
+                    return Vec::new();
                 }
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);
                 let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
                 let data_offset = ((l4[12] >> 4) as usize) * 4;
                 if data_offset < 20 || data_offset > l4.len() {
-                    return None;
+                    return Vec::new();
                 }
                 let flags = l4[13];
                 let payload = &l4[data_offset..];
-                self.inspect_tcp(src_ip, dst_ip, src_port, dst_port, flags, payload, now)
+                self.inspect_tcp(
+                    src_ip, dst_ip, src_port, dst_port, flags, payload, now, debug,
+                )
             }
             17 => {
                 // UDP
                 if l4.len() < 8 {
-                    return None;
+                    return Vec::new();
                 }
                 let src_port = u16::from_be_bytes([l4[0], l4[1]]);
+                let dst_port = u16::from_be_bytes([l4[2], l4[3]]);
                 let udp_len = u16::from_be_bytes([l4[4], l4[5]]) as usize;
                 let end = udp_len.clamp(8, l4.len());
                 let payload = &l4[8..end];
-                self.inspect_udp(dst_ip, src_port, payload, now)
+                self.inspect_udp(src_ip, dst_ip, src_port, dst_port, payload, now, debug)
             }
-            _ => None,
+            _ => Vec::new(),
         }
+    }
+
+    fn record_flow_user(
+        &mut self,
+        proto: Protocol,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_port: u16,
+        user: String,
+        now: u64,
+    ) {
+        if self.flow_users.len() >= MAX_FLOW_TABLE {
+            let cutoff = now.saturating_sub(300);
+            self.flow_users.retain(|_, (ts, _)| *ts >= cutoff);
+            while self.flow_users.len() >= MAX_FLOW_TABLE {
+                if let Some(oldest) = self
+                    .flow_users
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| *k)
+                {
+                    self.flow_users.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        self.flow_users
+            .insert((proto, client_ip, client_port, server_port), (now, user));
+    }
+
+    fn lookup_flow_user(
+        &self,
+        proto: Protocol,
+        client_ip: IpAddr,
+        client_port: u16,
+        server_port: u16,
+    ) -> Option<String> {
+        self.flow_users
+            .get(&(proto, client_ip, client_port, server_port))
+            .map(|(_, u)| u.clone())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -257,28 +403,120 @@ impl PacketAnalyzer {
         flags: u8,
         payload: &[u8],
         now: u64,
-    ) -> Option<(Protocol, IpAddr)> {
-        if (self.has_port(Protocol::Rdp, dst_port) || self.has_port(Protocol::Rdp, src_port))
-            && let Some(res) =
-                self.inspect_rdp_tcp(src_ip, dst_ip, src_port, dst_port, flags, payload, now)
+        debug: bool,
+    ) -> Vec<TrafficEvent> {
+        let mut events = Vec::new();
+
+        if debug
+            && (flags & TCP_SYN) != 0
+            && (flags & TCP_ACK) == 0
+            && let Some(proto) = self.proto_for_port(dst_port)
         {
-            return Some(res);
+            events.push(TrafficEvent::DebugLine(format!(
+                "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
+                crate::storage::label(proto)
+            )));
+        }
+
+        if self.has_port(Protocol::Rdp, dst_port) || self.has_port(Protocol::Rdp, src_port) {
+            self.inspect_rdp_tcp(
+                src_ip,
+                dst_ip,
+                src_port,
+                dst_port,
+                flags,
+                payload,
+                now,
+                debug,
+                &mut events,
+            );
+            if !events.is_empty() || payload.is_empty() {
+                return events;
+            }
         }
 
         if payload.is_empty() {
-            return None;
+            return events;
+        }
+
+        // Client -> Server username extraction (NEVER log or store passwords!).
+        if self.has_port(Protocol::Ftp, dst_port)
+            && let Some(user) = extract_user_command(payload)
+        {
+            if debug {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] attempt proto=ftp src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\""
+                )));
+            }
+            self.record_flow_user(Protocol::Ftp, src_ip, src_port, dst_port, user, now);
+        }
+
+        if self.has_port(Protocol::Imap, dst_port)
+            && let Some(user) = extract_imap_login_user(payload)
+        {
+            if debug {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] attempt proto=imap src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\""
+                )));
+            }
+            self.record_flow_user(Protocol::Imap, src_ip, src_port, dst_port, user, now);
+        }
+
+        if self.has_port(Protocol::Pop3, dst_port)
+            && let Some(user) = extract_user_command(payload)
+        {
+            if debug {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] attempt proto=pop3 src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\""
+                )));
+            }
+            self.record_flow_user(Protocol::Pop3, src_ip, src_port, dst_port, user, now);
+        }
+
+        if self.has_port(Protocol::Smtp, dst_port)
+            && let Some(user) = extract_smtp_user(payload)
+        {
+            if debug {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] attempt proto=smtp src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\""
+                )));
+            }
+            self.record_flow_user(Protocol::Smtp, src_ip, src_port, dst_port, user, now);
+        }
+
+        if (self.has_port(Protocol::Http, dst_port)
+            || self.has_port(Protocol::RdWebAccess, dst_port))
+            && let Some(user) = extract_http_basic_user(payload)
+        {
+            let proto = if self.has_port(Protocol::Http, dst_port) {
+                Protocol::Http
+            } else {
+                Protocol::RdWebAccess
+            };
+            if debug {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] attempt proto={} src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\"",
+                    crate::storage::label(proto)
+                )));
+            }
+            self.record_flow_user(proto, src_ip, src_port, dst_port, user, now);
+        }
+
+        if self.has_port(Protocol::Sip, dst_port) {
+            self.inspect_sip_request(src_ip, src_port, dst_port, payload, now, debug, &mut events);
         }
 
         // Server -> Client protocol response inspection (src_port is the service port,
         // dst_ip is the remote client address).
         if self.has_port(Protocol::Ftp, src_port) && contains_bytes(payload, b"530 ") {
-            return Some((Protocol::Ftp, dst_ip));
+            let user = self.lookup_flow_user(Protocol::Ftp, dst_ip, dst_port, src_port);
+            push_failure(&mut events, debug, Protocol::Ftp, dst_ip, now, user, "ftp_530");
+            return events;
         }
 
-        if self.has_port(Protocol::Sip, src_port)
-            && let Some(res) = self.inspect_sip_response(dst_ip, payload, now)
-        {
-            return Some(res);
+        if self.has_port(Protocol::Sip, src_port) {
+            self.inspect_sip_response(dst_ip, payload, now, debug, &mut events);
+            return events;
         }
 
         if (self.has_port(Protocol::Http, src_port)
@@ -290,38 +528,54 @@ impl PacketAnalyzer {
             } else {
                 Protocol::RdWebAccess
             };
-            return Some((proto, dst_ip));
+            let user = self.lookup_flow_user(proto, dst_ip, dst_port, src_port);
+            push_failure(&mut events, debug, proto, dst_ip, now, user, "http_401");
+            return events;
         }
 
         if self.has_port(Protocol::Smtp, src_port) && is_smtp_535(payload) {
-            return Some((Protocol::Smtp, dst_ip));
+            let user = self.lookup_flow_user(Protocol::Smtp, dst_ip, dst_port, src_port);
+            push_failure(&mut events, debug, Protocol::Smtp, dst_ip, now, user, "smtp_535");
+            return events;
         }
 
         if self.has_port(Protocol::Imap, src_port) && is_imap_auth_no(payload) {
-            return Some((Protocol::Imap, dst_ip));
+            let user = self.lookup_flow_user(Protocol::Imap, dst_ip, dst_port, src_port);
+            push_failure(&mut events, debug, Protocol::Imap, dst_ip, now, user, "imap_no");
+            return events;
         }
 
         if self.has_port(Protocol::Pop3, src_port) && is_pop3_auth_err(payload) {
-            return Some((Protocol::Pop3, dst_ip));
+            let user = self.lookup_flow_user(Protocol::Pop3, dst_ip, dst_port, src_port);
+            push_failure(&mut events, debug, Protocol::Pop3, dst_ip, now, user, "pop3_err");
+            return events;
         }
 
-        None
+        events
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn inspect_udp(
         &mut self,
+        src_ip: IpAddr,
         dst_ip: IpAddr,
         src_port: u16,
+        dst_port: u16,
         payload: &[u8],
         now: u64,
-    ) -> Option<(Protocol, IpAddr)> {
+        debug: bool,
+    ) -> Vec<TrafficEvent> {
+        let mut events = Vec::new();
         if payload.is_empty() {
-            return None;
+            return events;
+        }
+        if self.has_port(Protocol::Sip, dst_port) {
+            self.inspect_sip_request(src_ip, src_port, dst_port, payload, now, debug, &mut events);
         }
         if self.has_port(Protocol::Sip, src_port) {
-            return self.inspect_sip_response(dst_ip, payload, now);
+            self.inspect_sip_response(dst_ip, payload, now, debug, &mut events);
         }
-        None
+        events
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -334,7 +588,9 @@ impl PacketAnalyzer {
         flags: u8,
         payload: &[u8],
         now: u64,
-    ) -> Option<(Protocol, IpAddr)> {
+        debug: bool,
+        events: &mut Vec<TrafficEvent>,
+    ) {
         let client_to_server = self.has_port(Protocol::Rdp, dst_port);
         let server_to_client = self.has_port(Protocol::Rdp, src_port);
 
@@ -349,22 +605,59 @@ impl PacketAnalyzer {
                         last_at: now,
                         saw_handshake: false,
                         bytes: 0,
+                        username: None,
                     },
                 );
-                return None;
+                return;
             }
-            if let Some(flow) = self.rdp_flows.get_mut(&key) {
-                flow.last_at = now;
-                flow.bytes = flow.bytes.saturating_add(payload.len());
-                if !payload.is_empty() {
+            if !payload.is_empty() {
+                let extracted_user = extract_rdp_mstshash(payload);
+                if let Some(ref user) = extracted_user
+                    && !self.rdp_flows.contains_key(&key)
+                {
+                    self.prune_rdp_flows(now);
+                    self.rdp_flows.insert(
+                        key,
+                        RdpFlow {
+                            started_at: now,
+                            last_at: now,
+                            saw_handshake: true,
+                            bytes: 0,
+                            username: None,
+                        },
+                    );
+                    let _ = user;
+                }
+                if let Some(flow) = self.rdp_flows.get_mut(&key) {
+                    flow.last_at = now;
+                    flow.bytes = flow.bytes.saturating_add(payload.len());
                     flow.saw_handshake = true;
+                    if let Some(user) = extracted_user {
+                        let is_new = flow.username.as_deref() != Some(user.as_str());
+                        if debug && is_new {
+                            events.push(TrafficEvent::DebugLine(format!(
+                                "[NPCAP] conn proto=rdp src={src_ip}:{src_port} -> :{dst_port} user=\"{user}\""
+                            )));
+                        }
+                        flow.username = Some(user);
+                    }
                     if contains_tls_fatal_alert(payload) {
-                        self.rdp_flows.remove(&key);
-                        return Some((Protocol::Rdp, src_ip));
+                        let user = self.rdp_flows.remove(&key).and_then(|f| f.username);
+                        push_failure(
+                            events,
+                            debug,
+                            Protocol::Rdp,
+                            src_ip,
+                            now,
+                            user,
+                            "tls_fatal_alert",
+                        );
                     }
                 }
+            } else if let Some(flow) = self.rdp_flows.get_mut(&key) {
+                flow.last_at = now;
             }
-            return None;
+            return;
         }
 
         if server_to_client {
@@ -375,24 +668,47 @@ impl PacketAnalyzer {
                 if !payload.is_empty() {
                     flow.saw_handshake = true;
                     if contains_tls_fatal_alert(payload) {
-                        self.rdp_flows.remove(&key);
-                        return Some((Protocol::Rdp, dst_ip));
+                        let user = self.rdp_flows.remove(&key).and_then(|f| f.username);
+                        push_failure(
+                            events,
+                            debug,
+                            Protocol::Rdp,
+                            dst_ip,
+                            now,
+                            user,
+                            "tls_fatal_alert",
+                        );
+                        return;
                     }
                 }
-                if (flags & (TCP_RST | TCP_FIN)) != 0 {
-                    let removed = self.rdp_flows.remove(&key)?;
-                    if removed.saw_handshake
-                        && now.saturating_sub(removed.started_at) <= RDP_FAIL_MAX_SECS
-                        && removed.bytes < RDP_FAIL_MAX_BYTES
-                    {
-                        return Some((Protocol::Rdp, dst_ip));
-                    }
+                if (flags & (TCP_RST | TCP_FIN)) != 0
+                    && let Some(removed) = self.rdp_flows.remove(&key)
+                    && removed.saw_handshake
+                    && now.saturating_sub(removed.started_at) <= RDP_FAIL_MAX_SECS
+                    && removed.bytes < RDP_FAIL_MAX_BYTES
+                {
+                    push_failure(
+                        events,
+                        debug,
+                        Protocol::Rdp,
+                        dst_ip,
+                        now,
+                        removed.username,
+                        "quick_disconnect",
+                    );
                 }
             } else if contains_tls_fatal_alert(payload) {
-                return Some((Protocol::Rdp, dst_ip));
+                push_failure(
+                    events,
+                    debug,
+                    Protocol::Rdp,
+                    dst_ip,
+                    now,
+                    None,
+                    "tls_fatal_alert",
+                );
             }
         }
-        None
     }
 
     fn prune_rdp_flows(&mut self, now: u64) {
@@ -414,31 +730,89 @@ impl PacketAnalyzer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn inspect_sip_request(
+        &mut self,
+        client_ip: IpAddr,
+        src_port: u16,
+        dst_port: u16,
+        payload: &[u8],
+        now: u64,
+        debug: bool,
+        events: &mut Vec<TrafficEvent>,
+    ) {
+        let Ok(text) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let Some(first_line) = text.lines().next().map(|l| l.trim_end_matches('\r')) else {
+            return;
+        };
+        if first_line.starts_with("SIP/2.0 ") {
+            return;
+        }
+        let user = extract_sip_username(text);
+        let call_id = extract_sip_call_id(text);
+        if let Some(ref u) = user {
+            self.prune_sip_tables(now);
+            if let Some(cid) = call_id {
+                self.sip_call_users
+                    .insert((client_ip, cid), (now, u.clone()));
+            }
+            self.sip_last_users.insert(client_ip, (now, u.clone()));
+        }
+        if debug && (first_line.starts_with("REGISTER ") || first_line.starts_with("INVITE ")) {
+            let u = user.as_deref().unwrap_or("-");
+            events.push(TrafficEvent::DebugLine(format!(
+                "[NPCAP] attempt proto=sip src={client_ip}:{src_port} -> :{dst_port} user=\"{u}\""
+            )));
+        }
+    }
+
+    fn lookup_sip_user(&self, client_ip: IpAddr, call_id: Option<&str>, text: &str) -> Option<String> {
+        if let Some(cid) = call_id
+            && let Some((_, u)) = self.sip_call_users.get(&(client_ip, cid.to_owned()))
+        {
+            return Some(u.clone());
+        }
+        if let Some((_, u)) = self.sip_last_users.get(&client_ip) {
+            return Some(u.clone());
+        }
+        extract_sip_username(text)
+    }
+
     fn inspect_sip_response(
         &mut self,
         client_ip: IpAddr,
         payload: &[u8],
         now: u64,
-    ) -> Option<(Protocol, IpAddr)> {
-        let text = std::str::from_utf8(payload).ok()?;
-        let first_line = text.lines().next()?.trim_end_matches('\r');
+        debug: bool,
+        events: &mut Vec<TrafficEvent>,
+    ) {
+        let Ok(text) = std::str::from_utf8(payload) else {
+            return;
+        };
+        let Some(first_line) = text.lines().next().map(|l| l.trim_end_matches('\r')) else {
+            return;
+        };
+        let call_id = extract_sip_call_id(text);
 
         if first_line.starts_with("SIP/2.0 403 ") {
-            return Some((Protocol::Sip, client_ip));
+            let user = self.lookup_sip_user(client_ip, call_id.as_deref(), text);
+            push_failure(events, debug, Protocol::Sip, client_ip, now, user, "sip_403");
+            return;
         }
 
         if first_line.starts_with("SIP/2.0 200 ") {
-            if let Some(call_id) = extract_sip_call_id(text) {
-                self.sip_challenges.remove(&(client_ip, call_id));
+            if let Some(cid) = call_id {
+                self.sip_challenges.remove(&(client_ip, cid));
             }
             self.sip_recent_401.remove(&client_ip);
-            return None;
+            return;
         }
 
         if first_line.starts_with("SIP/2.0 401 ") {
             self.prune_sip_tables(now);
-            let call_id = extract_sip_call_id(text).unwrap_or_default();
-            let key = (client_ip, call_id);
+            let key = (client_ip, call_id.clone().unwrap_or_default());
 
             let same_call_repeat = if let Some((ts, count)) = self.sip_challenges.get_mut(&key) {
                 if now.saturating_sub(*ts) <= SIP_CHALLENGE_TTL_SECS {
@@ -471,10 +845,10 @@ impl PacketAnalyzer {
             };
 
             if same_call_repeat || rapid_retry {
-                return Some((Protocol::Sip, client_ip));
+                let user = self.lookup_sip_user(client_ip, call_id.as_deref(), text);
+                push_failure(events, debug, Protocol::Sip, client_ip, now, user, "sip_401");
             }
         }
-        None
     }
 
     fn prune_sip_tables(&mut self, now: u64) {
@@ -492,7 +866,46 @@ impl PacketAnalyzer {
                 self.sip_recent_401.clear();
             }
         }
+        if self.sip_call_users.len() >= MAX_FLOW_TABLE {
+            let cutoff = now.saturating_sub(SIP_CHALLENGE_TTL_SECS);
+            self.sip_call_users.retain(|_, (ts, _)| *ts >= cutoff);
+            if self.sip_call_users.len() >= MAX_FLOW_TABLE {
+                self.sip_call_users.clear();
+            }
+        }
+        if self.sip_last_users.len() >= MAX_FLOW_TABLE {
+            let cutoff = now.saturating_sub(SIP_CHALLENGE_TTL_SECS);
+            self.sip_last_users.retain(|_, (ts, _)| *ts >= cutoff);
+            if self.sip_last_users.len() >= MAX_FLOW_TABLE {
+                self.sip_last_users.clear();
+            }
+        }
     }
+}
+
+fn push_failure(
+    events: &mut Vec<TrafficEvent>,
+    debug: bool,
+    protocol: Protocol,
+    ip: IpAddr,
+    at: u64,
+    username: Option<String>,
+    reason: &'static str,
+) {
+    if debug {
+        let user = username.as_deref().unwrap_or("-");
+        events.push(TrafficEvent::DebugLine(format!(
+            "[NPCAP] failure proto={} src={ip} user=\"{user}\" reason={reason}",
+            crate::storage::label(protocol)
+        )));
+    }
+    events.push(TrafficEvent::Failure {
+        protocol,
+        ip,
+        at,
+        username,
+        reason,
+    });
 }
 
 fn decode_ipv4(data: &[u8]) -> Option<(IpAddr, IpAddr, u8, &[u8])> {
@@ -621,6 +1034,218 @@ fn extract_sip_call_id(text: &str) -> Option<String> {
     None
 }
 
+fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.is_empty() || bytes.len() > 1024 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in bytes {
+        if b == b'=' {
+            break;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Some(out)
+}
+
+fn extract_rdp_mstshash(payload: &[u8]) -> Option<String> {
+    const NEEDLE: &[u8] = b"cookie: mstshash=";
+    let pos = payload
+        .windows(NEEDLE.len())
+        .position(|w| w.eq_ignore_ascii_case(NEEDLE))?;
+    let rest = &payload[pos + NEEDLE.len()..];
+    let end = rest
+        .iter()
+        .position(|&b| b == b'\r' || b == b'\n' || b == 0)
+        .unwrap_or(rest.len())
+        .min(256);
+    let raw = std::str::from_utf8(&rest[..end]).ok()?;
+    crate::events::sanitize_username(raw)
+}
+
+fn extract_user_command(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim_start();
+        if line.len() >= 5
+            && line[..5].eq_ignore_ascii_case("user ")
+            && let Some(u) = crate::events::sanitize_username(&line[5..])
+        {
+            return Some(u);
+        }
+    }
+    None
+}
+
+fn extract_imap_login_user(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        let Some((_, rest)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        if rest.len() >= 6 && rest[..6].eq_ignore_ascii_case("login ") {
+            let args = rest[6..].trim_start();
+            let raw_user = if let Some(after_quote) = args.strip_prefix('"') {
+                after_quote.split_once('"').map(|(u, _)| u)?
+            } else {
+                args.split_whitespace().next()?
+            };
+            if let Some(u) = crate::events::sanitize_username(raw_user) {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn extract_smtp_user(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r').trim();
+        if line.len() >= 10 && line[..10].eq_ignore_ascii_case("mail from:") {
+            let mut rest = line[10..].trim();
+            if let Some(inner) = rest.strip_prefix('<') {
+                rest = inner.split_once('>').map_or(inner, |(u, _)| u);
+            } else {
+                rest = rest.split_whitespace().next().unwrap_or("");
+            }
+            if let Some(u) = crate::events::sanitize_username(rest) {
+                return Some(u);
+            }
+        } else if line.len() >= 11 && line[..11].eq_ignore_ascii_case("auth plain ") {
+            let token = line[11..].split_whitespace().next().unwrap_or("");
+            if let Some(decoded) = decode_base64(token) {
+                let parts: Vec<&[u8]> = decoded.split(|&b| b == 0).collect();
+                let raw_bytes = match parts.as_slice() {
+                    [authzid, authcid, ..] => {
+                        if !authcid.is_empty() {
+                            *authcid
+                        } else {
+                            *authzid
+                        }
+                    }
+                    _ => continue,
+                };
+                if let Ok(raw) = std::str::from_utf8(raw_bytes)
+                    && let Some(u) = crate::events::sanitize_username(raw)
+                {
+                    return Some(u);
+                }
+            }
+        } else if line.len() >= 11 && line[..11].eq_ignore_ascii_case("auth login ") {
+            let token = line[11..].split_whitespace().next().unwrap_or("");
+            if let Some(decoded) = decode_base64(token)
+                && let Ok(raw) = std::str::from_utf8(&decoded)
+                && let Some(u) = crate::events::sanitize_username(raw)
+            {
+                return Some(u);
+            }
+        }
+    }
+    None
+}
+
+fn extract_http_basic_user(payload: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(payload).ok()?;
+    for line in text.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("authorization") {
+            continue;
+        }
+        let val = value.trim();
+        if val.len() >= 6 && val[..6].eq_ignore_ascii_case("basic ") {
+            let b64 = val[6..].split_whitespace().next()?;
+            let decoded = decode_base64(b64)?;
+            let decoded_str = std::str::from_utf8(&decoded).ok()?;
+            let (user, _) = decoded_str.split_once(':')?;
+            return crate::events::sanitize_username(user);
+        }
+    }
+    None
+}
+
+fn extract_sip_username(text: &str) -> Option<String> {
+    let mut from_fallback: Option<String> = None;
+    for line in text.lines().skip(1) {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let hdr = name.trim();
+        if hdr.eq_ignore_ascii_case("authorization")
+            || hdr.eq_ignore_ascii_case("proxy-authorization")
+        {
+            let bytes = value.as_bytes();
+            const KEY: &[u8] = b"username=";
+            if let Some(pos) = bytes
+                .windows(KEY.len())
+                .position(|w| w.eq_ignore_ascii_case(KEY))
+            {
+                let rest = value[pos + KEY.len()..].trim_start();
+                let raw = if let Some(after_quote) = rest.strip_prefix('"') {
+                    after_quote.split_once('"').map(|(u, _)| u)
+                } else {
+                    rest.split([',', ' ', '\t']).next()
+                };
+                if let Some(u) = raw.and_then(crate::events::sanitize_username) {
+                    return Some(u);
+                }
+            }
+        } else if from_fallback.is_none()
+            && (hdr.eq_ignore_ascii_case("from") || hdr.eq_ignore_ascii_case("f"))
+        {
+            let lower = value.to_ascii_lowercase();
+            let start = lower
+                .find("sip:")
+                .map(|i| i + 4)
+                .or_else(|| lower.find("sips:").map(|i| i + 5));
+            if let Some(idx) = start {
+                let uri = &value[idx..];
+                let end = uri
+                    .find(['>', ';', ' ', '\t'])
+                    .unwrap_or(uri.len());
+                let slice = &uri[..end];
+                if let Some((user, _host)) = slice.split_once('@')
+                    && let Some(u) = crate::events::sanitize_username(user)
+                {
+                    from_fallback = Some(u);
+                }
+            }
+        }
+    }
+    from_fallback
+}
+
 fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -640,12 +1265,14 @@ struct CaptureSpec {
 pub struct TrafficMonitor {
     active_spec: Option<CaptureSpec>,
     stop: Option<Arc<AtomicBool>>,
+    debug_flag: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
-    rx: Option<Receiver<(Protocol, IpAddr, u64)>>,
+    rx: Option<Receiver<TrafficEvent>>,
     packets_seen: Arc<AtomicU64>,
     interfaces: Vec<String>,
     active_method: Option<TrafficMethod>,
     capture_error: Option<String>,
+    diagnostics: Vec<String>,
 }
 
 impl Default for TrafficMonitor {
@@ -659,13 +1286,19 @@ impl TrafficMonitor {
         Self {
             active_spec: None,
             stop: None,
+            debug_flag: Arc::new(AtomicBool::new(false)),
             workers: Vec::new(),
             rx: None,
             packets_seen: Arc::new(AtomicU64::new(0)),
             interfaces: Vec::new(),
             active_method: None,
             capture_error: None,
+            diagnostics: Vec::new(),
         }
+    }
+
+    pub fn set_debug(&self, enabled: bool) {
+        self.debug_flag.store(enabled, Ordering::Relaxed);
     }
 
     fn stop_workers(&mut self) {
@@ -682,6 +1315,18 @@ impl TrafficMonitor {
 
     pub fn capture_error(&self) -> Option<&str> {
         self.capture_error.as_deref()
+    }
+
+    pub fn is_active(&self) -> bool {
+        !self.workers.is_empty() && self.capture_error.is_none()
+    }
+
+    pub fn packets_seen(&self) -> u64 {
+        self.packets_seen.load(Ordering::Relaxed)
+    }
+
+    pub fn take_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.diagnostics)
     }
 
     /// Reconciles running capture workers with the current `Config`.
@@ -708,9 +1353,14 @@ impl TrafficMonitor {
         }
 
         if ports_by_proto.is_empty() {
+            let was_active = self.active_spec.is_some() || !self.workers.is_empty();
             self.stop_workers();
             self.active_spec = None;
             self.capture_error = None;
+            if was_active {
+                self.diagnostics
+                    .push("traffic_stop reason=no_traffic_protocols".into());
+            }
             return;
         }
 
@@ -734,6 +1384,10 @@ impl TrafficMonitor {
         let (tx, rx) = mpsc::sync_channel(4096);
         let stop = Arc::new(AtomicBool::new(false));
 
+        let method_label = match spec.method {
+            TrafficMethod::Npcap => "npcap",
+            TrafficMethod::RawSockets => "raw_sockets",
+        };
         let start_result = match spec.method {
             TrafficMethod::Npcap => self.start_npcap(&spec.ports_by_proto, tx, Arc::clone(&stop)),
             TrafficMethod::RawSockets => {
@@ -743,6 +1397,11 @@ impl TrafficMonitor {
 
         match start_result {
             Ok((handles, ifaces)) => {
+                self.diagnostics.push(format!(
+                    "traffic_start method={method_label} interfaces={} active_ifaces=[{}]",
+                    ifaces.len(),
+                    ifaces.join(", ")
+                ));
                 self.workers = handles;
                 self.interfaces = ifaces;
                 self.stop = Some(stop);
@@ -751,14 +1410,17 @@ impl TrafficMonitor {
             }
             Err(err) => {
                 stop.store(true, Ordering::Relaxed);
+                self.diagnostics.push(format!(
+                    "traffic_error method={method_label} err={err}"
+                ));
                 self.capture_error = Some(err);
                 self.active_method = None;
             }
         }
     }
 
-    /// Drains all authentication failures detected since the previous poll.
-    pub fn drain(&mut self) -> Vec<(Protocol, IpAddr, u64)> {
+    /// Drains all authentication failures and debug lines emitted since the previous poll.
+    pub fn drain(&mut self) -> Vec<TrafficEvent> {
         let mut out = Vec::new();
         if let Some(rx) = &self.rx {
             while let Ok(item) = rx.try_recv() {
@@ -788,19 +1450,34 @@ impl TrafficMonitor {
     }
 
     fn start_npcap(
-        &self,
+        &mut self,
         ports_by_proto: &BTreeMap<Protocol, Vec<u16>>,
-        tx: SyncSender<(Protocol, IpAddr, u64)>,
+        tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
     ) -> Result<(Vec<JoinHandle<()>>, Vec<String>), String> {
-        let (available, Some(dll_path)) = probe_npcap() else {
+        let (available, opt_path, load_err) = probe_npcap_detailed();
+        let Some(dll_path) = opt_path.filter(|_| available) else {
+            if let Some(detail) = load_err {
+                self.diagnostics
+                    .push(format!("traffic_npcap_probe_failed detail={detail}"));
+            }
             return Err(NPCAP_MISSING_MSG.into());
         };
-        if !available {
-            return Err(NPCAP_MISSING_MSG.into());
-        }
+        self.diagnostics
+            .push(format!("traffic_npcap_dll loaded={dll_path}"));
 
-        let devices = npcap::enumerate_interfaces(&dll_path)?;
+        let devices = match npcap::enumerate_interfaces(&dll_path) {
+            Ok(d) => d,
+            Err(err) => {
+                self.diagnostics
+                    .push(format!("traffic_npcap_enum_error dll={dll_path} err={err}"));
+                return Err(err);
+            }
+        };
+        self.diagnostics.push(format!(
+            "traffic_npcap_enum found={} dll={dll_path}",
+            devices.len()
+        ));
         if devices.is_empty() {
             return Err("Npcap не обнаружил активных сетевых интерфейсов".into());
         }
@@ -814,6 +1491,7 @@ impl TrafficMonitor {
             let ports = ports_by_proto.clone();
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&stop);
+            let worker_debug = Arc::clone(&self.debug_flag);
             let counter = Arc::clone(&self.packets_seen);
             let label = if dev_desc.is_empty() {
                 dev_name.clone()
@@ -822,17 +1500,24 @@ impl TrafficMonitor {
             };
             match npcap::spawn_capture_thread(
                 dll,
-                dev_name,
+                dev_name.clone(),
                 ports,
                 worker_tx,
                 worker_stop,
+                worker_debug,
                 counter,
             ) {
-                Ok(handle) => {
+                Ok((handle, dlt, promisc)) => {
+                    self.diagnostics.push(format!(
+                        "traffic_npcap_open iface={label} dev={dev_name} dlt={dlt} promisc={promisc}"
+                    ));
                     handles.push(handle);
                     iface_labels.push(label);
                 }
                 Err(e) => {
+                    self.diagnostics.push(format!(
+                        "traffic_npcap_open_error iface={label} dev={dev_name} err={e}"
+                    ));
                     last_err = Some(e);
                 }
             }
@@ -845,12 +1530,16 @@ impl TrafficMonitor {
     }
 
     fn start_raw_sockets(
-        &self,
+        &mut self,
         ports_by_proto: &BTreeMap<Protocol, Vec<u16>>,
-        tx: SyncSender<(Protocol, IpAddr, u64)>,
+        tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
     ) -> Result<(Vec<JoinHandle<()>>, Vec<String>), String> {
         let addrs = raw_sock::discover_local_ipv4()?;
+        self.diagnostics.push(format!(
+            "traffic_raw_sockets_enum found={}",
+            addrs.len()
+        ));
         if addrs.is_empty() {
             return Err("Не найдено локальных IPv4-интерфейсов для Raw Sockets".into());
         }
@@ -863,13 +1552,25 @@ impl TrafficMonitor {
             let ports = ports_by_proto.clone();
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&stop);
+            let worker_debug = Arc::clone(&self.debug_flag);
             let counter = Arc::clone(&self.packets_seen);
-            match raw_sock::spawn_capture_thread(ip, ports, worker_tx, worker_stop, counter) {
+            match raw_sock::spawn_capture_thread(
+                ip,
+                ports,
+                worker_tx,
+                worker_stop,
+                worker_debug,
+                counter,
+            ) {
                 Ok(handle) => {
+                    self.diagnostics
+                        .push(format!("traffic_raw_socket_open ip={ip}"));
                     handles.push(handle);
                     iface_labels.push(ip.to_string());
                 }
                 Err(e) => {
+                    self.diagnostics
+                        .push(format!("traffic_raw_socket_error ip={ip} err={e}"));
                     last_err = Some(e);
                 }
             }
@@ -894,7 +1595,7 @@ mod npcap {
     use super::*;
     use std::ffi::CString;
     use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 
     const PCAP_IF_LOOPBACK: c_uint = 0x0000_0001;
     const DLT_NULL: c_int = 0;
@@ -948,12 +1649,7 @@ mod npcap {
 
     impl WpcapLib {
         fn load(path: &str) -> Result<Self, String> {
-            let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
-            // SAFETY: wide is NUL-terminated UTF-16; freed in Drop.
-            let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-            if module.is_null() {
-                return Err(format!("LoadLibraryW({path}) failed"));
-            }
+            let module = load_wpcap_module(path)?;
             let resolve = |sym: &CStr| -> Result<*const c_void, String> {
                 // SAFETY: module is valid and sym is NUL-terminated ASCII.
                 let proc = unsafe { GetProcAddress(module, sym.as_ptr().cast::<u8>()) };
@@ -1106,26 +1802,36 @@ mod npcap {
         dll_path: String,
         dev_name: String,
         ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
-        tx: SyncSender<(Protocol, IpAddr, u64)>,
+        tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
+        debug_flag: Arc<AtomicBool>,
         packets_seen: Arc<AtomicU64>,
-    ) -> Result<JoinHandle<()>, String> {
+    ) -> Result<(JoinHandle<()>, c_int, bool), String> {
         let lib = WpcapLib::load(&dll_path)?;
         let c_name = CString::new(dev_name.as_str()).map_err(|_| "invalid Npcap interface name")?;
         let mut errbuf = [0 as c_char; 256];
         // SAFETY: c_name and errbuf are valid C buffers; timeout is 250ms so stop checks stay responsive.
-        let raw = unsafe { (lib.open_live)(c_name.as_ptr(), 65535, 0, 250, errbuf.as_mut_ptr()) };
+        let mut promisc = false;
+        let mut raw =
+            unsafe { (lib.open_live)(c_name.as_ptr(), 65535, 0, 250, errbuf.as_mut_ptr()) };
         if raw.is_null() {
-            return Err(format!(
-                "pcap_open_live({dev_name}) failed: {}",
-                c_err_to_string(&errbuf)
-            ));
+            let non_promisc_err = c_err_to_string(&errbuf);
+            errbuf.fill(0);
+            // SAFETY: Retry with promiscuous mode enabled for adapters/drivers requiring promisc=1.
+            raw = unsafe { (lib.open_live)(c_name.as_ptr(), 65535, 1, 250, errbuf.as_mut_ptr()) };
+            if raw.is_null() {
+                let promisc_err = c_err_to_string(&errbuf);
+                return Err(format!(
+                    "pcap_open_live({dev_name}) failed: promisc=0 ({non_promisc_err}); promisc=1 ({promisc_err})"
+                ));
+            }
+            promisc = true;
         }
         // SAFETY: raw is a valid pcap_t handle.
         let dlt = unsafe { (lib.datalink)(raw) };
         let handle = PcapHandle { lib, raw };
 
-        std::thread::Builder::new()
+        let join = std::thread::Builder::new()
             .name("rustguard-npcap".into())
             .spawn(move || {
                 let mut analyzer = PacketAnalyzer::new(ports_by_proto);
@@ -1153,18 +1859,20 @@ mod npcap {
                     let pkt = unsafe { std::slice::from_raw_parts(data, caplen) };
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     let now = now_unix_secs();
-                    let detected = match dlt {
-                        DLT_EN10MB => analyzer.inspect_ethernet_frame(pkt, now),
-                        DLT_NULL if pkt.len() > 4 => analyzer.inspect_ip_packet(&pkt[4..], now),
-                        DLT_RAW_12 | DLT_RAW_101 => analyzer.inspect_ip_packet(pkt, now),
-                        _ => None,
+                    let debug = debug_flag.load(Ordering::Relaxed);
+                    let events = match dlt {
+                        DLT_EN10MB => analyzer.inspect_ethernet_frame(pkt, now, debug),
+                        DLT_NULL if pkt.len() > 4 => analyzer.inspect_ip_packet(&pkt[4..], now, debug),
+                        DLT_RAW_12 | DLT_RAW_101 => analyzer.inspect_ip_packet(pkt, now, debug),
+                        _ => Vec::new(),
                     };
-                    if let Some((proto, ip)) = detected {
-                        let _ = tx.try_send((proto, ip, now));
+                    for ev in events {
+                        let _ = tx.try_send(ev);
                     }
                 }
             })
-            .map_err(|e| format!("spawn Npcap thread failed: {e}"))
+            .map_err(|e| format!("spawn Npcap thread failed: {e}"))?;
+        Ok((join, dlt, promisc))
     }
 
     fn c_err_to_string(buf: &[c_char; 256]) -> String {
@@ -1280,8 +1988,9 @@ mod raw_sock {
     pub fn spawn_capture_thread(
         local_ip: Ipv4Addr,
         ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
-        tx: SyncSender<(Protocol, IpAddr, u64)>,
+        tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
+        debug_flag: Arc<AtomicBool>,
         packets_seen: Arc<AtomicU64>,
     ) -> Result<JoinHandle<()>, String> {
         let wsa = WsaGuard::init()?;
@@ -1367,8 +2076,9 @@ mod raw_sock {
                     let pkt = &buf[..n as usize];
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     let now = now_unix_secs();
-                    if let Some((proto, ip)) = analyzer.inspect_ip_packet(pkt, now) {
-                        let _ = tx.try_send((proto, ip, now));
+                    let debug = debug_flag.load(Ordering::Relaxed);
+                    for ev in analyzer.inspect_ip_packet(pkt, now, debug) {
+                        let _ = tx.try_send(ev);
                     }
                 }
             })
@@ -1489,6 +2199,18 @@ mod tests {
         PacketAnalyzer::new(ports)
     }
 
+    fn first_failure(events: Vec<TrafficEvent>) -> Option<(Protocol, IpAddr, Option<String>)> {
+        events.into_iter().find_map(|ev| match ev {
+            TrafficEvent::Failure {
+                protocol,
+                ip,
+                username,
+                ..
+            } => Some((protocol, ip, username)),
+            TrafficEvent::DebugLine(_) => None,
+        })
+    }
+
     #[test]
     fn detects_ftp_http_smtp_imap_pop3_over_ipv4_ipv6_and_vlan() {
         let mut a = full_analyzer();
@@ -1499,13 +2221,13 @@ mod tests {
         let ftp_ip = build_ipv4_tcp(srv, cli, 21, 51234, TCP_ACK, b"530 Login incorrect.\r\n");
         let ftp_frame = wrap_ethernet(&ftp_ip, 0x0800, Some(100));
         assert_eq!(
-            a.inspect_ethernet_frame(&ftp_frame, 100),
-            Some((Protocol::Ftp, IpAddr::V4(cli)))
+            first_failure(a.inspect_ethernet_frame(&ftp_frame, 100, false)),
+            Some((Protocol::Ftp, IpAddr::V4(cli), None))
         );
 
         // FTP 230 OK does NOT trigger
         let ftp_ok = build_ipv4_tcp(srv, cli, 21, 51234, TCP_ACK, b"230 User logged in.\r\n");
-        assert_eq!(a.inspect_ip_packet(&ftp_ok, 101), None);
+        assert!(a.inspect_ip_packet(&ftp_ok, 101, false).is_empty());
 
         // HTTP 401 over IPv6 + Ethernet
         let srv6: Ipv6Addr = "2001:db8::10".parse().unwrap();
@@ -1520,8 +2242,8 @@ mod tests {
         );
         let http_frame = wrap_ethernet(&http_pkt, 0x86DD, None);
         assert_eq!(
-            a.inspect_ethernet_frame(&http_frame, 102),
-            Some((Protocol::Http, IpAddr::V6(cli6)))
+            first_failure(a.inspect_ethernet_frame(&http_frame, 102, false)),
+            Some((Protocol::Http, IpAddr::V6(cli6), None))
         );
 
         // SMTP 535 on submission port 587
@@ -1534,8 +2256,8 @@ mod tests {
             b"535 5.7.8 Authentication credentials invalid\r\n",
         );
         assert_eq!(
-            a.inspect_ip_packet(&smtp_pkt, 103),
-            Some((Protocol::Smtp, IpAddr::V4(cli)))
+            first_failure(a.inspect_ip_packet(&smtp_pkt, 103, false)),
+            Some((Protocol::Smtp, IpAddr::V4(cli), None))
         );
 
         // IMAP NO auth failed
@@ -1548,8 +2270,8 @@ mod tests {
             b"a001 NO LOGIN failed.\r\n",
         );
         assert_eq!(
-            a.inspect_ip_packet(&imap_pkt, 104),
-            Some((Protocol::Imap, IpAddr::V4(cli)))
+            first_failure(a.inspect_ip_packet(&imap_pkt, 104, false)),
+            Some((Protocol::Imap, IpAddr::V4(cli), None))
         );
 
         // POP3 -ERR authentication failed
@@ -1562,8 +2284,8 @@ mod tests {
             b"-ERR Authentication failed.\r\n",
         );
         assert_eq!(
-            a.inspect_ip_packet(&pop3_pkt, 105),
-            Some((Protocol::Pop3, IpAddr::V4(cli)))
+            first_failure(a.inspect_ip_packet(&pop3_pkt, 105, false)),
+            Some((Protocol::Pop3, IpAddr::V4(cli), None))
         );
     }
 
@@ -1582,7 +2304,7 @@ mod tests {
             5060,
             b"SIP/2.0 401 Unauthorized\r\nCall-ID: call-legit-1\r\n\r\n",
         );
-        assert_eq!(a.inspect_ip_packet(&c1, 200), None);
+        assert!(a.inspect_ip_packet(&c1, 200, false).is_empty());
         let ok = build_ipv4_udp(
             srv,
             legit,
@@ -1590,7 +2312,7 @@ mod tests {
             5060,
             b"SIP/2.0 200 OK\r\nCall-ID: call-legit-1\r\n\r\n",
         );
-        assert_eq!(a.inspect_ip_packet(&ok, 201), None);
+        assert!(a.inspect_ip_packet(&ok, 201, false).is_empty());
         // Subsequent fresh 401 challenge after 200 OK -> still no false positive
         let c2 = build_ipv4_udp(
             srv,
@@ -1599,7 +2321,7 @@ mod tests {
             5060,
             b"SIP/2.0 401 Unauthorized\r\nCall-ID: call-legit-2\r\n\r\n",
         );
-        assert_eq!(a.inspect_ip_packet(&c2, 205), None);
+        assert!(a.inspect_ip_packet(&c2, 205, false).is_empty());
 
         // Attacker: 403 Forbidden -> immediate failure
         let forbidden = build_ipv4_udp(
@@ -1610,8 +2332,8 @@ mod tests {
             b"SIP/2.0 403 Forbidden\r\nCall-ID: bad-1\r\n\r\n",
         );
         assert_eq!(
-            a.inspect_ip_packet(&forbidden, 210),
-            Some((Protocol::Sip, IpAddr::V4(attacker)))
+            first_failure(a.inspect_ip_packet(&forbidden, 210, false)),
+            Some((Protocol::Sip, IpAddr::V4(attacker), None))
         );
 
         // Attacker: repeated 401 on same Call-ID -> failure on 2nd 401
@@ -1622,10 +2344,10 @@ mod tests {
             5060,
             b"SIP/2.0 401 Unauthorized\r\nCall-ID: brute-1\r\n\r\n",
         );
-        assert_eq!(a.inspect_ip_packet(&a1, 220), None);
+        assert!(a.inspect_ip_packet(&a1, 220, false).is_empty());
         assert_eq!(
-            a.inspect_ip_packet(&a1, 222),
-            Some((Protocol::Sip, IpAddr::V4(attacker)))
+            first_failure(a.inspect_ip_packet(&a1, 222, false)),
+            Some((Protocol::Sip, IpAddr::V4(attacker), None))
         );
     }
 
@@ -1639,36 +2361,172 @@ mod tests {
 
         // Case 1: RDP TLS Fatal Alert during handshake
         let syn1 = build_ipv4_tcp(cli_alert, srv, 40001, 3389, TCP_SYN, b"");
-        assert_eq!(a.inspect_ip_packet(&syn1, 300), None);
+        assert!(a.inspect_ip_packet(&syn1, 300, false).is_empty());
         let hs1 = build_ipv4_tcp(cli_alert, srv, 40001, 3389, TCP_ACK, &[0x16, 0x03, 0x03, 0, 4, 1, 2, 3, 4]);
-        assert_eq!(a.inspect_ip_packet(&hs1, 301), None);
+        assert!(a.inspect_ip_packet(&hs1, 301, false).is_empty());
         let fatal = build_ipv4_tcp(srv, cli_alert, 3389, 40001, TCP_ACK, &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
         assert_eq!(
-            a.inspect_ip_packet(&fatal, 302),
-            Some((Protocol::Rdp, IpAddr::V4(cli_alert)))
+            first_failure(a.inspect_ip_packet(&fatal, 302, false)),
+            Some((Protocol::Rdp, IpAddr::V4(cli_alert), None))
         );
 
         // Case 2: RDP handshake followed by quick server RST (<15s, <16 KiB)
         let syn2 = build_ipv4_tcp(cli_rst, srv, 40002, 3389, TCP_SYN, b"");
-        assert_eq!(a.inspect_ip_packet(&syn2, 400), None);
+        assert!(a.inspect_ip_packet(&syn2, 400, false).is_empty());
         let hs2 = build_ipv4_tcp(cli_rst, srv, 40002, 3389, TCP_ACK, &[0x03, 0x00, 0x00, 0x13]);
-        assert_eq!(a.inspect_ip_packet(&hs2, 401), None);
+        assert!(a.inspect_ip_packet(&hs2, 401, false).is_empty());
         let rst2 = build_ipv4_tcp(srv, cli_rst, 3389, 40002, TCP_RST | TCP_ACK, b"");
         assert_eq!(
-            a.inspect_ip_packet(&rst2, 405),
-            Some((Protocol::Rdp, IpAddr::V4(cli_rst)))
+            first_failure(a.inspect_ip_packet(&rst2, 405, false)),
+            Some((Protocol::Rdp, IpAddr::V4(cli_rst), None))
         );
 
         // Case 3: Normal RDP session (>16 KiB transferred or >15s duration) does NOT trigger
         let syn3 = build_ipv4_tcp(cli_long, srv, 40003, 3389, TCP_SYN, b"");
-        assert_eq!(a.inspect_ip_packet(&syn3, 500), None);
+        assert!(a.inspect_ip_packet(&syn3, 500, false).is_empty());
         let big_chunk = vec![0x41u8; 1024];
         for i in 0..20u64 {
             let data_pkt = build_ipv4_tcp(srv, cli_long, 3389, 40003, TCP_ACK, &big_chunk);
-            assert_eq!(a.inspect_ip_packet(&data_pkt, 501 + i), None);
+            assert!(a.inspect_ip_packet(&data_pkt, 501 + i, false).is_empty());
         }
         let fin3 = build_ipv4_tcp(srv, cli_long, 3389, 40003, TCP_FIN | TCP_ACK, b"");
-        assert_eq!(a.inspect_ip_packet(&fin3, 530), None);
+        assert!(a.inspect_ip_packet(&fin3, 530, false).is_empty());
+    }
+
+    #[test]
+    fn extracts_usernames_for_rdp_ftp_sip_imap_pop3_smtp_http_and_never_logs_passwords() {
+        let mut a = full_analyzer();
+        let srv = Ipv4Addr::new(10, 0, 0, 30);
+        let cli = Ipv4Addr::new(203, 0, 113, 77);
+        let mut all_debug = Vec::new();
+
+        // 1) RDP X.224 Connection Request with Cookie: mstshash=Administrator + TLS Fatal Alert
+        let syn = build_ipv4_tcp(cli, srv, 41001, 3389, TCP_SYN, b"");
+        let syn_ev = a.inspect_ip_packet(&syn, 600, true);
+        assert!(syn_ev.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp") && s.contains("203.0.113.77:41001")
+        )));
+        all_debug.extend(syn_ev);
+
+        let mut x224 = vec![0x03, 0x00, 0x00, 0x2b, 0x26, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00];
+        x224.extend_from_slice(b"Cookie: mstshash=Administrator\r\n");
+        let x224_pkt = build_ipv4_tcp(cli, srv, 41001, 3389, TCP_ACK, &x224);
+        let conn_ev = a.inspect_ip_packet(&x224_pkt, 601, true);
+        assert!(conn_ev.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] conn proto=rdp") && s.contains("user=\"Administrator\"")
+        )));
+        all_debug.extend(conn_ev);
+
+        let fatal = build_ipv4_tcp(
+            srv,
+            cli,
+            3389,
+            41001,
+            TCP_ACK,
+            &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+        );
+        let rdp_fail = a.inspect_ip_packet(&fatal, 602, true);
+        assert!(rdp_fail.iter().any(|e| matches!(
+            e,
+            TrafficEvent::Failure {
+                protocol: Protocol::Rdp,
+                ip,
+                username: Some(u),
+                reason: "tls_fatal_alert",
+                ..
+            } if *ip == IpAddr::V4(cli) && u == "Administrator"
+        )));
+        assert!(rdp_fail.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] failure proto=rdp") && s.contains("user=\"Administrator\"")
+        )));
+        all_debug.extend(rdp_fail);
+
+        // 2) FTP USER admin + PASS SuperSecretFtpPass + 530 Login incorrect
+        let ftp_user = build_ipv4_tcp(cli, srv, 41002, 21, TCP_ACK, b"USER admin\r\n");
+        let ftp_u_ev = a.inspect_ip_packet(&ftp_user, 610, true);
+        assert!(ftp_u_ev.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] attempt proto=ftp") && s.contains("user=\"admin\"")
+        )));
+        all_debug.extend(ftp_u_ev);
+        let ftp_pass = build_ipv4_tcp(cli, srv, 41002, 21, TCP_ACK, b"PASS SuperSecretFtpPass\r\n");
+        all_debug.extend(a.inspect_ip_packet(&ftp_pass, 611, true));
+        let ftp_530 = build_ipv4_tcp(srv, cli, 21, 41002, TCP_ACK, b"530 Login incorrect\r\n");
+        let ftp_fail = a.inspect_ip_packet(&ftp_530, 612, true);
+        assert_eq!(
+            first_failure(ftp_fail.clone()),
+            Some((Protocol::Ftp, IpAddr::V4(cli), Some("admin".into())))
+        );
+        all_debug.extend(ftp_fail);
+
+        // 3) SIP REGISTER with Authorization: Digest username="1001" + SIP/2.0 403 Forbidden
+        let sip_req = build_ipv4_udp(
+            cli,
+            srv,
+            5060,
+            5060,
+            b"REGISTER sip:pbx.local SIP/2.0\r\nCall-ID: sip-user-1\r\nAuthorization: Digest username=\"1001\", realm=\"pbx\", response=\"deadbeef\"\r\n\r\n",
+        );
+        let sip_r_ev = a.inspect_ip_packet(&sip_req, 620, true);
+        assert!(sip_r_ev.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] attempt proto=sip") && s.contains("user=\"1001\"")
+        )));
+        all_debug.extend(sip_r_ev);
+        let sip_403 = build_ipv4_udp(
+            srv,
+            cli,
+            5060,
+            5060,
+            b"SIP/2.0 403 Forbidden\r\nCall-ID: sip-user-1\r\n\r\n",
+        );
+        let sip_fail = a.inspect_ip_packet(&sip_403, 621, true);
+        assert_eq!(
+            first_failure(sip_fail.clone()),
+            Some((Protocol::Sip, IpAddr::V4(cli), Some("1001".into())))
+        );
+        all_debug.extend(sip_fail);
+
+        // 4) IMAP LOGIN bob SuperSecretImapPass + NO
+        let imap_req = build_ipv4_tcp(cli, srv, 41003, 143, TCP_ACK, b"a001 LOGIN bob SuperSecretImapPass\r\n");
+        all_debug.extend(a.inspect_ip_packet(&imap_req, 630, true));
+        let imap_no = build_ipv4_tcp(srv, cli, 143, 41003, TCP_ACK, b"a001 NO LOGIN failed\r\n");
+        let imap_fail = a.inspect_ip_packet(&imap_no, 631, true);
+        assert_eq!(
+            first_failure(imap_fail.clone()),
+            Some((Protocol::Imap, IpAddr::V4(cli), Some("bob".into())))
+        );
+        all_debug.extend(imap_fail);
+
+        // 5) HTTP Authorization: Basic YWRtaW46U3VwZXJTZWNyZXRIdHRwUGFzcw== ("admin:SuperSecretHttpPass") + 401
+        let http_req = build_ipv4_tcp(
+            cli,
+            srv,
+            41004,
+            80,
+            TCP_ACK,
+            b"GET /admin HTTP/1.1\r\nHost: srv\r\nAuthorization: Basic YWRtaW46U3VwZXJTZWNyZXRIdHRwUGFzcw==\r\n\r\n",
+        );
+        all_debug.extend(a.inspect_ip_packet(&http_req, 640, true));
+        let http_401 = build_ipv4_tcp(srv, cli, 80, 41004, TCP_ACK, b"HTTP/1.1 401 Unauthorized\r\n\r\n");
+        let http_fail = a.inspect_ip_packet(&http_401, 641, true);
+        assert_eq!(
+            first_failure(http_fail.clone()),
+            Some((Protocol::Http, IpAddr::V4(cli), Some("admin".into())))
+        );
+        all_debug.extend(http_fail);
+
+        // Verify NO password ever leaked into any DebugLine!
+        for ev in all_debug {
+            if let TrafficEvent::DebugLine(line) = ev {
+                assert!(!line.contains("SuperSecretFtpPass"), "leaked ftp pass: {line}");
+                assert!(!line.contains("SuperSecretImapPass"), "leaked imap pass: {line}");
+                assert!(!line.contains("SuperSecretHttpPass"), "leaked http pass: {line}");
+            }
+        }
     }
 
     #[test]
@@ -1678,12 +2536,32 @@ mod tests {
         let (avail, path) = probe_npcap();
         assert_eq!(avail, path.is_some());
 
-        let monitor = TrafficMonitor::new();
+        let mut monitor = TrafficMonitor::new();
+        assert!(!monitor.is_active());
+        assert_eq!(monitor.packets_seen(), 0);
+        assert!(monitor.take_diagnostics().is_empty());
+
         let info = monitor.info();
         assert_eq!(info["rdp_detected_port"], port);
         assert_eq!(info["active_capture"], false);
         assert_eq!(info["packets_seen"], 0);
         assert!(info["npcap_available"].is_boolean());
         assert!(info["interfaces"].is_array());
+
+        let summary = probe_summary();
+        assert_eq!(summary["npcap_available"], avail);
+        assert_eq!(summary["rdp_detected_port"], port);
+        assert!(summary["npcap_interfaces"].is_array());
+        if avail {
+            assert!(summary["npcap_path"].is_string());
+        } else {
+            assert!(summary["npcap_path"].is_null());
+            assert!(summary["npcap_error"].is_string());
+        }
+
+        let load_err = load_wpcap_module(r"C:\nonexistent-rustguard-dir\missing_wpcap.dll")
+            .unwrap_err();
+        assert!(load_err.contains("LoadLibraryExW"));
+        assert!(load_err.contains("LoadLibraryW"));
     }
 }

@@ -1657,6 +1657,7 @@ mod tests {
             blocked: json!({}),
             lists: json!({}),
             history: json!([]),
+            service_log: json!([]),
         };
         let text = format_telemetry(Some(&snap), "");
         assert!(text.contains("0.1.0"));
@@ -1757,6 +1758,7 @@ mod tests {
                 "trusted_config": ["10.20.0.0/16"]
             }),
             history: json!([]),
+            service_log: json!([]),
         };
         assert!(is_ip_trusted("198.51.100.10".parse().unwrap(), &snap));
         assert!(is_ip_trusted("2001:db8:1::99".parse().unwrap(), &snap));

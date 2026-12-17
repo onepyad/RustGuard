@@ -6,7 +6,7 @@ use crate::{
     events::{self, Event},
     log_web,
     storage::label,
-    traffic::TrafficMonitor,
+    traffic::{TrafficEvent, TrafficMonitor},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
@@ -42,6 +42,13 @@ struct ProtocolStats {
     last_event_at: Option<u64>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct PollOutcome {
+    pub protocol: Protocol,
+    pub ip: IpAddr,
+    pub decision: crate::Decision,
+}
+
 impl Config {
     pub fn overlays(&mut self, db: &Store) -> Result<()> {
         self.overridden.clear();
@@ -74,6 +81,9 @@ pub struct Sources {
     rdp_note: Option<String>,
     recent_rdp: BTreeMap<IpAddr, (u64, u8)>,
     traffic_seq: BTreeMap<Protocol, u64>,
+    recent_outcomes: Vec<PollOutcome>,
+    pending_logs: Vec<String>,
+    debug: bool,
 }
 impl Sources {
     fn new_idle(cfg: &Config) -> Result<Self> {
@@ -89,6 +99,9 @@ impl Sources {
             rdp_note: None,
             recent_rdp: BTreeMap::new(),
             traffic_seq: BTreeMap::new(),
+            recent_outcomes: Vec::new(),
+            pending_logs: Vec::new(),
+            debug: false,
         };
         for (&p, setting) in &cfg.modules {
             if let Some(expr) = &setting.pattern {
@@ -101,8 +114,31 @@ impl Sources {
     pub fn new(cfg: &Config) -> Result<Self> {
         let mut s = Self::new_idle(cfg)?;
         s.traffic.reconfigure(cfg);
+        s.drain_traffic_diagnostics();
         s.sync_traffic_errors();
         Ok(s)
+    }
+
+    fn push_log(&mut self, msg: String) {
+        if self.pending_logs.len() < 1024 {
+            self.pending_logs.push(msg);
+        }
+    }
+
+    fn drain_traffic_diagnostics(&mut self) {
+        for diag in self.traffic.take_diagnostics() {
+            self.push_log(diag);
+        }
+    }
+
+    pub fn take_logs(&mut self) -> Vec<String> {
+        self.drain_traffic_diagnostics();
+        std::mem::take(&mut self.pending_logs)
+    }
+
+    pub fn set_debug(&mut self, enabled: bool) {
+        self.debug = enabled;
+        self.traffic.set_debug(enabled);
     }
 
     fn sync_traffic_errors(&mut self) {
@@ -145,13 +181,40 @@ impl Sources {
         Ok(())
     }
 
-    fn record_stat(&mut self, p: Protocol, at: u64, decision: crate::Decision) {
+    fn record_stat(&mut self, p: Protocol, ip: IpAddr, at: u64, decision: crate::Decision) {
         let entry = self.stats.entry(p).or_default();
         entry.events_seen = entry.events_seen.saturating_add(1);
         if matches!(decision, crate::Decision::BlockUntil(_)) {
             entry.blocks_triggered = entry.blocks_triggered.saturating_add(1);
         }
         entry.last_event_at = Some(entry.last_event_at.map_or(at, |prev| prev.max(at)));
+        if self.recent_outcomes.len() < 512 {
+            self.recent_outcomes.push(PollOutcome {
+                protocol: p,
+                ip,
+                decision,
+            });
+        }
+    }
+
+    pub fn errors(&self) -> &BTreeMap<Protocol, String> {
+        &self.errors
+    }
+
+    pub fn running_protocols(&self) -> Vec<&'static str> {
+        Protocol::ALL
+            .into_iter()
+            .filter(|&p| {
+                self.config.modules[&p].enabled
+                    && !self.errors.contains_key(&p)
+                    && self.config.firewall != crate::config::Mode::Cleanup
+            })
+            .map(label)
+            .collect()
+    }
+
+    pub fn take_outcomes(&mut self) -> Vec<PollOutcome> {
+        std::mem::take(&mut self.recent_outcomes)
     }
 
     pub fn is_overridden(&self, p: Protocol) -> bool {
@@ -215,6 +278,9 @@ impl Sources {
         next.stats = self.stats.clone();
         next.stats_hydrated = self.stats_hydrated;
         next.traffic_seq = self.traffic_seq.clone();
+        next.recent_outcomes = std::mem::take(&mut self.recent_outcomes);
+        next.pending_logs = std::mem::take(&mut self.pending_logs);
+        next.debug = self.debug;
         next.nla_active = if p == Protocol::Rdp && (!new_paths.is_empty() || setting.monitor_mode == MonitorMode::Traffic) {
             false
         } else {
@@ -249,7 +315,9 @@ impl Sources {
         m.engine.configure(p, cfg.policy.rule(p));
         m.engine.set_protocol_trusted(p, exclusions);
         next.traffic = std::mem::take(&mut self.traffic);
+        next.traffic.set_debug(next.debug);
         next.traffic.reconfigure(&cfg);
+        next.drain_traffic_diagnostics();
         next.sync_traffic_errors();
         *self = next;
         Ok(json!({"saved":true,"revision":setting.revision}))
@@ -273,6 +341,9 @@ impl Sources {
         next.stats = self.stats.clone();
         next.stats_hydrated = self.stats_hydrated;
         next.traffic_seq = self.traffic_seq.clone();
+        next.recent_outcomes = std::mem::take(&mut self.recent_outcomes);
+        next.pending_logs = std::mem::take(&mut self.pending_logs);
+        next.debug = self.debug;
         next.nla_active = if p == Protocol::Rdp {
             false
         } else {
@@ -302,7 +373,9 @@ impl Sources {
         m.engine.configure(p, cfg.policy.rule(p));
         m.engine.set_protocol_trusted(p, exclusions);
         next.traffic = std::mem::take(&mut self.traffic);
+        next.traffic.set_debug(next.debug);
         next.traffic.reconfigure(&cfg);
+        next.drain_traffic_diagnostics();
         next.sync_traffic_errors();
         *self = next;
         Ok(json!({"reset": true, "revision": new_rev}))
@@ -388,6 +461,7 @@ impl Sources {
             self.hydrate_stats(&m.db)?;
         }
         self.traffic.reconfigure(&self.config);
+        self.drain_traffic_diagnostics();
         let mut backlog = false;
         for p in Protocol::ALL {
             let s = self.config.modules[&p].clone();
@@ -490,40 +564,78 @@ impl Sources {
             }
         }
 
-        // Drain network traffic detections and feed through the engine & journal.
+        // Drain network traffic detections and debug lines and feed through the engine & journal.
         let detections = self.traffic.drain();
-        for (p, raw_ip, detected_at) in detections {
-            let s = &self.config.modules[&p];
-            if !s.enabled || s.monitor_mode == MonitorMode::Logs {
-                continue;
+        for ev in detections {
+            match ev {
+                TrafficEvent::DebugLine(msg) => {
+                    self.push_log(msg);
+                }
+                TrafficEvent::Failure {
+                    protocol: p,
+                    ip: raw_ip,
+                    at: detected_at,
+                    username,
+                    reason,
+                } => {
+                    let s = &self.config.modules[&p];
+                    if !s.enabled || s.monitor_mode == MonitorMode::Logs {
+                        continue;
+                    }
+                    let ip = guard_core::normalize(raw_ip);
+                    let at = m.last.max(detected_at.min(now));
+                    if p == Protocol::Rdp
+                        && self.is_rdp_cross_channel_dup(ip, at, RDP_CHAN_TRAFFIC, now)
+                    {
+                        continue;
+                    }
+                    let stream_key = format!("{}:traffic", label(p));
+                    let seq = match self.traffic_seq.get(&p) {
+                        Some(&cur) => cur.saturating_add(1),
+                        None => m
+                            .db
+                            .source_cursor(&stream_key)?
+                            .unwrap_or(0)
+                            .saturating_add(1),
+                    };
+                    self.traffic_seq.insert(p, seq);
+                    m.last = at;
+                    let decision = m
+                        .engine
+                        .failure(at, p, ip)
+                        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                    anyhow::ensure!(
+                        m.db.record_stream_with_user(
+                            &stream_key,
+                            seq,
+                            at,
+                            ip,
+                            p,
+                            decision,
+                            username.as_deref(),
+                        )?,
+                        "concurrent observer on same database"
+                    );
+                    if self.debug || matches!(decision, crate::Decision::BlockUntil(_)) {
+                        let dec = match decision {
+                            crate::Decision::Disabled => "disabled",
+                            crate::Decision::Exempt => "exempt",
+                            crate::Decision::Counted(_) => "counted",
+                            crate::Decision::AlreadyBlocked => "already_blocked",
+                            crate::Decision::BlockUntil(_) => "would_block",
+                        };
+                        let user_part = username
+                            .as_deref()
+                            .map(|u| format!(" user=\"{u}\""))
+                            .unwrap_or_default();
+                        self.push_log(format!(
+                            "traffic_failure protocol={} ip={ip}{user_part} reason={reason} decision={dec}",
+                            label(p)
+                        ));
+                    }
+                    self.record_stat(p, ip, at, decision);
+                }
             }
-            let ip = guard_core::normalize(raw_ip);
-            let at = m.last.max(detected_at.min(now));
-            if p == Protocol::Rdp
-                && self.is_rdp_cross_channel_dup(ip, at, RDP_CHAN_TRAFFIC, now)
-            {
-                continue;
-            }
-            let stream_key = format!("{}:traffic", label(p));
-            let seq = match self.traffic_seq.get(&p) {
-                Some(&cur) => cur.saturating_add(1),
-                None => m
-                    .db
-                    .source_cursor(&stream_key)?
-                    .unwrap_or(0)
-                    .saturating_add(1),
-            };
-            self.traffic_seq.insert(p, seq);
-            m.last = at;
-            let decision = m
-                .engine
-                .failure(at, p, ip)
-                .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-            anyhow::ensure!(
-                m.db.record_stream(&stream_key, seq, at, ip, p, decision)?,
-                "concurrent observer on same database"
-            );
-            self.record_stat(p, at, decision);
         }
 
         Ok(backlog)
@@ -577,10 +689,12 @@ impl Sources {
                     m.engine.reset_attempts(ip, p);
                 }
                 Item::Failure(ev) => {
+                    let norm_ip = ev.ip.map(guard_core::normalize);
                     if let Some((at, decision)) =
                         receive_stream(m, stream_key, &batch.source, p, ev, now)?
+                        && let Some(ip) = norm_ip
                     {
-                        self.record_stat(p, at, decision);
+                        self.record_stat(p, ip, at, decision);
                     }
                 }
             }
@@ -634,8 +748,11 @@ impl Sources {
                             continue;
                         }
                     }
-                    if let Some(decision) = m.receive(p, ev, now)? {
-                        self.record_stat(p, m.last, decision);
+                    let norm_ip = ev.ip.map(guard_core::normalize);
+                    if let Some(decision) = m.receive(p, ev, now)?
+                        && let Some(ip) = norm_ip
+                    {
+                        self.record_stat(p, ip, m.last, decision);
                     }
                 }
             }
@@ -675,10 +792,12 @@ impl Sources {
                         continue;
                     }
                 }
+                let norm_ip = ev.ip.map(guard_core::normalize);
                 if let Some((at, decision)) =
                     receive_stream(m, stream_key, &batch.source, p, ev, now)?
+                    && let Some(ip) = norm_ip
                 {
-                    self.record_stat(p, at, decision);
+                    self.record_stat(p, ip, at, decision);
                 }
             }
         }
@@ -734,11 +853,21 @@ fn receive_stream(
         .engine
         .failure(at, protocol, ip)
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-    anyhow::ensure!(
-        m.db
+    let recorded = match ev.username.as_deref() {
+        Some(user) => m.db.record_stream_with_user(
+            stream_key,
+            ev.record,
+            at,
+            ip,
+            protocol,
+            decision,
+            Some(user),
+        )?,
+        None => m
+            .db
             .record_stream(stream_key, ev.record, at, ip, protocol, decision)?,
-        "concurrent observer on same database"
-    );
+    };
+    anyhow::ensure!(recorded, "concurrent observer on same database");
     Ok(Some((at, decision)))
 }
 
@@ -1047,9 +1176,9 @@ fn file_batch(
         if line.starts_with("#Fields:") {
             parser.parse(p, line, None);
             b.items.push(Item::Header(b.end, line.to_owned()));
-        } else if let Some(ip) = parser.parse(p, line, pattern).or_else(|| {
+        } else if let Some((ip, username)) = parser.parse_with_user(p, line, pattern).or_else(|| {
             if pattern.is_none() {
-                events::log_failure(p, line)
+                events::log_failure_with_user(p, line)
             } else {
                 None
             }
@@ -1061,6 +1190,7 @@ fn file_batch(
                 at,
                 ip: Some(ip),
                 record: b.end,
+                username,
             }));
         } else if pattern.is_none()
             && let Some(ip) = events::log_success(p, line)
@@ -1289,6 +1419,7 @@ mod tests {
                 record: 51,
                 at: now + 5,
                 ip: Some(nla_ip),
+                username: None,
             })],
             more: false,
         };
@@ -1351,6 +1482,7 @@ mod tests {
                 record: 101,
                 at: 1000,
                 ip: Some(ip_dup),
+                username: None,
             })],
             more: false,
         };
@@ -1364,6 +1496,7 @@ mod tests {
                 record: 501,
                 at: 1003,
                 ip: Some(ip_dup),
+                username: None,
             })],
             more: false,
         };
@@ -1387,11 +1520,13 @@ mod tests {
                     record: 102,
                     at: 1010,
                     ip: Some(ip_same),
+                    username: None,
                 }),
                 Item::Failure(Event {
                     record: 103,
                     at: 1011,
                     ip: Some(ip_same),
+                    username: None,
                 }),
             ],
             more: false,
@@ -1411,6 +1546,7 @@ mod tests {
                 record: 104,
                 at: 1020,
                 ip: Some(ip_far),
+                username: None,
             })],
             more: false,
         };
@@ -1424,6 +1560,7 @@ mod tests {
                 record: 502,
                 at: 1024,
                 ip: Some(ip_far),
+                username: None,
             })],
             more: false,
         };

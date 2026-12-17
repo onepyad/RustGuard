@@ -818,6 +818,7 @@ mod tests {
             blocked: json!({}),
             lists: json!({}),
             history: json!([]),
+            service_log: json!([]),
         };
         let (cfg, dir) =
             resolve_quick_paths(Some(&snap), PathBuf::from(r"C:\ProgramData\RustGuard\guard.toml"));
@@ -837,6 +838,7 @@ mod tests {
             blocked: json!({}),
             lists: json!({}),
             history: json!([]),
+            service_log: json!([]),
         };
         let prefs = Prefs {
             minimize_to_tray_on_close: true,

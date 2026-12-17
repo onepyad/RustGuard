@@ -32,6 +32,17 @@ impl Parser {
         line: &str,
         pattern: Option<&Regex>,
     ) -> Option<IpAddr> {
+        self.parse_with_user(protocol, line, pattern)
+            .map(|(ip, _)| ip)
+    }
+
+    #[allow(dead_code)]
+    pub fn parse_with_user(
+        &mut self,
+        protocol: Protocol,
+        line: &str,
+        pattern: Option<&Regex>,
+    ) -> Option<(IpAddr, Option<String>)> {
         let line = line.trim_start_matches('\u{feff}').trim();
         if let Some(fields) = line.strip_prefix("#Fields:") {
             self.fields = Some(
@@ -51,10 +62,10 @@ impl Parser {
                 Protocol::Http | Protocol::Ftp | Protocol::RdWebAccess | Protocol::Smtp
             )
         {
-            return failure(protocol, line, pattern);
+            return failure_with_user(protocol, line, pattern);
         }
         let Some(fields) = self.fields.as_ref() else {
-            return failure(protocol, line, None);
+            return failure_with_user(protocol, line, None);
         };
         let row: Vec<_> = line.split_ascii_whitespace().collect();
         if row.len() != fields.len() {
@@ -76,18 +87,33 @@ impl Parser {
             }
             _ => return None,
         }
-        host(get("c-ip")?)
+        let ip = host(get("c-ip")?)?;
+        let user = get("cs-username").and_then(crate::events::sanitize_username);
+        Some((ip, user))
     }
 }
 
+#[allow(dead_code)]
 pub fn failure(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Option<IpAddr> {
+    failure_with_user(protocol, line, pattern).map(|(ip, _)| ip)
+}
+
+pub fn failure_with_user(
+    protocol: Protocol,
+    line: &str,
+    pattern: Option<&Regex>,
+) -> Option<(IpAddr, Option<String>)> {
     static COMMON: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"^(?P<ip>\S+) \S+ \S+ \[[^\]]+\] "\S+ (?P<uri>\S+) HTTP/[0-9.]+" 401(?: |$)"#)
-            .unwrap()
+        Regex::new(
+            r#"^(?P<ip>\S+) \S+ (?P<user>\S+) \[[^\]]+\] "\S+ (?P<uri>\S+) HTTP/[0-9.]+" 401(?: |$)"#,
+        )
+        .unwrap()
     });
     static DOVECOT: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:^|\s)(?P<service>imap|pop3)-login: [^\r\n]*?\(auth failed[^)]*\): .*?, rip=(?P<ip>[a-f0-9:.]+)(?:,|\s|$)").unwrap()
     });
+    static DOVECOT_USER: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"user=<([^>]*)>").unwrap());
     static POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:^|\s)postfix/(?:[a-z0-9_-]+/)?smtpd\[\d+\]: warning: [^\s\[]*\[(?P<ip>[0-9a-f:.]+)\](?::\d+)?: SASL \S+ authentication failed(?:\b|$)").unwrap()
     });
@@ -107,53 +133,85 @@ pub fn failure(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Optio
         Regex::new(r"(?i)(?:^|[\s,\t])(?P<ip>\[[0-9a-f:.]+\](?::\d+)?|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|[0-9a-f:]*::[0-9a-f:.]*|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4})[\s,\t][^\r\n]*?\b535\s+(?:5\.7\.3\s+Authentication unsuccessful|Invalid Username or Password)\b").unwrap()
     });
     static FTP: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)(?:\((?P<legacy>[0-9a-f:.]+)\)>|\[FTP Session \d+ (?P<current>[0-9a-f:.]+)(?: [^\]]*)?\])\s*(?:[<>-]+\s*)?530 (?:Login (?:or password incorrect|incorrect|authentication failed)|Authentication failed|Not logged in|User cannot log in)\b").unwrap()
+        Regex::new(r"(?i)(?:\(\d+\)\s*-\s*(?P<legacy_user>[^\s(]+)\s*\((?P<legacy>[0-9a-f:.]+)\)>|\((?P<legacy_nouser>[0-9a-f:.]+)\)>|\[FTP Session \d+ (?P<current>[0-9a-f:.]+)(?: (?P<current_user>[^\]]*))?\])\s*(?:[<>-]+\s*)?530 (?:Login (?:or password incorrect|incorrect|authentication failed)|Authentication failed|Not logged in|User cannot log in)\b").unwrap()
     });
     static VSFTP: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"FAIL LOGIN: Client "(?P<ip>[a-fA-F0-9:.]+)""#).unwrap());
     if let Some(re) = pattern {
-        return host(re.captures(line)?.name("ip")?.as_str());
+        let caps = re.captures(line)?;
+        let ip = host(caps.name("ip")?.as_str())?;
+        let user = caps
+            .name("user")
+            .and_then(|m| crate::events::sanitize_username(m.as_str()));
+        return Some((ip, user));
     }
-    let captures = match protocol {
+    match protocol {
         Protocol::Http | Protocol::RdWebAccess => {
             let caps = COMMON.captures(line)?;
             if protocol == Protocol::RdWebAccess && !rdweb(&caps["uri"]) {
                 return None;
             }
-            caps
+            let ip = host(&caps["ip"])?;
+            let user = caps
+                .name("user")
+                .and_then(|m| crate::events::sanitize_username(m.as_str()));
+            Some((ip, user))
         }
         Protocol::Imap => {
             if let Some(caps) = DOVECOT.captures(line)
                 && caps["service"].eq_ignore_ascii_case("imap")
             {
-                caps
-            } else {
-                HMAIL_IMAP.captures(line)?
+                let ip = host(&caps["ip"])?;
+                let user = DOVECOT_USER
+                    .captures(line)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| crate::events::sanitize_username(m.as_str()));
+                return Some((ip, user));
             }
+            let caps = HMAIL_IMAP.captures(line)?;
+            Some((host(&caps["ip"])?, None))
         }
         Protocol::Pop3 => {
             if let Some(caps) = DOVECOT.captures(line)
                 && caps["service"].eq_ignore_ascii_case("pop3")
             {
-                caps
-            } else {
-                HMAIL_POP3.captures(line)?
+                let ip = host(&caps["ip"])?;
+                let user = DOVECOT_USER
+                    .captures(line)
+                    .and_then(|c| c.get(1))
+                    .and_then(|m| crate::events::sanitize_username(m.as_str()));
+                return Some((ip, user));
             }
+            let caps = HMAIL_POP3.captures(line)?;
+            Some((host(&caps["ip"])?, None))
         }
-        Protocol::Smtp => POSTFIX
-            .captures(line)
-            .or_else(|| HMAIL_SMTP.captures(line))
-            .or_else(|| EXCHANGE_SMTP.captures(line))
-            .or_else(|| WIN_SMTP.captures(line))?,
+        Protocol::Smtp => {
+            let caps = POSTFIX
+                .captures(line)
+                .or_else(|| HMAIL_SMTP.captures(line))
+                .or_else(|| EXCHANGE_SMTP.captures(line))
+                .or_else(|| WIN_SMTP.captures(line))?;
+            Some((host(&caps["ip"])?, None))
+        }
         Protocol::Ftp => {
             if let Some(c) = FTP.captures(line) {
-                return host(c.name("legacy").or_else(|| c.name("current"))?.as_str());
+                let ip = host(
+                    c.name("legacy")
+                        .or_else(|| c.name("legacy_nouser"))
+                        .or_else(|| c.name("current"))?
+                        .as_str(),
+                )?;
+                let user = c
+                    .name("legacy_user")
+                    .or_else(|| c.name("current_user"))
+                    .and_then(|m| crate::events::sanitize_username(m.as_str()));
+                return Some((ip, user));
             }
-            VSFTP.captures(line)?
+            let caps = VSFTP.captures(line)?;
+            Some((host(&caps["ip"])?, None))
         }
-        _ => return None,
-    };
-    host(&captures["ip"])
+        _ => None,
+    }
 }
 
 fn parse_month(m: &str) -> Option<time::Month> {
@@ -493,5 +551,70 @@ mod tests {
             Some("192.0.2.44".parse().unwrap())
         );
         assert_eq!(test_line(WebForms, "ALLOW ip=192.0.2.44", Some(&re)), None);
+    }
+
+    #[test]
+    fn username_extraction_web_mail_ftp_and_custom() {
+        let ipv4: IpAddr = "192.0.2.1".parse().unwrap();
+        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+
+        // Dovecot IMAP & POP3
+        assert_eq!(
+            failure_with_user(
+                Imap,
+                "dovecot: imap-login: Disconnected (auth failed, 1 attempts): user=<alice@example.com>, rip=2001:db8::1, lip=::1",
+                None
+            ),
+            Some((ipv6, Some("alice@example.com".into())))
+        );
+        assert_eq!(
+            failure_with_user(
+                Pop3,
+                "dovecot: pop3-login: Disconnected (auth failed, 1 attempts): user=<bob>, rip=192.0.2.1, lip=::1",
+                None
+            ),
+            Some((ipv4, Some("bob".into())))
+        );
+
+        // FileZilla current & legacy
+        assert_eq!(
+            failure_with_user(
+                Ftp,
+                "[FTP Session 8 192.0.2.1 ftpuser] 530 Login or password incorrect.",
+                None
+            ),
+            Some((ipv4, Some("ftpuser".into())))
+        );
+        assert_eq!(
+            failure_with_user(Ftp, "(000001) - legacyu (192.0.2.1)> 530 Login incorrect.", None),
+            Some((ipv4, Some("legacyu".into())))
+        );
+
+        // W3C IIS cs-username
+        let mut p = Parser::default();
+        p.parse_with_user(
+            Http,
+            "#Fields: sc-status c-ip cs-username cs-uri-stem sc-substatus",
+            None,
+        );
+        assert_eq!(
+            p.parse_with_user(Http, "401 192.0.2.1 corp\\jdoe /admin 1", None),
+            Some((ipv4, Some("corp\\jdoe".into())))
+        );
+        assert_eq!(
+            p.parse_with_user(Http, "401 192.0.2.1 - /admin 1", None),
+            Some((ipv4, None))
+        );
+
+        // Custom regex with optional (?P<user>...)
+        let re = Regex::new(r"^FAIL ip=(?P<ip>\S+) user=(?P<user>\S+)$").unwrap();
+        assert_eq!(
+            failure_with_user(WebForms, "FAIL ip=192.0.2.1 user=admin", Some(&re)),
+            Some((ipv4, Some("admin".into())))
+        );
+        assert_eq!(
+            failure_with_user(WebForms, "FAIL ip=192.0.2.1 user=-", Some(&re)),
+            Some((ipv4, None))
+        );
     }
 }

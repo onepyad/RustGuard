@@ -624,7 +624,7 @@ fn update_control_states(h: HWND, index: usize) {
             let is_traffic = SendDlgItemMessageW(h, ID_MODE_TRAFFIC, BM_GETCHECK, 0, 0) == 1;
             (is_traffic, !is_traffic)
         };
-        for id in [ID_METHOD_NPCAP, ID_METHOD_RAW, ID_TRAFFIC_TEST, ID_PORTS] {
+        for id in [ID_METHOD_NPCAP, ID_METHOD_RAW, ID_PORTS] {
             let ctrl = GetDlgItem(h, id);
             if !ctrl.is_null() {
                 EnableWindow(ctrl, traffic_active as i32);
@@ -710,9 +710,9 @@ fn init(h: HWND, c: &Context<'_>) {
             ID_ENABLE,
             &format!("Включить мониторинг {}", LABELS[c.index]),
             18,
-            10,
+            8,
             604,
-            22,
+            20,
             BS_AUTOCHECKBOX as u32,
         );
         SendDlgItemMessageW(
@@ -722,7 +722,10 @@ fn init(h: HWND, c: &Context<'_>) {
             m["enabled"].as_bool().unwrap_or(false) as usize,
             0,
         );
-        label(0, &telemetry_summary(c.index, m), 18, 34, 604, 34);
+        let summary_h = if c.index == 0 { 30 } else { 16 };
+        label(0, &telemetry_summary(c.index, m), 18, 28, 604, summary_h);
+
+        let mut cur_y = 28 + summary_h + 4;
 
         // Threshold / Window / Duration / Server Type
         for (i, (caption, key, default)) in [
@@ -734,28 +737,28 @@ fn init(h: HWND, c: &Context<'_>) {
         .enumerate()
         {
             let x = 18 + i as i32 * 148;
-            label(0, caption, x, 72, 136, 18);
+            label(0, caption, x, cur_y, 136, 16);
             edit(
                 ID_THRESHOLD + i as i32,
                 &m[*key].as_u64().unwrap_or(*default).to_string(),
                 x,
-                91,
+                cur_y + 17,
                 136,
-                24,
+                22,
                 (ES_NUMBER | ES_AUTOHSCROLL) as u32,
             );
         }
 
-        label(0, "Тип сервера", 462, 72, 160, 18);
+        label(0, "Тип сервера", 462, cur_y, 160, 16);
         let combo = create(
             w!("COMBOBOX"),
             0,
             ID_SERVER_TYPE,
             "",
             462,
-            91,
+            cur_y + 17,
             160,
-            180,
+            160,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
         let server_opts = server_type_options(c.index);
@@ -775,12 +778,12 @@ fn init(h: HWND, c: &Context<'_>) {
             EnableWindow(combo, 0);
         }
 
-        let mut cur_y = 124;
+        cur_y += 44;
 
         // Monitoring Method & Traffic Capture section
         if traffic_capable(c.index) {
             let is_rdp = c.index == 0;
-            let group_h = if is_rdp { 126 } else { 148 };
+            let group_h = if is_rdp { 104 } else { 123 };
             create(
                 w!("BUTTON"),
                 0,
@@ -794,7 +797,7 @@ fn init(h: HWND, c: &Context<'_>) {
             );
 
             let mode_str = m["monitor_mode"].as_str().unwrap_or("logs");
-            let mut inner_y = cur_y + 19;
+            let mut inner_y = cur_y + 16;
             if is_rdp {
                 button(
                     ID_RDP_TRAFFIC,
@@ -802,12 +805,12 @@ fn init(h: HWND, c: &Context<'_>) {
                     30,
                     inner_y,
                     580,
-                    20,
+                    18,
                     BS_AUTOCHECKBOX as u32,
                 );
                 let checked = matches!(mode_str, "both" | "traffic");
                 SendDlgItemMessageW(h, ID_RDP_TRAFFIC, BM_SETCHECK, checked as usize, 0);
-                inner_y += 24;
+                inner_y += 20;
             } else {
                 button(
                     ID_MODE_LOGS,
@@ -815,59 +818,60 @@ fn init(h: HWND, c: &Context<'_>) {
                     30,
                     inner_y,
                     580,
-                    20,
+                    18,
                     WS_GROUP | BS_AUTORADIOBUTTON as u32,
                 );
-                inner_y += 21;
+                inner_y += 19;
                 button(
                     ID_MODE_TRAFFIC,
                     "Трафик (Traffic) — работает с любым сервером",
                     30,
                     inner_y,
                     580,
-                    20,
+                    18,
                     BS_AUTORADIOBUTTON as u32,
                 );
                 let is_traffic = mode_str == "traffic";
                 SendDlgItemMessageW(h, ID_MODE_LOGS, BM_SETCHECK, (!is_traffic) as usize, 0);
                 SendDlgItemMessageW(h, ID_MODE_TRAFFIC, BM_SETCHECK, is_traffic as usize, 0);
-                inner_y += 25;
+                inner_y += 20;
             }
 
-            // Traffic capture method sub-group
+            // Traffic capture method sub-group: keep both radio buttons contiguous
+            // in Z-order and terminate the group with WS_GROUP on the test button.
+            let method_y = inner_y;
             button(
                 ID_METHOD_NPCAP,
                 "WinPcap / Npcap (рекомендуется)",
                 30,
-                inner_y,
+                method_y,
                 428,
-                20,
+                18,
                 WS_GROUP | BS_AUTORADIOBUTTON as u32,
             );
-            button(
-                ID_TRAFFIC_TEST,
-                "Настройка / тест…",
-                466,
-                inner_y - 2,
-                144,
-                26,
-                0,
-            );
-            inner_y += 23;
             button(
                 ID_METHOD_RAW,
                 "Raw Sockets (без драйверов, может влиять на нагрузку)",
                 30,
-                inner_y,
+                method_y + 19,
                 428,
-                20,
+                18,
                 BS_AUTORADIOBUTTON as u32,
+            );
+            button(
+                ID_TRAFFIC_TEST,
+                "Проверить Npcap…",
+                466,
+                method_y + 5,
+                144,
+                24,
+                WS_GROUP,
             );
             let is_raw = m["traffic_method"].as_str() == Some("raw_sockets");
             SendDlgItemMessageW(h, ID_METHOD_NPCAP, BM_SETCHECK, (!is_raw) as usize, 0);
             SendDlgItemMessageW(h, ID_METHOD_RAW, BM_SETCHECK, is_raw as usize, 0);
 
-            inner_y += 26;
+            inner_y = method_y + 40;
             let ports_caption = if is_rdp {
                 "Порты RDP (пусто — автоопределение, напр. 3389, 3390):"
             } else if c.index == 8 {
@@ -875,7 +879,7 @@ fn init(h: HWND, c: &Context<'_>) {
             } else {
                 "Порты трафика (через запятую):"
             };
-            label(0, ports_caption, 30, inner_y + 3, 370, 20);
+            label(0, ports_caption, 30, inner_y + 2, 370, 18);
             let ports_text = m["ports"]
                 .as_array()
                 .map(|arr| {
@@ -892,28 +896,28 @@ fn init(h: HWND, c: &Context<'_>) {
                 406,
                 inner_y,
                 204,
-                24,
+                22,
                 WS_GROUP | ES_AUTOHSCROLL as u32,
             );
 
-            cur_y += group_h + 8;
+            cur_y += group_h + 6;
         }
 
         // Primary log path + File/Folder pickers
-        label(0, "Источник событий / основной журнал:", 18, cur_y, 604, 18);
-        cur_y += 19;
+        label(0, "Источник событий / основной журнал:", 18, cur_y, 604, 16);
+        cur_y += 17;
         edit(
             ID_PATH,
             m["path"].as_str().unwrap_or(""),
             18,
             cur_y,
             424,
-            24,
+            22,
             ES_AUTOHSCROLL as u32,
         );
-        button(ID_BROWSE_FILE, "Файл…", 448, cur_y - 1, 84, 26, 0);
-        button(ID_BROWSE_FOLDER, "Папка…", 538, cur_y - 1, 84, 26, 0);
-        cur_y += 27;
+        button(ID_BROWSE_FILE, "Файл…", 448, cur_y - 1, 84, 24, 0);
+        button(ID_BROWSE_FOLDER, "Папка…", 538, cur_y - 1, 84, 24, 0);
+        cur_y += 24;
         label(
             0,
             if c.index == 0 {
@@ -926,13 +930,13 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            18,
+            16,
         );
-        cur_y += 22;
+        cur_y += 19;
 
         // Additional log directories / files ListBox
-        label(0, "Дополнительные папки и файлы журналов:", 18, cur_y, 604, 18);
-        cur_y += 19;
+        label(0, "Дополнительные папки и файлы журналов:", 18, cur_y, 604, 16);
+        cur_y += 17;
         let listbox = create(
             w!("LISTBOX"),
             WS_EX_CLIENTEDGE,
@@ -940,8 +944,8 @@ fn init(h: HWND, c: &Context<'_>) {
             "",
             18,
             cur_y,
-            444,
-            68,
+            434,
+            52,
             WS_TABSTOP | WS_VSCROLL | (LBS_NOINTEGRALHEIGHT | LBS_NOTIFY) as u32,
         );
         if let Some(arr) = m["paths"].as_array() {
@@ -952,10 +956,10 @@ fn init(h: HWND, c: &Context<'_>) {
                 }
             }
         }
-        button(ID_ADD_FOLDER, "+ Добавить папку", 470, cur_y, 152, 22, 0);
-        button(ID_ADD_FILE, "+ Добавить файл", 470, cur_y + 23, 152, 22, 0);
-        button(ID_REMOVE_PATH, "Удалить", 470, cur_y + 46, 152, 22, 0);
-        cur_y += 74;
+        button(ID_ADD_FOLDER, "+ Папка", 458, cur_y, 80, 24, 0);
+        button(ID_ADD_FILE, "+ Файл", 542, cur_y, 80, 24, 0);
+        button(ID_REMOVE_PATH, "Удалить", 458, cur_y + 28, 164, 24, 0);
+        cur_y += 56;
 
         // Custom regex pattern + Test sample
         label(
@@ -968,19 +972,19 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            18,
+            16,
         );
-        cur_y += 19;
+        cur_y += 17;
         edit(
             ID_PATTERN,
             m["pattern"].as_str().unwrap_or(""),
             18,
             cur_y,
             604,
-            24,
+            22,
             ES_AUTOHSCROLL as u32,
         );
-        cur_y += 29;
+        cur_y += 26;
 
         label(
             0,
@@ -988,27 +992,27 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            18,
+            16,
         );
-        cur_y += 19;
-        let sample_edit = edit(ID_SAMPLE, "", 18, cur_y, 498, 24, ES_AUTOHSCROLL as u32);
+        cur_y += 17;
+        let sample_edit = edit(ID_SAMPLE, "", 18, cur_y, 498, 22, ES_AUTOHSCROLL as u32);
         SendMessageW(
             sample_edit,
             EM_SETCUEBANNER,
             0,
             wide("Вставьте пример строки из журнала для проверки…").as_ptr() as isize,
         );
-        button(ID_TEST, "Проверить", 522, cur_y - 1, 100, 26, 0);
-        cur_y += 27;
+        button(ID_TEST, "Проверить", 522, cur_y - 1, 100, 24, 0);
+        cur_y += 24;
         label(
             ID_TEST_RESULT,
             "Нажмите «Проверить», чтобы проверить извлечение IP-адреса.",
             18,
             cur_y,
             604,
-            30,
+            22,
         );
-        cur_y += 34;
+        cur_y += 24;
 
         // Per-protocol exclusions
         label(
@@ -1017,9 +1021,9 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            18,
+            16,
         );
-        cur_y += 19;
+        cur_y += 17;
         let exclusions_text = m["exclusions"]
             .as_array()
             .map(|arr| {
@@ -1037,7 +1041,7 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            24,
+            22,
             ES_AUTOHSCROLL as u32,
         );
         SendMessageW(
@@ -1046,7 +1050,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             wide("Например: 192.168.1.0/24, 10.0.0.5").as_ptr() as isize,
         );
-        cur_y += 29;
+        cur_y += 26;
 
         // Note / error banner
         label(
@@ -1058,24 +1062,24 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            34,
+            24,
         );
-        cur_y += 38;
+        cur_y += 27;
 
         // Action buttons
-        button(ID_RESET, "Сбросить", 18, cur_y, 120, 28, 0);
+        button(ID_RESET, "Сбросить", 18, cur_y, 120, 26, 0);
         button(
             IDOK,
             "Сохранить",
             374,
             cur_y,
             120,
-            28,
+            26,
             BS_DEFPUSHBUTTON as u32,
         );
-        button(IDCANCEL, "Отмена", 502, cur_y, 120, 28, 0);
+        button(IDCANCEL, "Отмена", 502, cur_y, 120, 26, 0);
 
-        let client_h = cur_y + 40;
+        let client_h = cur_y + 34;
         let mut rect = RECT {
             left: 0,
             top: 0,
@@ -1088,12 +1092,38 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             GetWindowLongW(h, GWL_EXSTYLE) as u32,
         );
-        let mut owner = RECT::default();
-        GetWindowRect(GetParent(h), &mut owner);
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
-        let left = ((owner.left + owner.right - width) / 2).max(0);
-        let top = ((owner.top + owner.bottom - height) / 2).max(0);
+        let mut work = RECT::default();
+        let has_work = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            (&mut work as *mut RECT).cast(),
+            0,
+        ) != 0;
+        let parent = GetParent(h);
+        let (mut left, mut top) = if !parent.is_null() {
+            let mut owner = RECT::default();
+            GetWindowRect(parent, &mut owner);
+            (
+                (owner.left + owner.right - width) / 2,
+                (owner.top + owner.bottom - height) / 2,
+            )
+        } else if has_work {
+            (
+                (work.left + work.right - width) / 2,
+                (work.top + work.bottom - height) / 2,
+            )
+        } else {
+            (0, 0)
+        };
+        if has_work {
+            left = left.min(work.right - width).max(work.left);
+            top = top.min(work.bottom - height).max(work.top);
+        } else {
+            left = left.max(0);
+            top = top.max(0);
+        }
         SetWindowPos(h, null_mut(), left, top, width, height, SWP_NOZORDER);
 
         update_control_states(h, c.index);
@@ -1226,10 +1256,36 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 }
             }
             ID_RDP_TRAFFIC | ID_MODE_LOGS | ID_MODE_TRAFFIC if notify == BN_CLICKED => {
+                if id == ID_MODE_LOGS || id == ID_MODE_TRAFFIC {
+                    SendDlgItemMessageW(h, ID_MODE_LOGS, BM_SETCHECK, (id == ID_MODE_LOGS) as usize, 0);
+                    SendDlgItemMessageW(
+                        h,
+                        ID_MODE_TRAFFIC,
+                        BM_SETCHECK,
+                        (id == ID_MODE_TRAFFIC) as usize,
+                        0,
+                    );
+                }
                 let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Context<'_>;
                 if !ptr.is_null() {
                     update_control_states(h, (*ptr).index);
                 }
+            }
+            ID_METHOD_NPCAP | ID_METHOD_RAW if notify == BN_CLICKED => {
+                SendDlgItemMessageW(
+                    h,
+                    ID_METHOD_NPCAP,
+                    BM_SETCHECK,
+                    (id == ID_METHOD_NPCAP) as usize,
+                    0,
+                );
+                SendDlgItemMessageW(
+                    h,
+                    ID_METHOD_RAW,
+                    BM_SETCHECK,
+                    (id == ID_METHOD_RAW) as usize,
+                    0,
+                );
             }
             ID_TRAFFIC_TEST if notify == BN_CLICKED => {
                 show_traffic_info(h);
@@ -1687,22 +1743,41 @@ mod tests {
             );
             assert!(!h.is_null());
             assert_eq!(IsWindowEnabled(GetDlgItem(h, ID_METHOD_NPCAP)), 0);
+            assert_eq!(IsWindowEnabled(GetDlgItem(h, ID_METHOD_RAW)), 0);
             assert_eq!(IsWindowEnabled(GetDlgItem(h, ID_PORTS)), 0);
+            // Npcap test button stays enabled even in logs mode so users can test before enabling traffic.
+            assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_TRAFFIC_TEST)), 0);
             assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_PATH)), 0);
             assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_EXTRA_PATHS)), 0);
 
             // Switch to Traffic mode (radio 23)
-            SendDlgItemMessageW(h, ID_MODE_LOGS, BM_SETCHECK, 0, 0);
-            SendDlgItemMessageW(h, ID_MODE_TRAFFIC, BM_SETCHECK, 1, 0);
             SendMessageW(h, WM_COMMAND, ID_MODE_TRAFFIC as usize, 0);
             assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_METHOD_NPCAP)), 0);
+            assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_METHOD_RAW)), 0);
+            assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_TRAFFIC_TEST)), 0);
             assert_ne!(IsWindowEnabled(GetDlgItem(h, ID_PORTS)), 0);
             assert_eq!(IsWindowEnabled(GetDlgItem(h, ID_PATH)), 0);
             assert_eq!(IsWindowEnabled(GetDlgItem(h, ID_EXTRA_PATHS)), 0);
 
+            // Verify capture method radio group toggles mutually exclusively
+            SendMessageW(h, WM_COMMAND, ID_METHOD_RAW as usize, 0);
+            assert_eq!(SendDlgItemMessageW(h, ID_METHOD_NPCAP, BM_GETCHECK, 0, 0), 0);
+            assert_eq!(SendDlgItemMessageW(h, ID_METHOD_RAW, BM_GETCHECK, 0, 0), 1);
+
             let collected = collect_form(h, &ctx);
             assert_eq!(collected.monitor_mode, "traffic");
+            assert_eq!(collected.traffic_method, "raw_sockets");
             assert_eq!(collected.server_type.as_deref(), Some("iis"));
+
+            // Verify compact dialog fits comfortably (client height <= 600 at 96 DPI)
+            let mut client_rect = RECT::default();
+            GetClientRect(h, &mut client_rect);
+            let dpi_val = dpi::window_dpi(h) as i32;
+            let logical_h = (client_rect.bottom * 96 + dpi_val / 2) / dpi_val;
+            assert!(
+                logical_h <= 600,
+                "settings dialog client height should be compact (<=600px at 96 DPI), got {logical_h}"
+            );
             DestroyWindow(h);
         }
     }

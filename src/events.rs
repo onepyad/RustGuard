@@ -9,6 +9,22 @@ pub struct Event {
     pub record: u64,
     pub at: u64,
     pub ip: Option<IpAddr>,
+    pub username: Option<String>,
+}
+
+/// Normalizes a raw username extracted from logs/events: strips control characters,
+/// trims whitespace and surrounding quotes, rejects empty / `"-"` / `"N/A"`, and
+/// caps length at 128 characters.
+pub fn sanitize_username(raw: &str) -> Option<String> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = cleaned
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim();
+    if trimmed.is_empty() || trimmed == "-" || trimmed.eq_ignore_ascii_case("N/A") {
+        return None;
+    }
+    Some(trimmed.chars().take(128).collect())
 }
 
 const RDP_NLA_CHANNEL: &str = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational";
@@ -97,7 +113,12 @@ pub fn parse_rdp_nla(xml: &str) -> Result<Event, String> {
     } else {
         None
     };
-    Ok(Event { record, at, ip })
+    Ok(Event {
+        record,
+        at,
+        ip,
+        username: None,
+    })
 }
 
 fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
@@ -144,13 +165,16 @@ fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
         .and_then(|n| n.attribute("Name"))
         .unwrap_or("");
     let id = value("EventID").unwrap_or("");
-    let mut parts = data
+    let parts: Vec<&str> = data
         .into_iter()
         .flat_map(|d| d.children())
         .filter(|n| n.has_tag_name("Data"))
-        .map(|n| n.text().unwrap_or("").trim());
-    let ip = if (strict || value("Channel").is_some()) && value("Channel") != Some(channel) {
-        None
+        .map(|n| n.text().unwrap_or("").trim())
+        .collect();
+    let (ip, username) = if (strict || value("Channel").is_some())
+        && value("Channel") != Some(channel)
+    {
+        (None, None)
     } else {
         match p {
             Protocol::Rdp
@@ -159,34 +183,76 @@ fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
                         || (!strict && provider.is_empty()))
                     && field("LogonType") == Some("10") =>
             {
-                field("IpAddress").and_then(|v| v.parse().ok())
+                let ip = field("IpAddress").and_then(|v| v.parse().ok());
+                let username = if ip.is_some() {
+                    let user = field("TargetUserName").and_then(sanitize_username);
+                    let domain = field("TargetDomainName").and_then(sanitize_username);
+                    match (domain, user) {
+                        (Some(d), Some(u)) => sanitize_username(&format!("{d}\\{u}")),
+                        (None, Some(u)) => Some(u),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (ip, username)
             }
             Protocol::OpenSsh if id == "4" && provider == "OpenSSH" => {
-                parts.find_map(|s| log_failure(p, s))
+                match parts.iter().find_map(|s| log_failure_with_user(p, s)) {
+                    Some((ip, user)) => (Some(ip), user),
+                    None => (None, None),
+                }
             }
             Protocol::MsSql
                 if id == "18456"
                     && (provider == "MSSQLSERVER" || provider.starts_with("MSSQL$")) =>
             {
-                field("ClientIP")
+                let client_field = field("ClientIP");
+                let ip = client_field
                     .and_then(|s| s.parse().ok())
-                    .or_else(|| parts.next_back().and_then(sql_client))
+                    .or_else(|| parts.last().copied().and_then(sql_client));
+                let username = if ip.is_some() {
+                    parts
+                        .first()
+                        .copied()
+                        .filter(|s| Some(*s) != client_field)
+                        .and_then(sanitize_username)
+                } else {
+                    None
+                };
+                (ip, username)
             }
-            Protocol::MsVpn if id == "20271" && provider == "RemoteAccess" => field("ClientIP")
-                .or_else(|| field("IpAddress"))
-                .or_else(|| field("RemoteAddress"))
-                .or_else(|| parts.nth(1))
-                .and_then(|v| v.parse().ok()),
+            Protocol::MsVpn if id == "20271" && provider == "RemoteAccess" => {
+                let ip = field("ClientIP")
+                    .or_else(|| field("IpAddress"))
+                    .or_else(|| field("RemoteAddress"))
+                    .or_else(|| parts.get(1).copied())
+                    .and_then(|v| v.parse().ok());
+                let username = if ip.is_some() {
+                    parts.first().copied().and_then(sanitize_username)
+                } else {
+                    None
+                };
+                (ip, username)
+            }
             Protocol::MySql
                 if matches!(id, "0" | "100" | "1045" | "10926")
                     && provider.to_ascii_lowercase().starts_with("mysql") =>
             {
-                parts.find_map(|s| log_failure(p, s))
+                match parts.iter().find_map(|s| log_failure_with_user(p, s)) {
+                    Some((ip, user)) => (Some(ip), user),
+                    None => (None, None),
+                }
             }
-            _ => None,
+            _ => (None, None),
         }
     };
-    Ok(Event { record, at, ip })
+    Ok(Event {
+        record,
+        at,
+        ip,
+        username,
+    })
 }
 
 #[cfg(windows)]
@@ -394,7 +460,8 @@ mod tests {
                 Event {
                     record: 9876543210,
                     at: 1704067200,
-                    ip: Some(ip.parse().unwrap())
+                    ip: Some(ip.parse().unwrap()),
+                    username: None,
                 }
             );
         }
@@ -411,7 +478,8 @@ mod tests {
                 Event {
                     record: 9876543210,
                     at: 1704067200,
-                    ip: None
+                    ip: None,
+                    username: None,
                 }
             );
         }
@@ -502,26 +570,53 @@ fn sql_client(s: &str) -> Option<IpAddr> {
 }
 
 pub fn log_failure(p: Protocol, line: &str) -> Option<IpAddr> {
+    log_failure_with_user(p, line).map(|(ip, _)| ip)
+}
+
+pub fn log_failure_with_user(p: Protocol, line: &str) -> Option<(IpAddr, Option<String>)> {
     static SSH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?:Failed (?:password|publickey|keyboard-interactive(?:/pam)?) for .+|Invalid user .+) from ([0-9a-fA-F:.]+) port [0-9]+(?: ssh2)?(?: \[preauth\])?\s*$").unwrap()
+        Regex::new(r"(?:Failed (?:password|publickey|keyboard-interactive(?:/pam)?) for (?:invalid user )?(?P<user1>.+?)|Invalid user (?P<user2>.+?)) from (?P<ip>[0-9a-fA-F:.]+) port [0-9]+(?: ssh2)?(?: \[preauth\])?\s*$").unwrap()
     });
     static MYSQL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"Access denied for user '.+'@'([0-9A-Fa-f:.]+)' \(using password: (?:YES|NO)\)")
+        Regex::new(r"Access denied for user '(?P<user>[^']*)'@'(?P<ip>[0-9A-Fa-f:.]+)' \(using password: (?:YES|NO)\)")
             .unwrap()
+    });
+    static MSSQL_USER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?:Login failed for user|Ошибка входа пользователя)\s+'([^']+)'").unwrap()
     });
     static SIP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r#"RemoteAddress="IPV[46]/(?:UDP|TCP|TLS|WS|WSS)/([0-9a-fA-F:.]+)/[0-9]+""#)
             .unwrap()
     });
     match p {
-        Protocol::MySql => MYSQL.captures(line)?[1].parse().ok(),
+        Protocol::MySql => {
+            let caps = MYSQL.captures(line)?;
+            let ip = caps.name("ip")?.as_str().parse().ok()?;
+            let user = caps
+                .name("user")
+                .and_then(|m| sanitize_username(m.as_str()));
+            Some((ip, user))
+        }
         Protocol::MsSql
             if line.contains("Login failed for user")
                 || line.contains("Ошибка входа пользователя") =>
         {
-            sql_client(line)
+            let ip = sql_client(line)?;
+            let user = MSSQL_USER
+                .captures(line)
+                .and_then(|c| c.get(1))
+                .and_then(|m| sanitize_username(m.as_str()));
+            Some((ip, user))
         }
-        Protocol::OpenSsh => SSH.captures(line)?[1].parse().ok(),
+        Protocol::OpenSsh => {
+            let caps = SSH.captures(line)?;
+            let ip = caps.name("ip")?.as_str().parse().ok()?;
+            let user = caps
+                .name("user1")
+                .or_else(|| caps.name("user2"))
+                .and_then(|m| sanitize_username(m.as_str()));
+            Some((ip, user))
+        }
         Protocol::Sip
             if [
                 "InvalidPassword",
@@ -532,7 +627,7 @@ pub fn log_failure(p: Protocol, line: &str) -> Option<IpAddr> {
             .any(|e| line.contains(&format!("SecurityEvent=\"{e}\"")))
                 && (line.contains("Service=\"PJSIP\"") || line.contains("Service=\"SIP\"")) =>
         {
-            SIP.captures(line)?[1].parse().ok()
+            Some((SIP.captures(line)?[1].parse().ok()?, None))
         }
         _ => None,
     }
@@ -739,6 +834,74 @@ mod sources {
                 None
             );
         }
+    }
+
+    #[test]
+    fn username_extraction_across_protocols() {
+        // sanitize_username edge cases
+        assert_eq!(sanitize_username(""), None);
+        assert_eq!(sanitize_username("   "), None);
+        assert_eq!(sanitize_username("-"), None);
+        assert_eq!(sanitize_username("N/A"), None);
+        assert_eq!(sanitize_username("n/a"), None);
+        assert_eq!(sanitize_username("  'admin\x00\r\n'  ").as_deref(), Some("admin"));
+        assert_eq!(sanitize_username(&"a".repeat(200)).unwrap().len(), 128);
+
+        // RDP 4625 with domain and without domain
+        let rdp_domain = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='Microsoft-Windows-Security-Auditing'/><Channel>Security</Channel><EventID>4625</EventID><EventRecordID>10</EventRecordID></System><EventData><Data Name='LogonType'>10</Data><Data Name='IpAddress'>192.0.2.10</Data><Data Name='TargetDomainName'>CORP</Data><Data Name='TargetUserName'>Administrator</Data></EventData></Event>";
+        let ev = parse_module(Rdp, rdp_domain).unwrap();
+        assert_eq!(ev.ip, Some("192.0.2.10".parse().unwrap()));
+        assert_eq!(ev.username.as_deref(), Some("CORP\\Administrator"));
+
+        let rdp_no_domain = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='Microsoft-Windows-Security-Auditing'/><Channel>Security</Channel><EventID>4625</EventID><EventRecordID>11</EventRecordID></System><EventData><Data Name='LogonType'>10</Data><Data Name='IpAddress'>192.0.2.11</Data><Data Name='TargetDomainName'>-</Data><Data Name='TargetUserName'>backup</Data></EventData></Event>";
+        let ev = parse_module(Rdp, rdp_no_domain).unwrap();
+        assert_eq!(ev.username.as_deref(), Some("backup"));
+
+        // OpenSSH XML & text
+        let ssh_xml = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='OpenSSH'/><Channel>OpenSSH/Operational</Channel><EventID>4</EventID><EventRecordID>12</EventRecordID></System><EventData><Data Name='payload'>Failed password for invalid user guest from 192.0.2.12 port 41000 ssh2</Data></EventData></Event>";
+        assert_eq!(
+            parse_module(OpenSsh, ssh_xml).unwrap().username.as_deref(),
+            Some("guest")
+        );
+        assert_eq!(
+            log_failure_with_user(OpenSsh, "sshd: Invalid user testuser from 192.0.2.1 port 3000"),
+            Some(("192.0.2.1".parse().unwrap(), Some("testuser".into())))
+        );
+        assert_eq!(
+            log_failure_with_user(
+                OpenSsh,
+                "sshd: Failed publickey for root from 192.0.2.1 port 2222 ssh2"
+            ),
+            Some(("192.0.2.1".parse().unwrap(), Some("root".into())))
+        );
+
+        // MS-SQL 18456 XML & text
+        let mssql_xml = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='MSSQLSERVER'/><Channel>Application</Channel><EventID>18456</EventID><EventRecordID>13</EventRecordID></System><EventData><Data>sa</Data><Data>Reason: Password did not match</Data><Data>[CLIENT: 192.0.2.13]</Data></EventData></Event>";
+        assert_eq!(
+            parse_module(MsSql, mssql_xml).unwrap().username.as_deref(),
+            Some("sa")
+        );
+        assert_eq!(
+            log_failure_with_user(
+                MsSql,
+                "Logon Login failed for user 'sa'. [CLIENT: 192.0.2.13]"
+            ),
+            Some(("192.0.2.13".parse().unwrap(), Some("sa".into())))
+        );
+
+        // MySQL XML & text
+        let mysql_xml = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='MySQL80'/><Channel>Application</Channel><EventID>100</EventID><EventRecordID>14</EventRecordID></System><EventData><Data>Access denied for user 'root'@'192.0.2.14' (using password: YES)</Data></EventData></Event>";
+        assert_eq!(
+            parse_module(MySql, mysql_xml).unwrap().username.as_deref(),
+            Some("root")
+        );
+
+        // RRAS / MS VPN 20271 XML
+        let rras_xml = "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/><Provider Name='RemoteAccess'/><Channel>System</Channel><EventID>20271</EventID><EventRecordID>15</EventRecordID></System><EventData><Data>vpnuser</Data><Data>192.0.2.15</Data><Data>bad password</Data></EventData></Event>";
+        assert_eq!(
+            parse_module(MsVpn, rras_xml).unwrap().username.as_deref(),
+            Some("vpnuser")
+        );
     }
 }
 

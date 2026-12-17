@@ -22,6 +22,7 @@ pub struct Snapshot {
     pub blocked: Value,
     pub lists: Value,
     pub history: Value,
+    pub service_log: Value,
 }
 
 pub struct Client {
@@ -52,11 +53,15 @@ fn unpack_snapshot(value: Value) -> Option<Snapshot> {
     let blocked = map.remove("blocked")?;
     let lists = map.remove("lists")?;
     let history = map.remove("history")?;
+    let service_log = map
+        .remove("service_log")
+        .unwrap_or_else(|| Value::Array(Vec::new()));
     Some(Snapshot {
         status,
         blocked,
         lists,
         history,
+        service_log,
     })
 }
 
@@ -124,6 +129,14 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                     "Новых сервисов для активации не найдено".to_owned()
                 };
                 status["command_notice"] = Value::String(msg);
+            }
+            Request::SetDebug { enabled } => {
+                let msg = if *enabled {
+                    "Режим отладки (Debug) включён"
+                } else {
+                    "Режим отладки (Debug) выключен"
+                };
+                status["command_notice"] = Value::String(msg.into());
             }
             _ => {}
         },
@@ -379,6 +392,7 @@ fn fetch_legacy(
             decision: None,
         })
         .context("Event log")?,
+        service_log: Value::Array(Vec::new()),
     })
 }
 
@@ -758,6 +772,48 @@ mod tests {
         assert_eq!(
             none.status["command_notice"],
             "Новых сервисов для активации не найдено"
+        );
+    }
+
+    #[test]
+    fn unpacks_service_log_and_annotates_set_debug() {
+        let client = Client::spawn(
+            move |q| match q {
+                Request::Snapshot { .. } => Ok(json!({
+                    "status": {"mode": "observe", "debug": true},
+                    "blocked": {"desired": []},
+                    "lists": {"allow": [], "deny": {}, "trusted_config": []},
+                    "history": [],
+                    "service_log": ["2026-12-17T07:35:42Z [DEBUG] packet captured"]
+                })),
+                Request::SetDebug { enabled } => Ok(json!({"debug": enabled})),
+                other => panic!("unexpected call: {other:?}"),
+            },
+            Duration::from_secs(60),
+        );
+        let next = || {
+            client
+                .replies
+                .recv_timeout(Duration::from_secs(3))
+                .unwrap()
+                .unwrap()
+        };
+        let initial = next();
+        assert_eq!(
+            initial.service_log,
+            json!(["2026-12-17T07:35:42Z [DEBUG] packet captured"])
+        );
+
+        assert!(client.send(Request::SetDebug { enabled: true }));
+        assert_eq!(
+            next().status["command_notice"],
+            "Режим отладки (Debug) включён"
+        );
+
+        assert!(client.send(Request::SetDebug { enabled: false }));
+        assert_eq!(
+            next().status["command_notice"],
+            "Режим отладки (Debug) выключен"
         );
     }
 }

@@ -90,4 +90,10 @@ pub enum Request {
         apply: bool,
     },
     TrafficInfo,
+    ServiceLog {
+        limit: u32,
+    },
+    SetDebug {
+        enabled: bool,
+    },
 }

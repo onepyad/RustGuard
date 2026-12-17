@@ -27,7 +27,8 @@ use windows_sys::{
     core::{BSTR, GUID, HRESULT, IUnknown_Vtbl},
 };
 
-const PREFIX: &str = "GuardObserver.Inbound.v1.";
+const INBOUND_PREFIX: &str = "GuardObserver.Inbound.v1.";
+const OUTBOUND_PREFIX: &str = "GuardObserver.Outbound.v1.";
 const OWNER: &str = "GuardObserver managed rule 91e26ab3-f331-4710-a92d-331558a366fb";
 
 // Windows Firewall COM CLSIDs / IIDs.
@@ -41,7 +42,139 @@ const NET_FW_ACTION_BLOCK: i32 = 0;
 const NET_FW_IP_PROTOCOL_ANY: i32 = 256;
 const NET_FW_PROFILE2_ALL: i32 = 0x7fff_ffff;
 const NET_FW_RULE_DIR_IN: i32 = 1;
+const NET_FW_RULE_DIR_OUT: i32 = 2;
 const HRESULT_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as HRESULT;
+
+const AF_INET: u32 = 2;
+const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
+const IP_NO_ERROR: u32 = 0;
+const IP_ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRowOwnerPid {
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+    dw_owning_pid: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRow {
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetExtendedTcpTable(
+        p_tcp_table: *mut c_void,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+    fn SetTcpEntry(p_tcp_row: *const MibTcpRow) -> u32;
+}
+
+/// Best-effort termination of all active IPv4 TCP connections to/from `ip`
+/// via `iphlpapi.dll` (`GetExtendedTcpTable` + `SetTcpEntry` with
+/// `MIB_TCP_STATE_DELETE_TCB`). Compatible with Windows 7 / Server 2008 R2+.
+/// Returns the number of TCP sessions dropped (0 for IPv6, no matches, or error).
+pub fn drop_active_tcp_connections(ip: IpAddr) -> usize {
+    let IpAddr::V4(v4) = guard_core::normalize(ip) else {
+        return 0;
+    };
+    let target_addr = u32::from_ne_bytes(v4.octets());
+    let mut size: u32 = 0;
+    // SAFETY: first call with null buffer queries the required byte size.
+    let rc = unsafe {
+        GetExtendedTcpTable(
+            ptr::null_mut(),
+            &mut size,
+            0,
+            AF_INET,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        )
+    };
+    if rc != IP_ERROR_INSUFFICIENT_BUFFER && rc != IP_NO_ERROR {
+        return 0;
+    }
+    if size < 4 {
+        return 0;
+    }
+
+    let mut buf: Vec<u32> = Vec::new();
+    let mut fetched = false;
+    for _ in 0..4 {
+        buf.resize((size as usize).div_ceil(4), 0);
+        // SAFETY: `buf` is 4-byte aligned and at least `size` bytes long.
+        let rc = unsafe {
+            GetExtendedTcpTable(
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                0,
+                AF_INET,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            )
+        };
+        if rc == IP_NO_ERROR {
+            fetched = true;
+            break;
+        }
+        if rc != IP_ERROR_INSUFFICIENT_BUFFER || size < 4 {
+            return 0;
+        }
+    }
+    if !fetched || buf.is_empty() {
+        return 0;
+    }
+
+    let count = buf[0] as usize;
+    let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+    let avail_bytes = (buf.len() * 4).saturating_sub(4);
+    let Some(needed_bytes) = count.checked_mul(row_size) else {
+        return 0;
+    };
+    if needed_bytes > avail_bytes {
+        return 0;
+    }
+
+    // SAFETY: `buf` has at least `4 + count * size_of::<MibTcpRowOwnerPid>()` bytes
+    // and is 4-byte aligned, matching `MibTcpRowOwnerPid`'s 4-byte alignment.
+    let rows = unsafe {
+        let ptr = buf.as_ptr().add(1).cast::<MibTcpRowOwnerPid>();
+        std::slice::from_raw_parts(ptr, count)
+    };
+
+    let mut dropped = 0usize;
+    for row in rows {
+        if row.dw_remote_addr == target_addr {
+            let kill = MibTcpRow {
+                dw_state: MIB_TCP_STATE_DELETE_TCB,
+                dw_local_addr: row.dw_local_addr,
+                dw_local_port: row.dw_local_port,
+                dw_remote_addr: row.dw_remote_addr,
+                dw_remote_port: row.dw_remote_port,
+            };
+            // SAFETY: `kill` is a valid initialized `MIB_TCPROW` struct.
+            if unsafe { SetTcpEntry(&kill) } == IP_NO_ERROR {
+                dropped += 1;
+            }
+        }
+    }
+    dropped
+}
 
 #[repr(C)]
 struct IDispatchVtbl {
@@ -107,8 +240,8 @@ struct INetFwRuleVtbl {
     put_direction: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
     _get_interfaces: usize,
     _put_interfaces: usize,
-    _get_interface_types: usize,
-    _put_interface_types: usize,
+    get_interface_types: unsafe extern "system" fn(*mut c_void, *mut BSTR) -> HRESULT,
+    put_interface_types: unsafe extern "system" fn(*mut c_void, BSTR) -> HRESULT,
     get_enabled: unsafe extern "system" fn(*mut c_void, *mut VARIANT_BOOL) -> HRESULT,
     put_enabled: unsafe extern "system" fn(*mut c_void, VARIANT_BOOL) -> HRESULT,
     _get_grouping: usize,
@@ -274,13 +407,40 @@ fn check_hr(hr: HRESULT, op: &str) -> Result<()> {
     }
 }
 
-fn name(ip: IpAddr) -> String {
-    format!("{PREFIX}{ip}")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RuleDirection {
+    Inbound,
+    Outbound,
 }
 
-fn identify(value: &str) -> Option<IpAddr> {
-    let ip = value.strip_prefix(PREFIX)?.parse().ok()?;
-    (name(ip) == value).then_some(ip)
+impl RuleDirection {
+    fn prefix(self) -> &'static str {
+        match self {
+            Self::Inbound => INBOUND_PREFIX,
+            Self::Outbound => OUTBOUND_PREFIX,
+        }
+    }
+
+    fn fw_dir(self) -> i32 {
+        match self {
+            Self::Inbound => NET_FW_RULE_DIR_IN,
+            Self::Outbound => NET_FW_RULE_DIR_OUT,
+        }
+    }
+
+    fn rule_name(self, ip: IpAddr) -> String {
+        format!("{}{ip}", self.prefix())
+    }
+}
+
+fn identify_rule(value: &str) -> Option<(RuleDirection, IpAddr)> {
+    for dir in [RuleDirection::Inbound, RuleDirection::Outbound] {
+        if let Some(rest) = value.strip_prefix(dir.prefix()) {
+            let ip = rest.parse().ok()?;
+            return (dir.rule_name(ip) == value).then_some((dir, ip));
+        }
+    }
+    None
 }
 
 // COM initialization belongs to the current thread. Release interfaces first.
@@ -331,7 +491,8 @@ impl WindowsFirewall {
         }
     }
 
-    pub fn inventory(&self) -> Result<BTreeSet<IpAddr>> {
+    /// Enumerates all managed firewall rules, returning `(inbound_ips, outbound_ips)`.
+    pub fn audit_details(&self) -> Result<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)> {
         // SAFETY: all COM calls stay on the owning thread. Each VARIANT is initialized,
         // scoped to its iteration, and released via VariantClear after querying INetFwRule.
         unsafe {
@@ -342,7 +503,8 @@ impl WindowsFirewall {
             )?;
             let enum_unk: ComPtr<IUnknown_Vtbl> = ComPtr::from_raw(enum_raw)?;
             let it: ComPtr<IEnumVariantVtbl> = enum_unk.query_interface(&IID_ENUM_VARIANT)?;
-            let mut ips = BTreeSet::new();
+            let mut inbound = BTreeSet::new();
+            let mut outbound = BTreeSet::new();
             loop {
                 let mut value = VariantGuard::new();
                 let mut fetched = 0u32;
@@ -369,17 +531,38 @@ impl WindowsFirewall {
                     "INetFwRule QueryInterface",
                 )?;
                 let rule: ComPtr<INetFwRuleVtbl> = ComPtr::from_raw(rule_raw)?;
-                if let Some(ip) = identify(&rule_bstr(&rule, |v| v.get_name, "get_Name")?) {
-                    verify(&rule, ip)?;
-                    ensure!(ips.insert(ip), "ambiguous rule name for {ip}");
+                if let Some((dir, ip)) =
+                    identify_rule(&rule_bstr(&rule, |v| v.get_name, "get_Name")?)
+                {
+                    verify(&rule, dir, ip)?;
+                    let set = match dir {
+                        RuleDirection::Inbound => &mut inbound,
+                        RuleDirection::Outbound => &mut outbound,
+                    };
+                    ensure!(set.insert(ip), "ambiguous rule name for {ip}");
                 }
             }
-            Ok(ips)
+            Ok((inbound, outbound))
         }
     }
 
-    fn present(&self, ip: IpAddr) -> Result<bool> {
-        let canonical = BStr::from_str(&name(ip))?;
+    /// Returns IPs that currently have BOTH Inbound and Outbound managed rules.
+    /// Legacy Inbound-only rules are omitted so `Reconciler` in enforce mode
+    /// automatically upgrades them by calling `block(ip)`.
+    pub fn inventory(&self) -> Result<BTreeSet<IpAddr>> {
+        let (inbound, outbound) = self.audit_details()?;
+        Ok(inbound.intersection(&outbound).copied().collect())
+    }
+
+    /// Returns the union of all IPs that have any managed rule (Inbound and/or Outbound).
+    #[allow(dead_code)]
+    pub fn all_managed_ips(&self) -> Result<BTreeSet<IpAddr>> {
+        let (inbound, outbound) = self.audit_details()?;
+        Ok(inbound.union(&outbound).copied().collect())
+    }
+
+    fn present_dir(&self, dir: RuleDirection, ip: IpAddr) -> Result<bool> {
+        let canonical = BStr::from_str(&dir.rule_name(ip))?;
         let mut rule_raw = ptr::null_mut();
         // SAFETY: `canonical` is a valid BSTR alive for the duration of `Item`.
         let hr = unsafe {
@@ -391,8 +574,88 @@ impl WindowsFirewall {
         check_hr(hr, "INetFwRules::Item")?;
         // SAFETY: `Item` succeeded and populated `rule_raw` with an owned `INetFwRule`.
         let rule: ComPtr<INetFwRuleVtbl> = unsafe { ComPtr::from_raw(rule_raw)? };
-        verify(&rule, ip)?;
+        verify(&rule, dir, ip)?;
         Ok(true)
+    }
+
+    fn add_rule(&mut self, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+        if self.present_dir(dir, ip)? {
+            return Ok(());
+        }
+        let rule_name = BStr::from_str(&dir.rule_name(ip))?;
+        let rule_desc = BStr::from_str(OWNER)?;
+        let rule_remote = BStr::from_str(&ip.to_string())?;
+        let rule_iface_types = BStr::from_str("All")?;
+        // SAFETY: initialize a new detached rule entirely before publishing it.
+        unsafe {
+            let mut rule_raw = ptr::null_mut();
+            check_hr(
+                CoCreateInstance(
+                    &CLSID_NET_FW_RULE,
+                    ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_NET_FW_RULE,
+                    &mut rule_raw,
+                ),
+                "CoCreateInstance(NetFwRule)",
+            )?;
+            let rule: ComPtr<INetFwRuleVtbl> = ComPtr::from_raw(rule_raw)?;
+            check_hr(
+                (rule.vtbl().put_name)(rule.as_raw(), rule_name.as_raw()),
+                "INetFwRule::put_Name",
+            )?;
+            check_hr(
+                (rule.vtbl().put_description)(rule.as_raw(), rule_desc.as_raw()),
+                "INetFwRule::put_Description",
+            )?;
+            check_hr(
+                (rule.vtbl().put_direction)(rule.as_raw(), dir.fw_dir()),
+                "INetFwRule::put_Direction",
+            )?;
+            check_hr(
+                (rule.vtbl().put_protocol)(rule.as_raw(), NET_FW_IP_PROTOCOL_ANY),
+                "INetFwRule::put_Protocol",
+            )?;
+            check_hr(
+                (rule.vtbl().put_remote_addresses)(rule.as_raw(), rule_remote.as_raw()),
+                "INetFwRule::put_RemoteAddresses",
+            )?;
+            check_hr(
+                (rule.vtbl().put_interface_types)(rule.as_raw(), rule_iface_types.as_raw()),
+                "INetFwRule::put_InterfaceTypes",
+            )?;
+            check_hr(
+                (rule.vtbl().put_profiles)(rule.as_raw(), NET_FW_PROFILE2_ALL),
+                "INetFwRule::put_Profiles",
+            )?;
+            check_hr(
+                (rule.vtbl().put_action)(rule.as_raw(), NET_FW_ACTION_BLOCK),
+                "INetFwRule::put_Action",
+            )?;
+            check_hr(
+                (rule.vtbl().put_enabled)(rule.as_raw(), VARIANT_TRUE),
+                "INetFwRule::put_Enabled",
+            )?;
+            check_hr(
+                (self.rules.vtbl().add)(self.rules.as_raw(), rule.as_raw()),
+                "INetFwRules::Add",
+            )?;
+        }
+        Ok(())
+    }
+
+    fn remove_rule(&mut self, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+        if self.present_dir(dir, ip)? {
+            let canonical = BStr::from_str(&dir.rule_name(ip))?;
+            // SAFETY: only remove a verified managed rule using its canonical name.
+            unsafe {
+                check_hr(
+                    (self.rules.vtbl().remove)(self.rules.as_raw(), canonical.as_raw()),
+                    "INetFwRules::Remove",
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -438,14 +701,19 @@ fn exact(remote: &str, ip: IpAddr) -> bool {
     (!remote.contains('/') || valid) && addr.parse::<IpAddr>() == Ok(ip)
 }
 
-fn verify(rule: &ComPtr<INetFwRuleVtbl>, ip: IpAddr) -> Result<()> {
+fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+    let iface = rule_bstr(
+        rule,
+        |v| v.get_interface_types,
+        "INetFwRule::get_InterfaceTypes",
+    )?;
     ensure!(
-        rule_bstr(rule, |v| v.get_name, "INetFwRule::get_Name")? == name(ip)
+        rule_bstr(rule, |v| v.get_name, "INetFwRule::get_Name")? == dir.rule_name(ip)
             && rule_bstr(rule, |v| v.get_description, "INetFwRule::get_Description")? == OWNER
             && rule_i32(rule, |v| v.get_profiles, "INetFwRule::get_Profiles")?
                 == NET_FW_PROFILE2_ALL
-            && rule_i32(rule, |v| v.get_direction, "INetFwRule::get_Direction")?
-                == NET_FW_RULE_DIR_IN
+            && rule_i32(rule, |v| v.get_direction, "INetFwRule::get_Direction")? == dir.fw_dir()
+            && (iface.is_empty() || iface.eq_ignore_ascii_case("all"))
             && rule_i32(rule, |v| v.get_action, "INetFwRule::get_Action")? == NET_FW_ACTION_BLOCK
             && rule_i32(rule, |v| v.get_protocol, "INetFwRule::get_Protocol")?
                 == NET_FW_IP_PROTOCOL_ANY
@@ -473,77 +741,15 @@ impl Firewall for WindowsFirewall {
                 && guard_core::normalize(ip) == ip,
             "invalid firewall source"
         );
-        if self.present(ip)? {
-            return Ok(());
-        }
-        let rule_name = BStr::from_str(&name(ip))?;
-        let rule_desc = BStr::from_str(OWNER)?;
-        let rule_remote = BStr::from_str(&ip.to_string())?;
-        // SAFETY: initialize a new detached rule entirely before publishing it.
-        unsafe {
-            let mut rule_raw = ptr::null_mut();
-            check_hr(
-                CoCreateInstance(
-                    &CLSID_NET_FW_RULE,
-                    ptr::null_mut(),
-                    CLSCTX_INPROC_SERVER,
-                    &IID_NET_FW_RULE,
-                    &mut rule_raw,
-                ),
-                "CoCreateInstance(NetFwRule)",
-            )?;
-            let rule: ComPtr<INetFwRuleVtbl> = ComPtr::from_raw(rule_raw)?;
-            check_hr(
-                (rule.vtbl().put_name)(rule.as_raw(), rule_name.as_raw()),
-                "INetFwRule::put_Name",
-            )?;
-            check_hr(
-                (rule.vtbl().put_description)(rule.as_raw(), rule_desc.as_raw()),
-                "INetFwRule::put_Description",
-            )?;
-            check_hr(
-                (rule.vtbl().put_direction)(rule.as_raw(), NET_FW_RULE_DIR_IN),
-                "INetFwRule::put_Direction",
-            )?;
-            check_hr(
-                (rule.vtbl().put_protocol)(rule.as_raw(), NET_FW_IP_PROTOCOL_ANY),
-                "INetFwRule::put_Protocol",
-            )?;
-            check_hr(
-                (rule.vtbl().put_remote_addresses)(rule.as_raw(), rule_remote.as_raw()),
-                "INetFwRule::put_RemoteAddresses",
-            )?;
-            check_hr(
-                (rule.vtbl().put_profiles)(rule.as_raw(), NET_FW_PROFILE2_ALL),
-                "INetFwRule::put_Profiles",
-            )?;
-            check_hr(
-                (rule.vtbl().put_action)(rule.as_raw(), NET_FW_ACTION_BLOCK),
-                "INetFwRule::put_Action",
-            )?;
-            check_hr(
-                (rule.vtbl().put_enabled)(rule.as_raw(), VARIANT_TRUE),
-                "INetFwRule::put_Enabled",
-            )?;
-            check_hr(
-                (self.rules.vtbl().add)(self.rules.as_raw(), rule.as_raw()),
-                "INetFwRules::Add",
-            )?;
-        }
+        self.add_rule(RuleDirection::Inbound, ip)?;
+        self.add_rule(RuleDirection::Outbound, ip)?;
+        let _ = drop_active_tcp_connections(ip);
         Ok(())
     }
 
     fn unblock(&mut self, ip: IpAddr) -> Result<()> {
-        if self.present(ip)? {
-            let canonical = BStr::from_str(&name(ip))?;
-            // SAFETY: only remove a verified managed rule using its canonical name.
-            unsafe {
-                check_hr(
-                    (self.rules.vtbl().remove)(self.rules.as_raw(), canonical.as_raw()),
-                    "INetFwRules::Remove",
-                )?;
-            }
-        }
+        self.remove_rule(RuleDirection::Inbound, ip)?;
+        self.remove_rule(RuleDirection::Outbound, ip)?;
         Ok(())
     }
 }
@@ -556,10 +762,14 @@ mod tests {
     #[test]
     fn canonical_ownership() {
         for addr in ["192.0.2.1", "2001:db8::1"] {
-            let ip = addr.parse().unwrap();
-            assert_eq!(identify(&name(ip)), Some(ip));
-            assert_eq!(identify(addr), None);
-            assert_eq!(identify(&format!("{} duplicate", name(ip))), None);
+            let ip: IpAddr = addr.parse().unwrap();
+            let in_name = RuleDirection::Inbound.rule_name(ip);
+            let out_name = RuleDirection::Outbound.rule_name(ip);
+            assert_eq!(identify_rule(&in_name), Some((RuleDirection::Inbound, ip)));
+            assert_eq!(identify_rule(&out_name), Some((RuleDirection::Outbound, ip)));
+            assert_eq!(identify_rule(addr), None);
+            assert_eq!(identify_rule(&format!("{in_name} duplicate")), None);
+            assert_eq!(identify_rule(&format!("{out_name} duplicate")), None);
         }
     }
 
@@ -599,6 +809,8 @@ mod tests {
         );
         assert_eq!(offset_of!(INetFwRuleVtbl, get_direction), 27 * ptr_sz);
         assert_eq!(offset_of!(INetFwRuleVtbl, put_direction), 28 * ptr_sz);
+        assert_eq!(offset_of!(INetFwRuleVtbl, get_interface_types), 31 * ptr_sz);
+        assert_eq!(offset_of!(INetFwRuleVtbl, put_interface_types), 32 * ptr_sz);
         assert_eq!(offset_of!(INetFwRuleVtbl, get_enabled), 33 * ptr_sz);
         assert_eq!(offset_of!(INetFwRuleVtbl, put_enabled), 34 * ptr_sz);
         assert_eq!(offset_of!(INetFwRuleVtbl, get_profiles), 37 * ptr_sz);
@@ -622,5 +834,17 @@ mod tests {
     fn firewall_com_inventory_readonly_smoke() {
         let fw = WindowsFirewall::new().expect("WindowsFirewall::new via classic ole32 COM");
         let _ips = fw.inventory().expect("WindowsFirewall::inventory");
+        let _details = fw.audit_details().expect("WindowsFirewall::audit_details");
+        let _all = fw
+            .all_managed_ips()
+            .expect("WindowsFirewall::all_managed_ips");
+    }
+
+    #[test]
+    fn drop_active_tcp_connections_nonexistent_ip_is_safe() {
+        let test_v4: IpAddr = "192.0.2.254".parse().unwrap();
+        assert_eq!(drop_active_tcp_connections(test_v4), 0);
+        let test_v6: IpAddr = "2001:db8::254".parse().unwrap();
+        assert_eq!(drop_active_tcp_connections(test_v6), 0);
     }
 }

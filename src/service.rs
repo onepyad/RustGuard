@@ -9,6 +9,7 @@ use std::{
     ptr::{null, null_mut},
     sync::{
         Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -49,6 +50,28 @@ const ERROR_SERVICE_DOES_NOT_EXIST_CODE: i32 = 1060;
 const ERROR_ACCESS_DENIED_CODE: i32 = 5;
 const DATA_DIR_SDDL: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 const AUDIT_LOG_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const AUDIT_LOG_TAIL_MAX: usize = 1000;
+
+static CONSOLE_DEBUG: AtomicBool = AtomicBool::new(false);
+
+struct ConsoleDebugGuard(bool);
+
+impl ConsoleDebugGuard {
+    fn activate(enabled: bool) -> Self {
+        if enabled {
+            CONSOLE_DEBUG.store(true, Ordering::Relaxed);
+        }
+        Self(enabled)
+    }
+}
+
+impl Drop for ConsoleDebugGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            CONSOLE_DEBUG.store(false, Ordering::Relaxed);
+        }
+    }
+}
 
 fn format_utc_timestamp() -> String {
     let dt = time::OffsetDateTime::now_utc();
@@ -63,14 +86,18 @@ fn format_utc_timestamp() -> String {
     )
 }
 
+fn rotated_audit_log_path(log_path: &Path) -> PathBuf {
+    let mut rotated = log_path.as_os_str().to_os_string();
+    rotated.push(".1");
+    PathBuf::from(rotated)
+}
+
 fn append_audit_log_with_limit(log_path: &Path, event: &str, max_bytes: u64) {
     if max_bytes > 0
         && let Ok(meta) = std::fs::metadata(log_path)
         && meta.len() >= max_bytes
     {
-        let mut rotated = log_path.as_os_str().to_os_string();
-        rotated.push(".1");
-        let backup = PathBuf::from(rotated);
+        let backup = rotated_audit_log_path(log_path);
         let _ = std::fs::remove_file(&backup);
         let _ = std::fs::rename(log_path, &backup);
     }
@@ -78,13 +105,47 @@ fn append_audit_log_with_limit(log_path: &Path, event: &str, max_bytes: u64) {
         .chars()
         .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
         .collect();
+    let line = format!("{} {}", format_utc_timestamp(), sanitized.trim());
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(log_path) {
-        let _ = writeln!(file, "{} {}", format_utc_timestamp(), sanitized.trim());
+        let _ = writeln!(file, "{line}");
+    }
+    if CONSOLE_DEBUG.load(Ordering::Relaxed) {
+        eprintln!("{line}");
     }
 }
 
 pub fn append_audit_log(log_path: &Path, event: &str) {
     append_audit_log_with_limit(log_path, event, AUDIT_LOG_MAX_BYTES);
+}
+
+pub fn read_audit_log_tail(log_path: &Path, limit: usize) -> Vec<String> {
+    let cap = limit.min(AUDIT_LOG_TAIL_MAX);
+    if cap == 0 {
+        return Vec::new();
+    }
+    let read_lines = |path: &Path| -> Vec<String> {
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        raw.lines().map(str::to_owned).collect()
+    };
+
+    let current = read_lines(log_path);
+    if current.len() >= cap {
+        return current[current.len() - cap..].to_vec();
+    }
+
+    let needed = cap - current.len();
+    let backup = read_lines(&rotated_audit_log_path(log_path));
+    if backup.is_empty() {
+        return current;
+    }
+
+    let backup_start = backup.len().saturating_sub(needed);
+    let mut combined = Vec::with_capacity(backup.len() - backup_start + current.len());
+    combined.extend_from_slice(&backup[backup_start..]);
+    combined.extend(current);
+    combined
 }
 
 fn is_safe_to_harden_dir(dir: &Path) -> bool {
@@ -687,7 +748,7 @@ fn service_main(_: Vec<OsString>) {
     let Some(path) = CONFIG.get() else { return };
     let result = (|| -> Result<()> {
         status(ServiceState::StartPending, 0)?;
-        run(path, rx, || {
+        run(path, rx, false, || {
             status(ServiceState::Running, 0)?;
             Ok(())
         })
@@ -705,11 +766,15 @@ fn service_main(_: Vec<OsString>) {
     );
 }
 
-pub fn console(path: &Path) -> Result<()> {
+pub fn console(path: &Path, debug: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let _guard = ConsoleCtrlGuard::install(tx)?;
-    let res = run(path, rx, || {
-        println!("GuardObserver: started");
+    let _debug_guard = ConsoleDebugGuard::activate(debug);
+    let res = run(path, rx, debug, || {
+        println!(
+            "GuardObserver: started{}",
+            if debug { " (debug echo enabled)" } else { "" }
+        );
         Ok(())
     });
     if let Err(e) = &res {
@@ -726,7 +791,12 @@ fn clock() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
-fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Result<()> {
+fn run(
+    path: &Path,
+    rx: Receiver<()>,
+    force_debug: bool,
+    ready: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let mut cfg = load(path)?;
     let db_path = path.with_file_name(&cfg.database);
     let log_path = path.with_file_name("guard.log");
@@ -747,6 +817,9 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
         db_path.clone(),
         log_path.clone(),
     );
+    if force_debug {
+        control.enable_runtime_debug();
+    }
     let mut m = Monitor::restore(db, cfg, clock()?)?;
     if !m.db.is_autodiscovery_done()? {
         let _ = control.discover_services(&mut m, true, true);
@@ -757,12 +830,14 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
     append_audit_log(
         &log_path,
         &format!(
-            "service_start mode={} config={} db={}",
+            "service_start mode={} debug={} config={} db={}",
             control.mode_str(),
+            control.is_debug(),
             path.display(),
             db_path.display()
         ),
     );
+    control.flush_diagnostics();
     let mut maintenance = clock()?.saturating_add(60);
     loop {
         let now = clock()?;
@@ -777,6 +852,7 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
             m.idle(now)?;
         }
         if full {
+            control.flush_diagnostics();
             if rx.try_recv().is_ok() {
                 append_audit_log(&log_path, "service_stop reason=shutdown");
                 return Ok(());
@@ -789,7 +865,8 @@ fn run(path: &Path, rx: Receiver<()>, ready: impl FnOnce() -> Result<()>) -> Res
                     | cli::Request::Blocked
                     | cli::Request::History { .. }
                     | cli::Request::Lists
-                    | cli::Request::TrafficInfo => control.handle(&mut m, now, q),
+                    | cli::Request::TrafficInfo
+                    | cli::Request::ServiceLog { .. } => control.handle(&mut m, now, q),
                     _ => anyhow::bail!("processing backlog, try again shortly"),
                 })?;
                 if !active {
@@ -909,6 +986,51 @@ mod tests {
         assert!(backup_text.contains("event_one with_newline"));
         assert!(current_text.contains("event_three_after_rotate"));
         assert!(!current_text.contains("event_one"));
+
+        // Tail reading combines rotated backup + current file cleanly.
+        let tail_all = read_audit_log_tail(&log_path, 10);
+        assert_eq!(tail_all.len(), 3);
+        assert!(tail_all[0].contains("event_one with_newline"));
+        assert!(tail_all[1].contains("event_two_padding_payload"));
+        assert!(tail_all[2].contains("event_three_after_rotate"));
+
+        let tail_two = read_audit_log_tail(&log_path, 2);
+        assert_eq!(tail_two.len(), 2);
+        assert!(tail_two[0].contains("event_two_padding_payload"));
+        assert!(tail_two[1].contains("event_three_after_rotate"));
+
+        let tail_one = read_audit_log_tail(&log_path, 1);
+        assert_eq!(tail_one.len(), 1);
+        assert!(tail_one[0].contains("event_three_after_rotate"));
+
+        // Missing file returns empty Vec cleanly.
+        let missing = read_audit_log_tail(&dir.join("does-not-exist.log"), 100);
+        assert!(missing.is_empty());
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn read_audit_log_tail_clamps_to_max_1000() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rustguard-audit-clamp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let log_path = dir.join("guard.log");
+        let content: String = (1..=1200).map(|i| format!("line-{i}\n")).collect();
+        std::fs::write(&log_path, content)?;
+
+        let lines = read_audit_log_tail(&log_path, 5000);
+        assert_eq!(lines.len(), 1000);
+        assert_eq!(lines.first().map(String::as_str), Some("line-201"));
+        assert_eq!(lines.last().map(String::as_str), Some("line-1200"));
+        assert!(read_audit_log_tail(&log_path, 0).is_empty());
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())

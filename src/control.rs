@@ -19,7 +19,9 @@ use std::{
 pub struct Control {
     mode: Mode,
     mode_overridden: bool,
+    debug: bool,
     started_at: Instant,
+    last_heartbeat: Instant,
     poll_secs: u64,
     retention_secs: u64,
     config_path: Option<PathBuf>,
@@ -31,6 +33,8 @@ pub struct Control {
     reconciler: Reconciler,
     desired: BTreeSet<IpAddr>,
     errors: Vec<String>,
+    last_collector_errors: BTreeMap<Protocol, String>,
+    last_firewall_errors: Vec<String>,
     central: CentralConfig,
     central_state: CentralSyncState,
     central_allow_count: usize,
@@ -43,6 +47,21 @@ fn mode_name(mode: Mode) -> &'static str {
         Mode::Observe => "observe",
         Mode::Enforce => "enforce",
         Mode::Cleanup => "cleanup",
+    }
+}
+
+fn monitor_mode_name(mode: crate::config::MonitorMode) -> &'static str {
+    match mode {
+        crate::config::MonitorMode::Logs => "logs",
+        crate::config::MonitorMode::Traffic => "traffic",
+        crate::config::MonitorMode::Both => "both",
+    }
+}
+
+fn traffic_method_name(method: crate::config::TrafficMethod) -> &'static str {
+    match method {
+        crate::config::TrafficMethod::Npcap => "npcap",
+        crate::config::TrafficMethod::RawSockets => "raw_sockets",
     }
 }
 
@@ -71,7 +90,9 @@ impl Control {
         Ok(Self {
             mode: cfg.firewall,
             mode_overridden: false,
+            debug: false,
             started_at: Instant::now(),
+            last_heartbeat: Instant::now(),
             poll_secs: cfg.poll_secs,
             retention_secs: cfg.retention_secs,
             config_path: None,
@@ -83,6 +104,8 @@ impl Control {
             reconciler: Reconciler::default(),
             desired: BTreeSet::new(),
             errors: vec![],
+            last_collector_errors: BTreeMap::new(),
+            last_firewall_errors: vec![],
             central: cfg.central.clone(),
             central_state: CentralSyncState::default(),
             central_allow_count: 0,
@@ -101,10 +124,13 @@ impl Control {
         if let Some(central_override) = db.get_central_override()? {
             cfg.central = central_override;
         }
+        let debug = db.get_debug_logging()?;
         let central_state = db.get_central_sync_state()?;
         let cached_central = db.central_lists(0)?;
         let mut control = Self::new(cfg)?;
         control.mode_overridden = mode_overridden;
+        control.debug = debug;
+        control.sources.set_debug(debug);
         control.central_state = central_state;
         control.central_allow_count = cached_central.allow.len();
         control.central_deny_count = cached_central.deny.len();
@@ -132,9 +158,82 @@ impl Control {
         mode_name(self.mode)
     }
 
+    pub fn is_debug(&self) -> bool {
+        self.debug
+    }
+
+    pub fn enable_runtime_debug(&mut self) {
+        self.debug = true;
+        self.sources.set_debug(true);
+    }
+
     fn audit(&self, event: &str) {
         if let Some(path) = &self.audit_log {
             crate::service::append_audit_log(path, event);
+        }
+    }
+
+    pub fn log_debug(&self, msg: &str) {
+        if self.debug {
+            self.audit(&format!("[DEBUG] {msg}"));
+        }
+    }
+
+    fn read_service_log(&self, limit: usize) -> Vec<String> {
+        self.audit_log
+            .as_deref()
+            .map(|p| crate::service::read_audit_log_tail(p, limit))
+            .unwrap_or_default()
+    }
+
+    pub fn flush_diagnostics(&mut self) {
+        for diag in self.sources.take_logs() {
+            self.audit(&diag);
+        }
+
+        let current_errors = self.sources.errors();
+        if current_errors != &self.last_collector_errors {
+            for p in Protocol::ALL {
+                let cur = current_errors.get(&p);
+                let prev = self.last_collector_errors.get(&p);
+                if cur != prev {
+                    match cur {
+                        Some(err) => self.audit(&format!(
+                            "collector_error protocol={} err={}",
+                            crate::storage::label(p),
+                            err
+                        )),
+                        None => self.audit(&format!(
+                            "collector_error_cleared protocol={}",
+                            crate::storage::label(p)
+                        )),
+                    }
+                }
+            }
+            self.last_collector_errors = current_errors.clone();
+        }
+
+        for outcome in self.sources.take_outcomes() {
+            let proto = crate::storage::label(outcome.protocol);
+            if let crate::Decision::BlockUntil(until) = outcome.decision {
+                self.audit(&format!(
+                    "ban_triggered protocol={proto} ip={} until={until}",
+                    outcome.ip
+                ));
+            }
+            if self.debug {
+                let dec = match outcome.decision {
+                    crate::Decision::Disabled => "disabled",
+                    crate::Decision::Exempt => "exempt",
+                    crate::Decision::Counted(_) => "counted",
+                    crate::Decision::AlreadyBlocked => "already_blocked",
+                    crate::Decision::BlockUntil(_) => "would_block",
+                };
+                self.log_debug(&format!(
+                    "failure protocol={proto} ip={} decision={dec}",
+                    outcome.ip
+                ));
+            }
         }
     }
 
@@ -525,11 +624,13 @@ impl Control {
         let mut items = Vec::with_capacity(detected.len());
         let mut applied_count: usize = 0;
         let mut applied_protocols: Vec<&'static str> = Vec::new();
+        let mut detected_protocols: Vec<&'static str> = Vec::new();
 
         for item in detected {
             let Some(&p) = Protocol::ALL.get(item.index) else {
                 continue;
             };
+            detected_protocols.push(item.protocol);
             let current = self.sources.config.modules[&p].clone();
             let already_enabled = current.enabled;
             let mut applied = false;
@@ -568,12 +669,12 @@ impl Control {
             }));
         }
 
-        if applied_count > 0 {
-            self.audit(&format!(
-                "autodiscovery first_start={first_start} applied={applied_count} protocols=[{}]",
-                applied_protocols.join(", ")
-            ));
-        }
+        self.audit(&format!(
+            "autodiscovery first_start={first_start} applied={applied_count} protocols=[{}] detected=[{}]",
+            applied_protocols.join(", "),
+            detected_protocols.join(", ")
+        ));
+        self.flush_diagnostics();
 
         Ok(json!({
             "detected": items,
@@ -609,7 +710,12 @@ impl Control {
         self.sources.sync_exclusions(&mut m.engine)?;
         if let Some(fw) = &mut self.firewall {
             if rescan {
-                self.reconciler = Reconciler::from_applied(fw.inventory()?);
+                let applied = if self.mode == Mode::Cleanup {
+                    fw.all_managed_ips()?
+                } else {
+                    fw.inventory()?
+                };
+                self.reconciler = Reconciler::from_applied(applied);
             }
             let empty = BTreeSet::new();
             let target = if self.mode == Mode::Cleanup {
@@ -623,6 +729,30 @@ impl Control {
                 .into_iter()
                 .map(|(ip, e)| format!("{ip}: {e}"))
                 .collect();
+            if self.errors != self.last_firewall_errors {
+                if !self.errors.is_empty() {
+                    self.audit(&format!(
+                        "firewall_sync_error errors={}",
+                        self.errors.join("; ")
+                    ));
+                } else if !self.last_firewall_errors.is_empty() {
+                    self.audit("firewall_sync_error_cleared");
+                }
+                self.last_firewall_errors = self.errors.clone();
+            }
+        }
+        self.flush_diagnostics();
+        if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(30) {
+            self.last_heartbeat = Instant::now();
+            let running = self.sources.running_protocols();
+            self.log_debug(&format!(
+                "heartbeat mode={} desired={} traffic_active={} packets={} protocols_running=[{}]",
+                mode_name(self.mode),
+                self.desired.len(),
+                self.sources.traffic.is_active(),
+                self.sources.traffic.packets_seen(),
+                running.join(", ")
+            ));
         }
         Ok(())
     }
@@ -631,6 +761,7 @@ impl Control {
         Ok(json!({
             "mode": self.mode,
             "mode_overridden": self.mode_overridden,
+            "debug": self.debug,
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "version": env!("CARGO_PKG_VERSION"),
             "poll_secs": self.poll_secs,
@@ -643,6 +774,10 @@ impl Control {
                 .database_path
                 .as_ref()
                 .map(|p| p.to_string_lossy().into_owned()),
+            "log_path": self
+                .audit_log
+                .as_ref()
+                .map(|p| p.display().to_string()),
             "history_total": m.db.history_count()?,
             "protocols": self.sources.status(),
             "cursor": m.db.cursor()?,
@@ -770,25 +905,41 @@ impl Control {
                     }
                     None => crate::config::TrafficMethod::default(),
                 };
-                return self.sources.configure(
-                    m,
-                    index,
-                    crate::config::Settings {
-                        enabled,
-                        threshold,
-                        window,
-                        duration,
-                        path,
-                        pattern,
-                        revision,
-                        paths,
-                        monitor_mode,
-                        traffic_method,
-                        ports,
-                        exclusions,
-                        server_type,
-                    },
-                );
+                let settings = crate::config::Settings {
+                    enabled,
+                    threshold,
+                    window,
+                    duration,
+                    path,
+                    pattern,
+                    revision,
+                    paths,
+                    monitor_mode,
+                    traffic_method,
+                    ports,
+                    exclusions,
+                    server_type,
+                };
+                let paths_count = settings.all_paths().len();
+                let ports_log = settings.ports.clone();
+                let result = self.sources.configure(m, index, settings)?;
+                let proto_name = Protocol::ALL
+                    .get(index)
+                    .map(|&p| crate::storage::label(p))
+                    .unwrap_or("unknown");
+                let cap_err_suffix = self
+                    .sources
+                    .traffic
+                    .capture_error()
+                    .map(|e| format!(" capture_error={e}"))
+                    .unwrap_or_default();
+                self.audit(&format!(
+                    "configure protocol={proto_name} enabled={enabled} monitor_mode={} traffic_method={} ports={ports_log:?} paths={paths_count}{cap_err_suffix}",
+                    monitor_mode_name(monitor_mode),
+                    traffic_method_name(traffic_method),
+                ));
+                self.flush_diagnostics();
+                return Ok(result);
             }
             Request::Status => return self.status_json(m),
             Request::Blocked => {
@@ -824,6 +975,7 @@ impl Control {
                     "blocked": self.blocked_json(m, &lists, &central),
                     "lists": self.lists_json(&lists, &central),
                     "history": self.history_json(m, history_limit, 0, None, None)?,
+                    "service_log": self.read_service_log(200),
                 }));
             }
             Request::SetMode { mode } => {
@@ -831,7 +983,22 @@ impl Control {
                 self.apply_mode(m, next_mode)?;
             }
             Request::ResetProtocol { index } => {
-                return self.sources.reset_protocol(m, index);
+                let result = self.sources.reset_protocol(m, index)?;
+                let proto_name = Protocol::ALL
+                    .get(index)
+                    .map(|&p| crate::storage::label(p))
+                    .unwrap_or("unknown");
+                let cap_err_suffix = self
+                    .sources
+                    .traffic
+                    .capture_error()
+                    .map(|e| format!(" capture_error={e}"))
+                    .unwrap_or_default();
+                self.audit(&format!(
+                    "reset_protocol protocol={proto_name}{cap_err_suffix}"
+                ));
+                self.flush_diagnostics();
+                return Ok(result);
             }
             Request::TestPattern {
                 index,
@@ -842,14 +1009,17 @@ impl Control {
                 return self.sources.test_pattern(index, path, pattern, sample);
             }
             Request::FirewallAudit => {
-                let ips = if let Some(fw) = &self.firewall {
-                    fw.inventory()?
+                let (inbound, outbound) = if let Some(fw) = &self.firewall {
+                    fw.audit_details()?
                 } else {
-                    WindowsFirewall::new()?.inventory()?
+                    WindowsFirewall::new()?.audit_details()?
                 };
+                let all_ips: BTreeSet<IpAddr> = inbound.union(&outbound).copied().collect();
                 return Ok(json!({
-                    "managed_rules": ips.len(),
-                    "addresses": ips,
+                    "managed_rules": inbound.len() + outbound.len(),
+                    "inbound_count": inbound.len(),
+                    "outbound_count": outbound.len(),
+                    "addresses": all_ips,
                 }));
             }
             Request::Change {
@@ -863,6 +1033,11 @@ impl Control {
                     "invalid duration"
                 );
                 m.db.change(allow, add, &value, seconds.map(|s| now.saturating_add(s)))?;
+                self.log_debug(&format!(
+                    "ipc_mutation action=change list={} op={} value={value} seconds={seconds:?}",
+                    if allow { "allow" } else { "deny" },
+                    if add { "add" } else { "remove" }
+                ));
             }
             Request::Unblock { ip } => {
                 let ip = guard_core::normalize(ip);
@@ -874,8 +1049,11 @@ impl Control {
                 tx.execute("INSERT OR REPLACE INTO reset_log(ip,through_seq) SELECT ip,MAX(seq) FROM failures WHERE ip=?1 GROUP BY ip",[ip.to_string()])?;
                 tx.commit()?;
                 m.engine.clear(ip);
+                self.log_debug(&format!("ipc_mutation action=unblock ip={ip}"));
             }
-            Request::Sync => {}
+            Request::Sync => {
+                self.log_debug("ipc_mutation action=sync");
+            }
             Request::ImportList {
                 allow,
                 entries,
@@ -1033,6 +1211,23 @@ impl Control {
             Request::TrafficInfo => {
                 return Ok(self.sources.traffic.info());
             }
+            Request::ServiceLog { limit } => {
+                ensure!((1..=1000).contains(&limit), "invalid limit");
+                return Ok(json!({
+                    "path": self.audit_log.as_ref().map(|p| p.display().to_string()),
+                    "debug": self.debug,
+                    "lines": self.read_service_log(limit as usize),
+                }));
+            }
+            Request::SetDebug { enabled } => {
+                m.db.set_debug_logging(enabled)?;
+                self.debug = enabled;
+                self.sources.set_debug(enabled);
+                self.audit(&format!("debug_mode enabled={enabled}"));
+                return Ok(json!({
+                    "debug": enabled,
+                }));
+            }
         }
         self.update(m, now, true)?;
         ensure!(
@@ -1086,6 +1281,7 @@ mod tests {
                     ip: Some(ip),
                     at: 7,
                     record,
+                    username: None,
                 },
                 7,
             )?;
@@ -1102,6 +1298,7 @@ mod tests {
                     ip: Some(ip),
                     at: 10,
                     record,
+                    username: None,
                 },
                 10,
             )?;
@@ -1143,6 +1340,7 @@ mod tests {
                     ip: Some(auto_ip),
                     at: 100 + record,
                     record,
+                    username: None,
                 },
                 100 + record,
             )?;
@@ -1327,6 +1525,7 @@ mod tests {
                     ip: Some(ip1),
                     at: 100 + record,
                     record,
+                    username: None,
                 },
                 100 + record,
             )?;
@@ -1358,6 +1557,7 @@ mod tests {
                 ip: Some(ip2),
                 at: 106,
                 record: 10,
+                username: None,
             },
             106,
         )?;
@@ -1568,6 +1768,7 @@ mod tests {
                     ip: Some(auto_ip),
                     at: 1_000 + record,
                     record,
+                    username: None,
                 },
                 1_000 + record,
             )?;
@@ -1926,6 +2127,74 @@ mod tests {
         assert_eq!(st["protocols"][1]["ports"], json!([21, 2121]));
         assert_eq!(st["protocols"][1]["exclusions"], json!(["192.0.2.50/32"]));
         assert_eq!(st["protocols"][1]["server_type"], "iis_ftp");
+
+        std::fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn debug_logging_service_log_and_snapshot_roundtrip() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rustguard-debug-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let log_path = dir.join("guard.log");
+
+        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut m = Monitor::restore(
+            Store::open(std::path::Path::new(":memory:"))?,
+            cfg.clone(),
+            100,
+        )?;
+        let mut c = Control::from_config_and_store(&mut cfg, &m.db)?.with_paths(
+            dir.join("guard.toml"),
+            dir.join("guard.sqlite3"),
+            log_path.clone(),
+        );
+
+        let st0 = c.handle(&mut m, 100, Request::Status)?;
+        assert_eq!(st0["debug"], false);
+        assert_eq!(st0["log_path"], log_path.display().to_string());
+
+        // Invalid limits rejected.
+        assert!(c.handle(&mut m, 100, Request::ServiceLog { limit: 0 }).is_err());
+        assert!(c.handle(&mut m, 100, Request::ServiceLog { limit: 1001 }).is_err());
+
+        // Enable debug mode -> persists to DB, updates Status, logs audit line.
+        let dbg_on = c.handle(&mut m, 101, Request::SetDebug { enabled: true })?;
+        assert_eq!(dbg_on["debug"], true);
+        assert!(c.is_debug());
+        assert!(m.db.get_debug_logging()?);
+        assert_eq!(c.handle(&mut m, 101, Request::Status)?["debug"], true);
+
+        // ServiceLog returns written lines, path, and debug state.
+        let logs = c.handle(&mut m, 102, Request::ServiceLog { limit: 50 })?;
+        assert_eq!(logs["debug"], true);
+        assert_eq!(logs["path"], log_path.display().to_string());
+        let lines = logs["lines"].as_array().unwrap();
+        assert!(lines.iter().any(|l| l.as_str().unwrap_or("").contains("debug_mode enabled=true")));
+
+        // Snapshot includes service_log array and status.debug.
+        let snap = c.handle(&mut m, 102, Request::Snapshot { history_limit: 10 })?;
+        assert_eq!(snap["status"]["debug"], true);
+        let snap_lines = snap["service_log"].as_array().unwrap();
+        assert!(snap_lines.iter().any(|l| l.as_str().unwrap_or("").contains("debug_mode enabled=true")));
+
+        // Persisted debug flag survives Control::from_config_and_store restart.
+        let mut fresh_cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let restored = Control::from_config_and_store(&mut fresh_cfg, &m.db)?;
+        assert!(restored.is_debug());
+
+        // Disable debug mode.
+        let dbg_off = c.handle(&mut m, 103, Request::SetDebug { enabled: false })?;
+        assert_eq!(dbg_off["debug"], false);
+        assert!(!c.is_debug());
+        assert!(!m.db.get_debug_logging()?);
 
         std::fs::remove_dir_all(&dir)?;
         Ok(())
