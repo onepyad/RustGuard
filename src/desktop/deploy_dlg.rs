@@ -257,9 +257,9 @@ pub(crate) fn build_remote_deploy_script(
         );
         script.push_str(&format!(
             "COMPOSE_FILE=/opt/rustguard/server/deploy/docker-compose.yml\n\
-             run_root sed -i -E 's|\"[0-9a-zA-Z.:]*:[0-9]+:(8080|8443)\"|\"{web_port}:8080\"|g' \"$COMPOSE_FILE\"\n\
-             run_root sed -i -E 's|\"[0-9]+:(8080|8443)\"|\"{web_port}:8080\"|g' \"$COMPOSE_FILE\"\n\
-             run_root sed -i -E 's|RUSTGUARD_LISTEN:[[:space:]]*\"[^\"]+\"|RUSTGUARD_LISTEN: \"0.0.0.0:8080\"|g' \"$COMPOSE_FILE\"\n\
+             run_root sed -i -E 's#\"[0-9a-zA-Z.:]*:[0-9]+:(8080|8443)\"#\"{web_port}:8080\"#g' \"$COMPOSE_FILE\"\n\
+             run_root sed -i -E 's#\"[0-9]+:(8080|8443)\"#\"{web_port}:8080\"#g' \"$COMPOSE_FILE\"\n\
+             run_root sed -i -E 's#RUSTGUARD_LISTEN:[[:space:]]*\"[^\"]+\"#RUSTGUARD_LISTEN: \"0.0.0.0:8080\"#g' \"$COMPOSE_FILE\"\n\
              cd /opt/rustguard/server/deploy && run_root docker compose up -d --build\n\
              echo \"=== [4/4] Проверка состояния контейнеров и логов входа ===\"\n\
              run_root docker compose ps\n\
