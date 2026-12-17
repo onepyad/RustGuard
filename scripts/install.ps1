@@ -11,7 +11,7 @@
 param(
     [string]$InstallDir = "$env:ProgramFiles\RustGuard",
     [string]$ConfigPath = "$env:ProgramData\RustGuard\guard.toml",
-    [string]$SourceDir = (Join-Path (Split-Path $PSScriptRoot -Parent) "target\release"),
+    [string]$SourceDir = "",
     [string]$ServerUrl = "",
     [Alias("Token")]
     [string]$ServerToken = "",
@@ -33,6 +33,16 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     throw "Запустите install.ps1 от имени администратора."
 }
 
+$scriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
+    $PSScriptRoot
+} else {
+    Split-Path -Path $MyInvocation.MyCommand.Path -Parent
+}
+if ([string]::IsNullOrWhiteSpace($SourceDir)) {
+    $repoRoot = Split-Path -Path $scriptDir -Parent
+    $SourceDir = Join-Path $repoRoot "target\release"
+}
+
 $coreSrc = Join-Path $SourceDir "guard-core.exe"
 $guiSrc  = Join-Path $SourceDir "RustGuard.exe"
 foreach ($file in @($coreSrc, $guiSrc)) {
@@ -49,6 +59,11 @@ if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
     $existingSvc.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(10))
 }
 
+# Stop running RustGuard GUI from target install dir if upgrading.
+Get-Process -Name "RustGuard" -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+} | Stop-Process -Force -ErrorAction SilentlyContinue
+
 New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Copy-Item -LiteralPath $coreSrc -Destination (Join-Path $InstallDir "guard-core.exe") -Force
 Copy-Item -LiteralPath $guiSrc  -Destination (Join-Path $InstallDir "RustGuard.exe")  -Force
@@ -56,7 +71,7 @@ Copy-Item -LiteralPath $guiSrc  -Destination (Join-Path $InstallDir "RustGuard.e
 $installedCore = Join-Path $InstallDir "guard-core.exe"
 $installedGui  = Join-Path $InstallDir "RustGuard.exe"
 
-$uninstallSrc = Join-Path $PSScriptRoot "uninstall.ps1"
+$uninstallSrc = Join-Path $scriptDir "uninstall.ps1"
 $installedUninstall = Join-Path $InstallDir "uninstall.ps1"
 if (Test-Path -LiteralPath $uninstallSrc -PathType Leaf) {
     Copy-Item -LiteralPath $uninstallSrc -Destination $installedUninstall -Force
