@@ -34,12 +34,12 @@ pub const ALL_UNITS: [DurationUnit; 6] = [
 impl DurationUnit {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Seconds => "сек.",
-            Self::Minutes => "мин.",
-            Self::Hours => "ч.",
-            Self::Days => "дн.",
-            Self::Months => "мес.",
-            Self::Years => "г.",
+            Self::Seconds => "сек",
+            Self::Minutes => "мин",
+            Self::Hours => "час",
+            Self::Days => "день",
+            Self::Months => "мес",
+            Self::Years => "год",
         }
     }
 
