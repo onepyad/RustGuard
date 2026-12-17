@@ -45,6 +45,7 @@ pub struct Control {
     geoip: crate::geoip::GeoIpResolver,
     actions_cfg: crate::actions::ActionsConfig,
     fw_profiles_cache: Option<(Instant, (bool, bool, bool))>,
+    external_ip_rx: Option<std::sync::mpsc::Receiver<IpAddr>>,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -121,6 +122,7 @@ impl Control {
             geoip: crate::geoip::GeoIpResolver::from_config(&cfg.geoip),
             actions_cfg: cfg.actions.clone(),
             fw_profiles_cache: None,
+            external_ip_rx: None,
         })
     }
 
@@ -206,6 +208,44 @@ impl Control {
 
     pub fn poll_secs(&self) -> u64 {
         self.poll_secs
+    }
+
+    pub fn trusted_config(&self) -> &[Network] {
+        &self.trusted
+    }
+
+    /// Spawns a non-blocking background thread to detect the server's own public
+    /// (external) IP address and feed it into `sync()` for automatic whitelisting.
+    pub fn start_external_ip_discovery(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.external_ip_rx = Some(rx);
+        let _ = std::thread::Builder::new()
+            .name("rustguard-extip".into())
+            .spawn(move || {
+                if let Some(ip) = crate::geoip::detect_public_ip() {
+                    let _ = tx.send(ip);
+                }
+            });
+    }
+
+    fn apply_detected_external_ip(&mut self, m: &mut Monitor, ip: IpAddr) -> Result<bool> {
+        let ip = guard_core::normalize(ip);
+        if crate::geoip::is_non_public_ip(ip) {
+            return Ok(false);
+        }
+        let ip_str = ip.to_string();
+        if m.db.get_auto_external_ip()?.as_deref() == Some(ip_str.as_str()) {
+            return Ok(false);
+        }
+        if !self.trusted.iter().any(|net| net.contains(ip)) {
+            m.db.change(true, true, &ip_str, None)?;
+        }
+        m.db.set_auto_external_ip(&ip_str)?;
+        self.audit(&format!("auto_allow_external_ip ip={ip}"));
+        Ok(true)
     }
 
     pub fn mode_str(&self) -> &'static str {
@@ -794,6 +834,18 @@ impl Control {
                         );
                     }
                 }
+            }
+        }
+        if let Some(rx) = self.external_ip_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(ip) => {
+                    self.external_ip_rx = None;
+                    let _ = self.apply_detected_external_ip(m, ip);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.external_ip_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
         let lists = m.db.lists(now)?;
@@ -2527,6 +2579,32 @@ mod integration {
         for p in guard_core::Protocol::ALL.into_iter().skip(1) {
             assert_eq!(cfg.policy.rule(p).unwrap().threshold(), 4);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn auto_whitelists_detected_external_ip_once_and_updates_on_change() -> Result<()> {
+        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg.clone(), 100)?;
+        let mut c = Control::from_config_and_store(&mut cfg, &m.db)?;
+
+        let pub1: IpAddr = "203.0.113.10".parse()?;
+        assert!(c.apply_detected_external_ip(&mut m, pub1)?);
+        let lists = m.db.lists(100)?;
+        assert!(lists.allow.iter().any(|n| n.contains(pub1)));
+
+        // If user deletes it manually, same IP is not re-added.
+        m.db.change(true, false, "203.0.113.10", None)?;
+        assert!(!c.apply_detected_external_ip(&mut m, pub1)?);
+        assert!(!m.db.lists(100)?.allow.iter().any(|n| n.contains(pub1)));
+
+        // Private IP is ignored.
+        assert!(!c.apply_detected_external_ip(&mut m, "192.168.1.5".parse()?)?);
+
+        // If server's external IP changes, the new IP IS added.
+        let pub2: IpAddr = "198.51.100.25".parse()?;
+        assert!(c.apply_detected_external_ip(&mut m, pub2)?);
+        assert!(m.db.lists(100)?.allow.iter().any(|n| n.contains(pub2)));
         Ok(())
     }
 }

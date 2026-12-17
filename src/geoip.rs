@@ -837,9 +837,217 @@ pub fn download_offline_db(_target_path: &Path) -> Result<usize, String> {
     Err("offline GeoIP download is only supported on Windows".to_owned())
 }
 
+fn parse_public_ip_response(body: &str) -> Option<IpAddr> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let ip: IpAddr = trimmed.parse().ok()?;
+    let ip = guard_core::normalize(ip);
+    if is_non_public_ip(ip) {
+        None
+    } else {
+        Some(ip)
+    }
+}
+
+fn detect_direct_public_interface_ip() -> Option<IpAddr> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("1.1.1.1:80").ok()?;
+    let ip = guard_core::normalize(sock.local_addr().ok()?.ip());
+    if is_non_public_ip(ip) { None } else { Some(ip) }
+}
+
+/// Detects the server's own public (external) IP address.
+///
+/// First checks whether the default outbound network interface already holds a public IP
+/// (instant, zero network traffic); if the host is behind NAT, queries lightweight HTTPS
+/// echo endpoints (`api.ipify.org`, `ifconfig.me/ip`, `icanhazip.com`) via native WinHTTP
+/// (TLS 1.2+, Windows 7–11 compatible).
+#[cfg(windows)]
+pub fn detect_public_ip() -> Option<IpAddr> {
+    if let Some(ip) = detect_direct_public_interface_ip() {
+        return Some(ip);
+    }
+    for (host, path) in [
+        ("api.ipify.org", "/"),
+        ("ifconfig.me", "/ip"),
+        ("icanhazip.com", "/"),
+    ] {
+        if let Some(body) = winhttp_get_small_https(host, path)
+            && let Some(ip) = parse_public_ip_response(&body)
+        {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn detect_public_ip() -> Option<IpAddr> {
+    detect_direct_public_interface_ip()
+}
+
+#[cfg(windows)]
+fn winhttp_get_small_https(host_str: &str, path_str: &str) -> Option<String> {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::Networking::WinHttp::{
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_OPTION_SECURE_PROTOCOLS,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
+    };
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 is a live WinHTTP handle owned by this guard.
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    let user_agent = wide("RustGuard-ExtIP/1.0");
+    let host = wide(host_str);
+    let verb = wide("GET");
+    let path = wide(path_str);
+
+    // SAFETY: user_agent is NUL-terminated for the duration of WinHttpOpen.
+    let session = Handle(unsafe {
+        WinHttpOpen(
+            user_agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return None;
+    }
+
+    let tls12: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    // SAFETY: session.0 is valid; tls12 lives for the call.
+    unsafe {
+        let _ = WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            (&tls12 as *const u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        );
+        let _ = WinHttpSetTimeouts(session.0, 5_000, 5_000, 5_000, 5_000);
+    }
+
+    // SAFETY: session.0 is valid and host is NUL-terminated.
+    let connect = Handle(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if connect.0.is_null() {
+        return None;
+    }
+
+    // SAFETY: connect.0 is valid; verb and path are NUL-terminated.
+    let request = Handle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return None;
+    }
+
+    // SAFETY: request.0 is a valid WinHTTP request handle.
+    let sent = unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) };
+    if sent == 0 {
+        return None;
+    }
+    // SAFETY: request.0 is a valid WinHTTP request handle after SendRequest.
+    if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+        return None;
+    }
+
+    let mut status: u32 = 0;
+    let mut status_len = std::mem::size_of::<u32>() as u32;
+    // SAFETY: request.0 is valid; status/status_len are valid writable buffers.
+    let ok = unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status as *mut u32).cast::<c_void>(),
+            &mut status_len,
+            null_mut(),
+        )
+    };
+    if ok == 0 || status != 200 {
+        return None;
+    }
+
+    let mut body = Vec::new();
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: request.0 is valid; avail is writable.
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) } == 0 || avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(256);
+        let mut chunk = vec![0u8; to_read];
+        let mut read: u32 = 0;
+        // SAFETY: chunk has at least to_read writable bytes.
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast::<c_void>(),
+                to_read as u32,
+                &mut read,
+            )
+        } == 0
+            || read == 0
+        {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+        if body.len() >= 256 {
+            break;
+        }
+    }
+    String::from_utf8(body).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_public_ip_response_and_rejects_private() {
+        assert_eq!(
+            parse_public_ip_response("  203.0.113.42 \r\n"),
+            Some("203.0.113.42".parse().unwrap())
+        );
+        assert_eq!(parse_public_ip_response("192.168.1.10\n"), None);
+        assert_eq!(parse_public_ip_response("10.0.0.1"), None);
+        assert_eq!(parse_public_ip_response("127.0.0.1"), None);
+        assert_eq!(parse_public_ip_response("<html>error</html>"), None);
+    }
 
     #[test]
     fn csv_range_and_cidr_parsing_and_binary_search() {

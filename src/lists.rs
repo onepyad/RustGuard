@@ -1,8 +1,20 @@
 use crate::storage::Store;
 use anyhow::{Result, ensure};
 use guard_core::{Network, normalize};
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::{collections::BTreeMap, net::IpAddr};
+
+/// Standard local/private networks added to the allowlist by default on first run
+/// (including upgrades from older configs that had `trusted = []`).
+pub const DEFAULT_LOCAL_NETWORKS: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "::1/128",
+    "fe80::/10",
+];
 
 /// Keep both sets intact when overlapping. The policy layer gives allow precedence.
 #[derive(Default, Debug, Clone)]
@@ -83,6 +95,62 @@ impl Store {
         }
         Ok(lists)
     }
+
+    /// Seeds standard local/private networks into `address_lists` (`allow = 1`) once per DB
+    /// so both fresh installs and upgrades from older `guard.toml` files trust the LAN by default,
+    /// while still allowing the administrator to remove entries in the GUI.
+    pub fn seed_default_local_networks(&self, existing_trusted: &[Network]) -> Result<usize> {
+        let already: Option<String> = self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='default_local_allow_seeded'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if already.as_deref() == Some("1") {
+            return Ok(0);
+        }
+        let mut added = 0usize;
+        for raw in DEFAULT_LOCAL_NETWORKS {
+            let net = network(raw)?;
+            if existing_trusted.iter().any(|existing| existing == &net) {
+                continue;
+            }
+            let inserted = self.0.execute(
+                "INSERT OR IGNORE INTO address_lists(allow,address,expires) VALUES(1,?1,NULL)",
+                params![net.to_string()],
+            )?;
+            added += inserted;
+        }
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('default_local_allow_seeded','1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )?;
+        Ok(added)
+    }
+
+    pub fn get_auto_external_ip(&self) -> Result<Option<String>> {
+        let val = self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='auto_external_ip'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    pub fn set_auto_external_ip(&self, ip: &str) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('auto_external_ip',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![ip],
+        )?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -131,6 +199,31 @@ mod tests {
         assert!(db.change(true, true, "::1", Some(10)).is_err());
         assert!(db.change(false, true, "192.0.2.4", Some(0)).is_err());
         assert!(db.lists(1)?.deny.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn seeds_local_networks_once_and_respects_user_deletion() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        db.init_lists()?;
+        let existing = vec![network("127.0.0.0/8")?];
+        let added = db.seed_default_local_networks(&existing)?;
+        assert_eq!(added, DEFAULT_LOCAL_NETWORKS.len() - 1);
+
+        let saved = db.lists(10)?;
+        assert!(saved.allow.contains(&network("192.168.0.0/16")?));
+        assert!(saved.allow.contains(&network("10.0.0.0/8")?));
+        assert!(!saved.allow.contains(&network("127.0.0.0/8")?));
+
+        // User removes 192.168.0.0/16 -> subsequent startup must NOT re-add it.
+        db.change(true, false, "192.168.0.0/16", None)?;
+        assert_eq!(db.seed_default_local_networks(&existing)?, 0);
+        assert!(!db.lists(10)?.allow.contains(&network("192.168.0.0/16")?));
+
+        // Auto external IP meta round-trip.
+        assert_eq!(db.get_auto_external_ip()?, None);
+        db.set_auto_external_ip("203.0.113.55")?;
+        assert_eq!(db.get_auto_external_ip()?.as_deref(), Some("203.0.113.55"));
         Ok(())
     }
 }

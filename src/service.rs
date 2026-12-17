@@ -821,6 +821,12 @@ fn run(
         control.enable_runtime_debug();
     }
     let mut m = Monitor::restore(db, cfg, clock()?)?;
+    if let Ok(added) = m.db.seed_default_local_networks(control.trusted_config())
+        && added > 0
+    {
+        append_audit_log(&log_path, &format!("seed_local_allowlist count={added}"));
+    }
+    control.start_external_ip_discovery();
     if !m.db.is_autodiscovery_done()? {
         let _ = control.discover_services(&mut m, true, true);
         let _ = m.db.mark_autodiscovery_done();
