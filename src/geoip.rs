@@ -9,13 +9,15 @@
 //!   with zero external dependencies.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     path::Path,
+    sync::{Arc, Mutex, RwLock, mpsc},
 };
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
+const MAX_LOOKUP_QUEUE: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,7 +123,9 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
 
 pub struct GeoIpResolver {
     ipv4_ranges: Vec<(u32, u32, [u8; 2])>,
-    cache: HashMap<IpAddr, Option<String>>,
+    cache: Arc<RwLock<HashMap<IpAddr, Option<String>>>>,
+    pending: Arc<Mutex<HashSet<IpAddr>>>,
+    queue_tx: Option<mpsc::SyncSender<IpAddr>>,
     online_lookup: bool,
 }
 
@@ -133,9 +137,37 @@ impl Default for GeoIpResolver {
 
 impl GeoIpResolver {
     pub fn new(online_lookup: bool) -> Self {
+        let cache = Arc::new(RwLock::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(HashSet::new()));
+        let queue_tx = if online_lookup {
+            let (tx, rx) = mpsc::sync_channel::<IpAddr>(MAX_LOOKUP_QUEUE);
+            let cache_bg = Arc::clone(&cache);
+            let pending_bg = Arc::clone(&pending);
+            let _ = std::thread::Builder::new()
+                .name("rustguard-geoip".into())
+                .spawn(move || {
+                    while let Ok(ip) = rx.recv() {
+                        let res = lookup_online(ip);
+                        if let Ok(mut map) = cache_bg.write() {
+                            if map.len() >= MAX_CACHE_ENTRIES {
+                                map.clear();
+                            }
+                            map.insert(ip, res);
+                        }
+                        if let Ok(mut p) = pending_bg.lock() {
+                            p.remove(&ip);
+                        }
+                    }
+                });
+            Some(tx)
+        } else {
+            None
+        };
         Self {
             ipv4_ranges: Vec::new(),
-            cache: HashMap::new(),
+            cache,
+            pending,
+            queue_tx,
             online_lookup,
         }
     }
@@ -168,7 +200,9 @@ impl GeoIpResolver {
 
     #[allow(dead_code)]
     pub fn clear_cache(&mut self) {
-        self.cache.clear();
+        if let Ok(mut map) = self.cache.write() {
+            map.clear();
+        }
     }
 
     /// Loads an offline GeoIP CSV file into the sorted IPv4 range table.
@@ -198,37 +232,23 @@ impl GeoIpResolver {
         ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
         let count = ranges.len();
         self.ipv4_ranges = ranges;
-        self.cache.clear();
+        if let Ok(mut map) = self.cache.write() {
+            map.clear();
+        }
         count
     }
 
-    /// Fast lookup using only the in-memory cache and offline CSV database (never hits network).
-    pub fn lookup_offline(&self, ip: IpAddr) -> Option<String> {
-        if is_non_public_ip(ip) {
-            return None;
-        }
-        if let Some(cached) = self.cache.get(&ip) {
-            return cached.clone();
-        }
-        let v4 = match ip {
-            IpAddr::V4(v4) => Some(v4),
-            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
-        };
-        v4.and_then(|addr| self.lookup_ipv4_db(addr))
-    }
-
-    /// Returns `true` if `ip` is already cached in memory (hit or negative hit).
-    pub fn is_cached(&self, ip: IpAddr) -> bool {
-        is_non_public_ip(ip) || self.cache.contains_key(&ip)
-    }
-
-    /// Looks up the 2-letter uppercase ISO country code for `ip` (e.g. `"US"`, `"DE"`).
-    /// Private, loopback, and link-local IPs always return `None` immediately.
+    /// Non-blocking lookup of the 2-letter uppercase ISO country code for `ip` (e.g. `"US"`, `"DE"`).
+    /// Checks in-memory cache and offline CSV in O(log N). When `online_lookup` is enabled and `ip`
+    /// is uncached, queues an asynchronous background WinHTTP lookup and returns `None` immediately
+    /// so IPC and service loops NEVER block.
     pub fn lookup(&mut self, ip: IpAddr) -> Option<String> {
         if is_non_public_ip(ip) {
             return None;
         }
-        if let Some(cached) = self.cache.get(&ip) {
+        if let Ok(map) = self.cache.read()
+            && let Some(cached) = map.get(&ip)
+        {
             return cached.clone();
         }
 
@@ -237,16 +257,34 @@ impl GeoIpResolver {
             IpAddr::V6(v6) => v6.to_ipv4_mapped(),
         };
 
-        let mut result = v4.and_then(|addr| self.lookup_ipv4_db(addr));
-        if result.is_none() && self.online_lookup && !is_documentation_ip(ip) {
-            result = lookup_online(ip);
+        if let Some(found) = v4.and_then(|addr| self.lookup_ipv4_db(addr)) {
+            if let Ok(mut map) = self.cache.write() {
+                if map.len() >= MAX_CACHE_ENTRIES {
+                    map.clear();
+                }
+                map.insert(ip, Some(found.clone()));
+            }
+            return Some(found);
         }
 
-        if self.cache.len() >= MAX_CACHE_ENTRIES {
-            self.cache.clear();
+        if self.online_lookup && !is_documentation_ip(ip) {
+            if let Some(tx) = &self.queue_tx
+                && let Ok(mut p) = self.pending.lock()
+                && p.insert(ip)
+                && tx.try_send(ip).is_err()
+            {
+                p.remove(&ip);
+            }
+            return None;
         }
-        self.cache.insert(ip, result.clone());
-        result
+
+        if let Ok(mut map) = self.cache.write() {
+            if map.len() >= MAX_CACHE_ENTRIES {
+                map.clear();
+            }
+            map.insert(ip, None);
+        }
+        None
     }
 
     /// Evaluates whether `ip` should be blocked under `cfg`, returning `(should_block, country)`.
