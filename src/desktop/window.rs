@@ -632,7 +632,7 @@ struct App {
     selected: Option<usize>,
     hovered: Option<usize>,
     error: String,
-    sidebar_x: i32,
+    client_w: i32,
     prefs: Prefs,
     elevated: bool,
     interactive: bool,
@@ -681,12 +681,12 @@ impl App {
     fn child(&self, id: i32) -> HWND {
         unsafe { GetDlgItem(self.hwnd, id) }
     }
-    fn sidebar_rect(&self) -> RECT {
+    fn protocols_rect(&self) -> RECT {
         RECT {
-            left: self.sidebar_x,
-            top: self.px(8),
-            right: self.sidebar_x + self.px(235),
-            bottom: self.px(398),
+            left: 0,
+            top: self.px(54),
+            right: self.client_w,
+            bottom: self.px(160),
         }
     }
     fn new(h: HWND, scale: f32, client: Client, interactive: bool, elevated: bool) -> Self {
@@ -730,7 +730,7 @@ impl App {
                 selected: None,
                 hovered: None,
                 error: "Подключение к службе…".into(),
-                sidebar_x: 0,
+                client_w: 0,
                 prefs,
                 elevated,
                 interactive,
@@ -901,27 +901,35 @@ impl App {
             let p = |n: i32| (n as f32 * self.scale).round() as i32;
             let w = (r.right as f32 / self.scale).round() as i32;
             let h = (r.bottom as f32 / self.scale).round() as i32;
-            let left = w - 250;
-            self.sidebar_x = p(left + 6);
+            self.client_w = r.right;
             let mv = |id, x, y, width, height| {
                 MoveWindow(self.child(id), p(x), p(y), p(width), p(height), 1);
             };
-            for (id, x, width) in [(20, 10, 95), (21, 110, 145), (22, 260, 90)] {
-                mv(id, x, 8, width, 28);
-            }
-            mv(30, left - 235, 9, 235, 26);
-            for (id, x, width) in [(10, 10, 120), (13, 131, 105), (14, 237, 124)] {
-                mv(id, x, 45, width, 28);
+            // Top header action buttons (right-aligned inside the 54px service header bar)
+            mv(20, w - 354, 13, 94, 28);
+            mv(21, w - 254, 13, 144, 28);
+            mv(22, w - 104, 13, 90, 28);
+
+            // Workspace tabs + search bar below the 2-row protocol tiles
+            for (id, x, width) in [(10, 14, 138), (13, 158, 126), (14, 290, 114)] {
+                mv(id, x, 166, width, 28);
             }
             ShowWindow(self.child(11), SW_HIDE);
             ShowWindow(self.child(12), SW_HIDE);
-            self.table.resize(p(10), p(75), p(left - 10), p(h - 153));
-            mv(31, 10, h - 68, left - 468, 27);
-            mv(32, left - 452, h - 68, 68, 27);
-            mv(36, left - 380, h - 68, 76, 180);
-            mv(33, left - 298, h - 69, 130, 29);
-            mv(34, left - 162, h - 69, 162, 29);
-            mv(40, 10, h - 27, w - 20, 23);
+            mv(30, w - 264, 167, 250, 26);
+
+            // Full-width table
+            self.table.resize(p(14), p(200), p(w - 28), p(h - 274));
+
+            // Manual action bar below table
+            mv(31, 14, h - 66, w - 498, 27);
+            mv(32, w - 478, h - 66, 68, 27);
+            mv(36, w - 406, h - 66, 76, 180);
+            mv(33, w - 324, h - 67, 136, 29);
+            mv(34, w - 182, h - 67, 168, 29);
+
+            // Single-line bottom status bar
+            mv(40, 14, h - 26, w - 28, 22);
             InvalidateRect(self.hwnd, null(), 1);
         }
     }
@@ -1007,6 +1015,18 @@ impl App {
                     && !(id == 34 && self.tab == Tab::History);
                 EnableWindow(self.child(id), active as i32);
             }
+        }
+        if let Some(s) = &self.snap {
+            let blocked_cnt = s.blocked["desired"].as_array().map_or(0, Vec::len);
+            put(self.child(10), &format!("Блокировки ({blocked_cnt})"));
+            if let Some(total) = s.status["history_total"].as_u64() {
+                put(self.child(13), &format!("Журнал ({total})"));
+            } else {
+                put(self.child(13), "Журнал");
+            }
+        } else {
+            put(self.child(10), "Блокировки");
+            put(self.child(13), "Журнал");
         }
         put(
             self.child(33),
@@ -1103,11 +1123,33 @@ impl App {
                     })
                     .unwrap_or((0, 0))
             });
-            sidebar::draw(
+            let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
+            let debug = self
+                .snap
+                .as_ref()
+                .and_then(|s| s.status["debug"].as_bool())
+                .unwrap_or(false);
+            let subtitle = if self.snap.is_some() {
+                "Работает"
+            } else if service_dlg::is_ipc_access_denied(&self.error) && !self.elevated {
+                "Требуются права администратора"
+            } else {
+                "Отключена — повтор через 4 с"
+            };
+            sidebar::draw_header(
                 dc,
-                self.sidebar_x,
-                self.px(8),
-                self.px(235),
+                self.client_w,
+                self.scale,
+                self.snap.is_some(),
+                mode,
+                debug,
+                subtitle,
+            );
+            sidebar::draw_protocols(
+                dc,
+                self.px(14),
+                self.px(64),
+                self.client_w - self.px(28),
                 self.scale,
                 &enabled,
                 &errors,
@@ -1135,14 +1177,14 @@ impl App {
                 TrackMouseEvent(&mut tme);
             }
         }
-        let rect = self.sidebar_rect();
+        let rect = self.protocols_rect();
         unsafe {
             InvalidateRect(self.hwnd, &rect, 0);
         }
     }
     fn module(&mut self, i: usize) {
         self.selected = Some(i);
-        let rect = self.sidebar_rect();
+        let rect = self.protocols_rect();
         unsafe {
             InvalidateRect(self.hwnd, &rect, 0);
         }
@@ -2096,11 +2138,14 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 WM_MOUSEMOVE => {
                     let x = lp as i16 as i32;
                     let y = (lp >> 16) as i16 as i32;
-                    let hover = if x >= a.sidebar_x && x < a.sidebar_x + a.px(235) {
-                        sidebar::hit(y - a.px(8), a.scale)
-                    } else {
-                        None
-                    };
+                    let hover = sidebar::hit_grid(
+                        x,
+                        y,
+                        a.px(14),
+                        a.px(64),
+                        a.client_w - a.px(28),
+                        a.scale,
+                    );
                     a.update_hover(hover);
                 }
                 WM_MOUSELEAVE => {
@@ -2109,10 +2154,14 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 WM_LBUTTONUP => {
                     let x = lp as i16 as i32;
                     let y = (lp >> 16) as i16 as i32;
-                    if x >= a.sidebar_x
-                        && x < a.sidebar_x + a.px(235)
-                        && let Some(i) = sidebar::hit(y - a.px(8), a.scale)
-                    {
+                    if let Some(i) = sidebar::hit_grid(
+                        x,
+                        y,
+                        a.px(14),
+                        a.px(64),
+                        a.client_w - a.px(28),
+                        a.scale,
+                    ) {
                         a.module(i);
                     }
                 }
@@ -2182,7 +2231,7 @@ fn launch_with_options(
         let h = CreateWindowExW(
             0,
             class.lpszClassName,
-            w!("RustGuard — Управление защитой"),
+            w!("RustGuard — Панель управления"),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
