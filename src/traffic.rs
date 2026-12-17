@@ -8,7 +8,7 @@ use crate::config::{Config, MonitorMode, TrafficMethod, is_traffic_capable};
 use guard_core::Protocol;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::{CStr, c_char, c_int, c_long, c_uchar, c_uint, c_void},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr::{null, null_mut},
@@ -28,6 +28,8 @@ const TCP_ACK: u8 = 0x10;
 
 const MAX_FLOW_TABLE: usize = 4096;
 const SYN_DEDUP_TTL_SECS: u64 = 30;
+const SYN_BURST_WINDOW_SECS: u64 = 30;
+const SYN_BURST_TRIGGER: usize = 3;
 const RDP_FLOW_TTL_SECS: u64 = 30;
 const RDP_FAIL_MAX_SECS: u64 = 15;
 const RDP_FAIL_MAX_BYTES: usize = 16_384;
@@ -240,6 +242,7 @@ struct RdpFlow {
 pub struct PacketAnalyzer {
     ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
     seen_syns: BTreeMap<(Protocol, IpAddr, u16, u16), u64>,
+    syn_bursts: BTreeMap<(Protocol, IpAddr), VecDeque<u64>>,
     rdp_flows: BTreeMap<(IpAddr, u16, u16), RdpFlow>,
     flow_users: BTreeMap<(Protocol, IpAddr, u16, u16), (u64, String)>,
     sip_challenges: BTreeMap<(IpAddr, String), (u64, u32)>,
@@ -253,6 +256,7 @@ impl PacketAnalyzer {
         Self {
             ports_by_proto,
             seen_syns: BTreeMap::new(),
+            syn_bursts: BTreeMap::new(),
             rdp_flows: BTreeMap::new(),
             flow_users: BTreeMap::new(),
             sip_challenges: BTreeMap::new(),
@@ -444,8 +448,7 @@ impl PacketAnalyzer {
     ) -> Vec<TrafficEvent> {
         let mut events = Vec::new();
 
-        if debug
-            && (flags & TCP_SYN) != 0
+        if (flags & TCP_SYN) != 0
             && (flags & TCP_ACK) == 0
             && let Some(proto) = self.proto_for_port(dst_port)
         {
@@ -457,10 +460,23 @@ impl PacketAnalyzer {
             if !is_dup {
                 self.prune_seen_syns(now);
                 self.seen_syns.insert(syn_key, now);
-                events.push(TrafficEvent::DebugLine(format!(
-                    "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
-                    crate::storage::label(proto)
-                )));
+                if debug {
+                    events.push(TrafficEvent::DebugLine(format!(
+                        "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
+                        crate::storage::label(proto)
+                    )));
+                }
+                if self.record_syn_burst(proto, src_ip, now) {
+                    push_failure(
+                        &mut events,
+                        debug,
+                        proto,
+                        src_ip,
+                        now,
+                        None,
+                        "port_scan_syn",
+                    );
+                }
             }
         }
 
@@ -678,6 +694,9 @@ impl PacketAnalyzer {
                     flow.last_at = now;
                     flow.bytes = flow.bytes.saturating_add(payload.len());
                     flow.saw_handshake = true;
+                    if flow.bytes >= RDP_FAIL_MAX_BYTES {
+                        self.syn_bursts.remove(&(Protocol::Rdp, src_ip));
+                    }
                     if let Some(user) = extracted_user {
                         let is_new = flow.username.as_deref() != Some(user.as_str());
                         if debug && is_new {
@@ -698,10 +717,31 @@ impl PacketAnalyzer {
                             user,
                             "tls_fatal_alert",
                         );
+                        return;
                     }
                 }
             } else if let Some(flow) = self.rdp_flows.get_mut(&key) {
                 flow.last_at = now;
+            }
+            if (flags & (TCP_RST | TCP_FIN)) != 0
+                && let Some(removed) = self.rdp_flows.remove(&key)
+                && now.saturating_sub(removed.started_at) <= RDP_FAIL_MAX_SECS
+                && removed.bytes < RDP_FAIL_MAX_BYTES
+            {
+                let reason = if removed.saw_handshake {
+                    "client_abort"
+                } else {
+                    "port_scan_rst"
+                };
+                push_failure(
+                    events,
+                    debug,
+                    Protocol::Rdp,
+                    src_ip,
+                    now,
+                    removed.username,
+                    reason,
+                );
             }
             return;
         }
@@ -711,6 +751,9 @@ impl PacketAnalyzer {
             if let Some(flow) = self.rdp_flows.get_mut(&key) {
                 flow.last_at = now;
                 flow.bytes = flow.bytes.saturating_add(payload.len());
+                if flow.bytes >= RDP_FAIL_MAX_BYTES {
+                    self.syn_bursts.remove(&(Protocol::Rdp, dst_ip));
+                }
                 if !payload.is_empty() {
                     flow.saw_handshake = true;
                     if contains_tls_fatal_alert(payload) {
@@ -755,6 +798,27 @@ impl PacketAnalyzer {
                 );
             }
         }
+    }
+
+    fn record_syn_burst(&mut self, proto: Protocol, ip: IpAddr, now: u64) -> bool {
+        let cutoff = now.saturating_sub(SYN_BURST_WINDOW_SECS);
+        if self.syn_bursts.len() >= MAX_FLOW_TABLE {
+            self.syn_bursts.retain(|_, q| {
+                while q.front().is_some_and(|&ts| ts < cutoff) {
+                    q.pop_front();
+                }
+                !q.is_empty()
+            });
+            if self.syn_bursts.len() >= MAX_FLOW_TABLE {
+                self.syn_bursts.clear();
+            }
+        }
+        let q = self.syn_bursts.entry((proto, ip)).or_default();
+        while q.front().is_some_and(|&ts| ts < cutoff) {
+            q.pop_front();
+        }
+        q.push_back(now);
+        q.len() >= SYN_BURST_TRIGGER
     }
 
     fn prune_seen_syns(&mut self, now: u64) {
@@ -2716,5 +2780,57 @@ mod tests {
         // After > 30 seconds, the original port can log again.
         let ev_expired = a.inspect_ip_packet(&syn_p1, 1031, true);
         assert_eq!(syn_count(&ev_expired), 1);
+    }
+
+    #[test]
+    fn detects_rdp_client_abort_and_tcp_syn_port_scanners() {
+        let mut a = full_analyzer();
+        let srv = Ipv4Addr::new(10, 0, 0, 20);
+        let scanner1 = Ipv4Addr::new(203, 0, 113, 91);
+        let scanner2 = Ipv4Addr::new(203, 0, 113, 92);
+        let legit = Ipv4Addr::new(203, 0, 113, 93);
+
+        // 1) Client-aborted RDP probe with mstshash username -> client_abort
+        let syn = build_ipv4_tcp(scanner1, srv, 51001, 3389, TCP_SYN, b"");
+        assert!(first_failure(a.inspect_ip_packet(&syn, 2000, true)).is_none());
+        let x224 = build_ipv4_tcp(
+            scanner1,
+            srv,
+            51001,
+            3389,
+            TCP_ACK,
+            b"\x03\x00\x00\x2b\x26\xe0\x00\x00\x00\x00\x00Cookie: mstshash=scanner\r\n",
+        );
+        assert!(first_failure(a.inspect_ip_packet(&x224, 2001, true)).is_none());
+        let cli_rst = build_ipv4_tcp(scanner1, srv, 51001, 3389, TCP_RST, b"");
+        assert_eq!(
+            first_failure(a.inspect_ip_packet(&cli_rst, 2002, true)),
+            Some((Protocol::Rdp, IpAddr::V4(scanner1), Some("scanner".into())))
+        );
+
+        // 2) Zero-payload SYN + client RST -> port_scan_rst
+        let syn2 = build_ipv4_tcp(scanner1, srv, 51002, 3389, TCP_SYN, b"");
+        assert!(first_failure(a.inspect_ip_packet(&syn2, 2003, false)).is_none());
+        let rst2 = build_ipv4_tcp(scanner1, srv, 51002, 3389, TCP_RST, b"");
+        assert_eq!(
+            first_failure(a.inspect_ip_packet(&rst2, 2004, false)),
+            Some((Protocol::Rdp, IpAddr::V4(scanner1), None))
+        );
+
+        // 3) Half-open multi-port SYN burst (3 distinct source ports within 30s) -> port_scan_syn
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(scanner2, srv, 52001, 3389, TCP_SYN, b""), 2010, false)).is_none());
+        // Duplicate SYN retransmission on same port 52001 must NOT trigger burst.
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(scanner2, srv, 52001, 3389, TCP_SYN, b""), 2011, false)).is_none());
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(scanner2, srv, 52002, 3389, TCP_SYN, b""), 2012, false)).is_none());
+        assert_eq!(
+            first_failure(a.inspect_ip_packet(&build_ipv4_tcp(scanner2, srv, 52003, 3389, TCP_SYN, b""), 2013, false)),
+            Some((Protocol::Rdp, IpAddr::V4(scanner2), None))
+        );
+
+        // 4) Legitimate session transferring >= 16 KiB produces NO failure on close
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(legit, srv, 53001, 3389, TCP_SYN, b""), 2020, false)).is_none());
+        let big = vec![0x42u8; 20_000];
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(srv, legit, 3389, 53001, TCP_ACK, &big), 2021, false)).is_none());
+        assert!(first_failure(a.inspect_ip_packet(&build_ipv4_tcp(legit, srv, 53001, 3389, TCP_FIN, b""), 2022, false)).is_none());
     }
 }
