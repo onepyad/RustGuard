@@ -89,6 +89,29 @@ const TRAY_OPEN: u32 = 401;
 const TRAY_SYNC: u32 = 402;
 const TRAY_EXIT: u32 = 403;
 
+const APP_ICON_ID: usize = 1;
+
+fn load_app_icon(small: bool) -> HICON {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        let cx = GetSystemMetrics(if small { SM_CXSMICON } else { SM_CXICON });
+        let cy = GetSystemMetrics(if small { SM_CYSMICON } else { SM_CYICON });
+        let icon = LoadImageW(
+            module,
+            APP_ICON_ID as *const u16,
+            IMAGE_ICON,
+            cx,
+            cy,
+            LR_DEFAULTCOLOR,
+        );
+        if !icon.is_null() {
+            icon as HICON
+        } else {
+            LoadIconW(null_mut(), IDI_SHIELD)
+        }
+    }
+}
+
 fn wide(v: &str) -> Vec<u16> {
     v.encode_utf16().chain([0]).collect()
 }
@@ -807,7 +830,7 @@ impl App {
             n.uID = 1;
             n.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
             n.uCallbackMessage = TRAY;
-            n.hIcon = LoadIconW(null_mut(), IDI_SHIELD);
+            n.hIcon = load_app_icon(true);
             copy_utf16_truncated(&mut n.szTip, "RustGuard");
             let ok = Shell_NotifyIconW(NIM_ADD, &n) != 0;
             if ok {
@@ -2149,7 +2172,7 @@ fn launch_with_options(
         let class = WNDCLASSW {
             lpfnWndProc: Some(procedure),
             hInstance: module,
-            hIcon: LoadIconW(null_mut(), IDI_SHIELD),
+            hIcon: load_app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
             lpszClassName: w!("RustGuardDesktop"),
@@ -2174,6 +2197,8 @@ fn launch_with_options(
             info(h, &std::io::Error::last_os_error().to_string());
             return;
         }
+        SendMessageW(h, WM_SETICON, ICON_BIG as usize, load_app_icon(false) as isize);
+        SendMessageW(h, WM_SETICON, ICON_SMALL as usize, load_app_icon(true) as isize);
         let mut app = App::new(h, scale, client, interactive, elevated);
         app.layout();
         app.refresh();
