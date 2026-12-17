@@ -3,6 +3,7 @@
 mod advanced_dlg;
 mod central_dlg;
 mod client;
+mod deploy_dlg;
 mod dpi;
 mod duration;
 mod general_dlg;

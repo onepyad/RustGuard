@@ -40,10 +40,14 @@ const IID_ENUM_VARIANT: GUID = GUID::from_u128(0x00020404_0000_0000_c000_0000000
 
 const NET_FW_ACTION_BLOCK: i32 = 0;
 const NET_FW_IP_PROTOCOL_ANY: i32 = 256;
+const NET_FW_PROFILE2_DOMAIN: i32 = 1;
+const NET_FW_PROFILE2_PRIVATE: i32 = 2;
+const NET_FW_PROFILE2_PUBLIC: i32 = 4;
 const NET_FW_PROFILE2_ALL: i32 = 0x7fff_ffff;
 const NET_FW_RULE_DIR_IN: i32 = 1;
 const NET_FW_RULE_DIR_OUT: i32 = 2;
 const HRESULT_FILE_NOT_FOUND: HRESULT = 0x8007_0002u32 as HRESULT;
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const AF_INET: u32 = 2;
 const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
@@ -189,7 +193,7 @@ struct IDispatchVtbl {
 struct INetFwPolicy2Vtbl {
     base: IDispatchVtbl,
     _get_current_profile_types: usize,
-    _get_firewall_enabled: usize,
+    get_firewall_enabled: unsafe extern "system" fn(*mut c_void, i32, *mut VARIANT_BOOL) -> HRESULT,
     _put_firewall_enabled: usize,
     _get_excluded_interfaces: usize,
     _put_excluded_interfaces: usize,
@@ -453,6 +457,7 @@ impl Drop for Apartment {
 }
 
 pub struct WindowsFirewall {
+    policy: ComPtr<INetFwPolicy2Vtbl>,
     rules: ComPtr<INetFwRulesVtbl>,
     _apartment: Apartment,
 }
@@ -485,10 +490,43 @@ impl WindowsFirewall {
             )?;
             let rules: ComPtr<INetFwRulesVtbl> = ComPtr::from_raw(rules_raw)?;
             Ok(Self {
+                policy,
                 rules,
                 _apartment: apartment,
             })
         }
+    }
+
+    /// Queries Windows Firewall enabled state for each profile, returning
+    /// `(domain_enabled, private_enabled, public_enabled)`.
+    #[allow(dead_code)]
+    pub fn profile_states(&self) -> Result<(bool, bool, bool)> {
+        let query = |profile: i32, op: &str| -> Result<bool> {
+            let mut enabled: VARIANT_BOOL = 0;
+            // SAFETY: `self.policy` is a live `INetFwPolicy2` pointer on the owning thread.
+            let hr = unsafe {
+                (self.policy.vtbl().get_firewall_enabled)(
+                    self.policy.as_raw(),
+                    profile,
+                    &mut enabled,
+                )
+            };
+            check_hr(hr, op)?;
+            Ok(enabled != 0)
+        };
+        let domain = query(
+            NET_FW_PROFILE2_DOMAIN,
+            "INetFwPolicy2::get_FirewallEnabled(Domain)",
+        )?;
+        let private = query(
+            NET_FW_PROFILE2_PRIVATE,
+            "INetFwPolicy2::get_FirewallEnabled(Private)",
+        )?;
+        let public = query(
+            NET_FW_PROFILE2_PUBLIC,
+            "INetFwPolicy2::get_FirewallEnabled(Public)",
+        )?;
+        Ok((domain, private, public))
     }
 
     /// Enumerates all managed firewall rules, returning `(inbound_ips, outbound_ips)`.
@@ -731,6 +769,44 @@ fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Resu
     Ok(())
 }
 
+/// Enables Windows Firewall across all profiles safely by first setting the
+/// default policy to `allowinbound,allowoutbound` so existing RDP/service
+/// connections are never locked out, then turning all profiles on.
+#[allow(dead_code)]
+pub fn enable_safely_allow_default() -> Result<()> {
+    use std::os::windows::process::CommandExt;
+
+    let run_netsh = |args: &[&str]| -> Result<()> {
+        let output = std::process::Command::new("netsh.exe")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| anyhow!("failed to execute netsh.exe {}: {e}", args.join(" ")))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            bail!(
+                "netsh.exe {} failed (exit {}): stdout='{}' stderr='{}'",
+                args.join(" "),
+                output.status,
+                stdout,
+                stderr
+            );
+        }
+        Ok(())
+    };
+
+    run_netsh(&[
+        "advfirewall",
+        "set",
+        "allprofiles",
+        "firewallpolicy",
+        "allowinbound,allowoutbound",
+    ])?;
+    run_netsh(&["advfirewall", "set", "allprofiles", "state", "on"])?;
+    Ok(())
+}
+
 impl Firewall for WindowsFirewall {
     type Error = anyhow::Error;
     fn block(&mut self, ip: IpAddr) -> Result<()> {
@@ -788,6 +864,10 @@ mod tests {
     #[test]
     fn com_vtable_slot_offsets() {
         let ptr_sz = size_of::<usize>();
+        assert_eq!(
+            offset_of!(INetFwPolicy2Vtbl, get_firewall_enabled),
+            8 * ptr_sz
+        );
         assert_eq!(offset_of!(INetFwPolicy2Vtbl, get_rules), 18 * ptr_sz);
         assert_eq!(offset_of!(INetFwRulesVtbl, add), 8 * ptr_sz);
         assert_eq!(offset_of!(INetFwRulesVtbl, remove), 9 * ptr_sz);
@@ -838,6 +918,14 @@ mod tests {
         let _all = fw
             .all_managed_ips()
             .expect("WindowsFirewall::all_managed_ips");
+    }
+
+    #[test]
+    fn firewall_com_profile_states_readonly_smoke() {
+        let fw = WindowsFirewall::new().expect("WindowsFirewall::new via classic ole32 COM");
+        let (_domain, _private, _public) = fw
+            .profile_states()
+            .expect("WindowsFirewall::profile_states");
     }
 
     #[test]

@@ -12,12 +12,23 @@ use std::{
     collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock, mpsc},
 };
 
 const MAX_CACHE_ENTRIES: usize = 10_000;
 const MAX_LOOKUP_QUEUE: usize = 512;
+
+#[allow(dead_code)]
+pub const DEFAULT_GEOIP_CSV_URL_HOST: &str = "raw.githubusercontent.com";
+#[allow(dead_code)]
+pub const DEFAULT_GEOIP_CSV_URL_PATH: &str =
+    "/sapics/ip-location-db/main/dbip-country/dbip-country-ipv4.csv";
+
+#[allow(dead_code)]
+pub fn default_db_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("geoip-country.csv")
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -121,8 +132,10 @@ fn is_non_public_v6(ip: Ipv6Addr) -> bool {
         || (s[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
 }
 
+type Ipv4RangeTable = Arc<RwLock<Vec<(u32, u32, [u8; 2])>>>;
+
 pub struct GeoIpResolver {
-    ipv4_ranges: Vec<(u32, u32, [u8; 2])>,
+    ipv4_ranges: Ipv4RangeTable,
     cache: Arc<RwLock<HashMap<IpAddr, Option<String>>>>,
     pending: Arc<Mutex<HashSet<IpAddr>>>,
     queue_tx: Option<mpsc::SyncSender<IpAddr>>,
@@ -164,7 +177,7 @@ impl GeoIpResolver {
             None
         };
         Self {
-            ipv4_ranges: Vec::new(),
+            ipv4_ranges: Arc::new(RwLock::new(Vec::new())),
             cache,
             pending,
             queue_tx,
@@ -190,12 +203,12 @@ impl GeoIpResolver {
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.ipv4_ranges.len()
+        self.ipv4_ranges.read().map(|r| r.len()).unwrap_or(0)
     }
 
     #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
-        self.ipv4_ranges.is_empty()
+        self.ipv4_ranges.read().map(|r| r.is_empty()).unwrap_or(true)
     }
 
     #[allow(dead_code)]
@@ -219,23 +232,46 @@ impl GeoIpResolver {
     ///
     /// Replaces any previously loaded ranges and clears the lookup cache.
     pub fn load_csv_str(&mut self, content: &str) -> usize {
-        let mut ranges = Vec::new();
-        for raw_line in content.lines() {
-            let line = raw_line.trim_start_matches('\u{feff}').trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some(entry) = parse_csv_line(line) {
-                ranges.push(entry);
-            }
-        }
-        ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+        let ranges = parse_csv_ranges(content);
         let count = ranges.len();
-        self.ipv4_ranges = ranges;
+        if let Ok(mut guard) = self.ipv4_ranges.write() {
+            *guard = ranges;
+        }
         if let Ok(mut map) = self.cache.write() {
             map.clear();
         }
         count
+    }
+
+    /// Hot-swaps the loaded IPv4 ranges from CSV text and clears the lookup cache.
+    #[allow(dead_code)]
+    pub fn swap_ranges(&mut self, ranges_from_csv: &str) -> usize {
+        self.load_csv_str(ranges_from_csv)
+    }
+
+    /// Spawns a background thread to download the default offline GeoIP CSV to `target_path`
+    /// and hot-swap the parsed ranges into this resolver without blocking callers or IPC.
+    #[allow(dead_code)]
+    pub fn spawn_auto_download(&self, target_path: PathBuf) {
+        let ranges_bg = Arc::clone(&self.ipv4_ranges);
+        let cache_bg = Arc::clone(&self.cache);
+        let _ = std::thread::Builder::new()
+            .name("rustguard-geoip-dl".into())
+            .spawn(move || {
+                if download_offline_db(&target_path).is_ok()
+                    && let Ok(content) = fs::read_to_string(&target_path)
+                {
+                    let parsed = parse_csv_ranges(&content);
+                    if !parsed.is_empty() {
+                        if let Ok(mut guard) = ranges_bg.write() {
+                            *guard = parsed;
+                        }
+                        if let Ok(mut map) = cache_bg.write() {
+                            map.clear();
+                        }
+                    }
+                }
+            });
     }
 
     /// Non-blocking lookup of the 2-letter uppercase ISO country code for `ip` (e.g. `"US"`, `"DE"`).
@@ -303,23 +339,37 @@ impl GeoIpResolver {
     }
 
     fn lookup_ipv4_db(&self, ip: Ipv4Addr) -> Option<String> {
-        if self.ipv4_ranges.is_empty() {
+        let ranges = self.ipv4_ranges.read().ok()?;
+        if ranges.is_empty() {
             return None;
         }
         let target = u32::from(ip);
-        let idx = self
-            .ipv4_ranges
-            .partition_point(|&(start, _, _)| start <= target);
+        let idx = ranges.partition_point(|&(start, _, _)| start <= target);
         if idx == 0 {
             return None;
         }
-        let (start, end, cc) = self.ipv4_ranges[idx - 1];
+        let (start, end, cc) = ranges[idx - 1];
         if target >= start && target <= end {
             std::str::from_utf8(&cc).ok().map(str::to_owned)
         } else {
             None
         }
     }
+}
+
+fn parse_csv_ranges(content: &str) -> Vec<(u32, u32, [u8; 2])> {
+    let mut ranges = Vec::new();
+    for raw_line in content.lines() {
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(entry) = parse_csv_line(line) {
+            ranges.push(entry);
+        }
+    }
+    ranges.sort_unstable_by_key(|&(start, end, _)| (start, end));
+    ranges
 }
 
 fn unquote(s: &str) -> &str {
@@ -558,6 +608,235 @@ fn lookup_online(_ip: IpAddr) -> Option<String> {
     None
 }
 
+/// Downloads the default offline GeoIP IPv4 CSV database via native `winhttp.dll`
+/// (TLS 1.2+, Windows 7–11 compatible), validates that it parses at least 1,000 IPv4
+/// ranges, and atomically writes it to `target_path`.
+#[cfg(windows)]
+#[allow(dead_code)]
+pub fn download_offline_db(target_path: &Path) -> Result<usize, String> {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::Win32::Networking::WinHttp::{
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_OPTION_SECURE_PROTOCOLS,
+        WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
+        WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
+        WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+        WinHttpSetTimeouts,
+    };
+
+    const RESOLVE_TIMEOUT_MS: i32 = 10_000;
+    const CONNECT_SEND_TIMEOUT_MS: i32 = 15_000;
+    const RECEIVE_TIMEOUT_MS: i32 = 30_000;
+    const MAX_DOWNLOAD_BYTES: usize = 32 * 1024 * 1024;
+    const MIN_VALID_RANGES: usize = 1_000;
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: self.0 is a live WinHTTP handle owned by this guard.
+                unsafe {
+                    WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain([0]).collect()
+    }
+
+    let user_agent = wide("RustGuard-GeoIP/1.0");
+    let host = wide(DEFAULT_GEOIP_CSV_URL_HOST);
+    let verb = wide("GET");
+    let path = wide(DEFAULT_GEOIP_CSV_URL_PATH);
+
+    // SAFETY: user_agent is NUL-terminated for the duration of WinHttpOpen.
+    let session = Handle(unsafe {
+        WinHttpOpen(
+            user_agent.as_ptr(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            null(),
+            null(),
+            0,
+        )
+    });
+    if session.0.is_null() {
+        return Err("WinHttpOpen failed".to_owned());
+    }
+
+    // Explicitly enable TLS 1.2 for Windows 7 / Server 2008 R2 compatibility.
+    let mut tls_flags: u32 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+    // SAFETY: session.0 is a valid WinHTTP session handle and tls_flags is a u32.
+    let _ = unsafe {
+        WinHttpSetOption(
+            session.0,
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            (&mut tls_flags as *mut u32).cast::<c_void>(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+
+    // SAFETY: session.0 is a valid WinHTTP session handle.
+    if unsafe {
+        WinHttpSetTimeouts(
+            session.0,
+            RESOLVE_TIMEOUT_MS,
+            CONNECT_SEND_TIMEOUT_MS,
+            CONNECT_SEND_TIMEOUT_MS,
+            RECEIVE_TIMEOUT_MS,
+        )
+    } == 0
+    {
+        return Err("WinHttpSetTimeouts failed".to_owned());
+    }
+
+    // SAFETY: session.0 is valid and host is NUL-terminated.
+    let connect = Handle(unsafe {
+        WinHttpConnect(session.0, host.as_ptr(), INTERNET_DEFAULT_HTTPS_PORT, 0)
+    });
+    if connect.0.is_null() {
+        return Err(format!(
+            "WinHttpConnect failed for {DEFAULT_GEOIP_CSV_URL_HOST}"
+        ));
+    }
+
+    // SAFETY: connect.0 is valid; verb and path are NUL-terminated.
+    let request = Handle(unsafe {
+        WinHttpOpenRequest(
+            connect.0,
+            verb.as_ptr(),
+            path.as_ptr(),
+            null(),
+            null(),
+            null(),
+            WINHTTP_FLAG_SECURE,
+        )
+    });
+    if request.0.is_null() {
+        return Err("WinHttpOpenRequest failed".to_owned());
+    }
+
+    // SAFETY: request.0 is valid; no headers or request body are sent.
+    if unsafe { WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) } == 0 {
+        return Err("WinHttpSendRequest failed".to_owned());
+    }
+
+    // SAFETY: request.0 is valid and WinHttpSendRequest succeeded.
+    if unsafe { WinHttpReceiveResponse(request.0, null_mut()) } == 0 {
+        return Err("WinHttpReceiveResponse failed".to_owned());
+    }
+
+    let mut status_code: u32 = 0;
+    let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: status_code buffer matches status_size for WINHTTP_QUERY_FLAG_NUMBER.
+    if unsafe {
+        WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            null(),
+            (&mut status_code as *mut u32).cast::<c_void>(),
+            &mut status_size,
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err("WinHttpQueryHeaders(status) failed".to_owned());
+    }
+    if status_code != 200 {
+        return Err(format!(
+            "GeoIP download returned HTTP status {status_code}"
+        ));
+    }
+
+    let mut body = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: request.0 is valid and avail is writable.
+        if unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) } == 0 {
+            return Err("WinHttpQueryDataAvailable failed".to_owned());
+        }
+        if avail == 0 {
+            break;
+        }
+        let to_read = (avail as usize).min(chunk.len());
+        if body.len().saturating_add(to_read) > MAX_DOWNLOAD_BYTES {
+            return Err(format!(
+                "GeoIP download exceeded maximum size of {MAX_DOWNLOAD_BYTES} bytes"
+            ));
+        }
+        let mut read: u32 = 0;
+        // SAFETY: chunk has at least to_read bytes and lives across WinHttpReadData.
+        if unsafe {
+            WinHttpReadData(
+                request.0,
+                chunk.as_mut_ptr().cast::<c_void>(),
+                to_read as u32,
+                &mut read,
+            )
+        } == 0
+        {
+            return Err("WinHttpReadData failed".to_owned());
+        }
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read as usize]);
+    }
+
+    let text = String::from_utf8(body)
+        .map_err(|e| format!("downloaded GeoIP database is not valid UTF-8: {e}"))?;
+    let mut validator = GeoIpResolver::new(false);
+    let range_count = validator.load_csv_str(&text);
+    if range_count < MIN_VALID_RANGES {
+        return Err(format!(
+            "downloaded GeoIP database contained only {range_count} IPv4 ranges (minimum {MIN_VALID_RANGES})"
+        ));
+    }
+
+    if let Some(parent) = target_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "failed to create GeoIP directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+
+    let tmp_path = target_path.with_extension("csv.tmp");
+    fs::write(&tmp_path, text.as_bytes()).map_err(|e| {
+        format!(
+            "failed to write temporary GeoIP database '{}': {e}",
+            tmp_path.display()
+        )
+    })?;
+
+    if let Err(first_err) = fs::rename(&tmp_path, target_path) {
+        let _ = fs::remove_file(target_path);
+        if let Err(second_err) = fs::rename(&tmp_path, target_path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!(
+                "failed to move GeoIP database into '{}': {first_err}; retry: {second_err}",
+                target_path.display()
+            ));
+        }
+    }
+
+    Ok(range_count)
+}
+
+#[cfg(not(windows))]
+#[allow(dead_code)]
+pub fn download_offline_db(_target_path: &Path) -> Result<usize, String> {
+    Err("offline GeoIP download is only supported on Windows".to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -747,5 +1026,31 @@ invalid,line
         assert_eq!(parse_online_country_code(" de \r\n"), Some("DE".into()));
         assert_eq!(parse_online_country_code(""), None);
         assert_eq!(parse_online_country_code("fail\n"), None);
+    }
+
+    #[test]
+    fn default_db_path_and_swap_ranges() {
+        let p = default_db_path(Path::new(r"C:\ProgramData\RustGuard"));
+        assert_eq!(p, PathBuf::from(r"C:\ProgramData\RustGuard\geoip-country.csv"));
+
+        let mut resolver = GeoIpResolver::new(false);
+        assert!(resolver.is_empty());
+        assert_eq!(resolver.swap_ranges("1.1.1.0/24,AU\n"), 1);
+        assert_eq!(
+            resolver.lookup("1.1.1.1".parse().unwrap()),
+            Some("AU".to_owned())
+        );
+
+        // Hot-swapping ranges replaces old data and clears the cache
+        assert_eq!(resolver.swap_ranges("1.1.1.0/24,US\n2.2.2.0/24,DE\n"), 2);
+        assert_eq!(resolver.len(), 2);
+        assert_eq!(
+            resolver.lookup("1.1.1.1".parse().unwrap()),
+            Some("US".to_owned())
+        );
+        assert_eq!(
+            resolver.lookup("2.2.2.2".parse().unwrap()),
+            Some("DE".to_owned())
+        );
     }
 }

@@ -181,6 +181,7 @@ fn indicator(dc: HDC, x: i32, y: i32, radius: f32, state: LedState) {
 }
 
 /// Draws the top RdpGuard-style service & protection status header bar.
+#[allow(clippy::too_many_arguments)]
 pub fn draw_header(
     dc: HDC,
     width: i32,
@@ -188,6 +189,7 @@ pub fn draw_header(
     connected: bool,
     mode: Option<&str>,
     debug: bool,
+    fw_disabled: bool,
     subtitle: &str,
 ) {
     let px = |n: i32| (n as f32 * scale).round() as i32;
@@ -265,6 +267,8 @@ pub fn draw_header(
         // Protection status label to the left of the header buttons
         let (prot_label, prot_color) = if !connected {
             ("Отключена", 0x2626b8)
+        } else if fw_disabled {
+            ("Firewall выкл.!", 0x1c1cd8)
         } else {
             match mode {
                 Some("enforce") => ("Включена", 0x3d8015),
@@ -273,13 +277,17 @@ pub fn draw_header(
                 _ => ("Неизвестно", 0x777777),
             }
         };
-        let status_x = (width - px(570)).max(px(260));
+        let status_x = if fw_disabled {
+            (width - px(710)).max(px(230))
+        } else {
+            (width - px(570)).max(px(260))
+        };
         if width >= px(760) {
             SelectObject(dc, sub_font);
             text(dc, status_x, px(19), 0x7a6b5d, "Защита:");
             SelectObject(dc, badge_font);
             text(dc, status_x + px(54), px(18), prot_color, prot_label);
-            if debug {
+            if debug && !fw_disabled {
                 let dbg_x = status_x + px(142);
                 SetDCBrushColor(dc, 0xd8effe);
                 FillRect(

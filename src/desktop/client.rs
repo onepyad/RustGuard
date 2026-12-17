@@ -143,6 +143,15 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                 status["command_notice"] =
                     Value::String("Правила блокировки, GeoIP и действия сохранены".into());
             }
+            Request::EnableFirewallSafely => {
+                status["command_notice"] =
+                    Value::String("Брандмауэр Windows безопасно включён (Allow по умолчанию)".into());
+            }
+            Request::DownloadGeoIpDb => {
+                let ranges = val["ranges"].as_u64().unwrap_or(0);
+                status["command_notice"] =
+                    Value::String(format!("Офлайн-база GeoIP загружена ({ranges} диапазонов)"));
+            }
             _ => {}
         },
         None => {}

@@ -44,6 +44,7 @@ pub struct Control {
     geoip_cfg: crate::geoip::GeoIpConfig,
     geoip: crate::geoip::GeoIpResolver,
     actions_cfg: crate::actions::ActionsConfig,
+    fw_profiles_cache: Option<(Instant, (bool, bool, bool))>,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -119,6 +120,7 @@ impl Control {
             geoip_cfg: cfg.geoip.clone(),
             geoip: crate::geoip::GeoIpResolver::from_config(&cfg.geoip),
             actions_cfg: cfg.actions.clone(),
+            fw_profiles_cache: None,
         })
     }
 
@@ -157,10 +159,49 @@ impl Control {
         database_path: PathBuf,
         audit_log: PathBuf,
     ) -> Self {
+        let data_dir = database_path
+            .parent()
+            .or_else(|| config_path.parent())
+            .map(PathBuf::from);
+        if let Some(dir) = data_dir
+            && self.geoip_cfg.db_path.is_none()
+        {
+            let default_csv = crate::geoip::default_db_path(&dir);
+            if default_csv.exists() {
+                if let Ok(n) = self.geoip.load_csv_file(&default_csv) {
+                    self.geoip_cfg.db_path = Some(default_csv.to_string_lossy().into_owned());
+                    crate::service::append_audit_log(
+                        &audit_log,
+                        &format!("geoip_offline_loaded ranges={n} path={}", default_csv.display()),
+                    );
+                }
+            } else if self.geoip_cfg.online_lookup && !cfg!(test) {
+                self.geoip.spawn_auto_download(default_csv);
+            }
+        }
         self.config_path = Some(config_path);
         self.database_path = Some(database_path);
         self.audit_log = Some(audit_log);
         self
+    }
+
+    fn query_fw_profiles(&mut self) -> Option<(bool, bool, bool)> {
+        if let Some((at, states)) = self.fw_profiles_cache
+            && at.elapsed() < Duration::from_secs(10)
+        {
+            return Some(states);
+        }
+        let states = if let Some(fw) = &self.firewall {
+            fw.profile_states().ok()
+        } else if !cfg!(test) {
+            WindowsFirewall::new().ok().and_then(|fw| fw.profile_states().ok())
+        } else {
+            None
+        };
+        if let Some(s) = states {
+            self.fw_profiles_cache = Some((Instant::now(), s));
+        }
+        states
     }
 
     pub fn poll_secs(&self) -> u64 {
@@ -830,7 +871,15 @@ impl Control {
         Ok(())
     }
 
-    fn status_json(&self, m: &Monitor) -> Result<Value> {
+    fn status_json(&mut self, m: &Monitor) -> Result<Value> {
+        let fw_profiles = self.query_fw_profiles().map(|(d, p, pub_)| {
+            json!({
+                "domain": d,
+                "private": p,
+                "public": pub_,
+                "any_disabled": !(d && p && pub_),
+            })
+        });
         Ok(json!({
             "mode": self.mode,
             "mode_overridden": self.mode_overridden,
@@ -856,6 +905,8 @@ impl Control {
             "cursor": m.db.cursor()?,
             "desired_count": self.desired.len(),
             "firewall_errors": self.errors,
+            "firewall_profiles": fw_profiles,
+            "geoip_db_ranges": self.geoip.len(),
             "central": {
                 "enabled": self.central.enabled,
                 "url": self.central.url,
@@ -1369,6 +1420,62 @@ impl Control {
                     self.actions_cfg.enabled,
                 ));
                 return Ok(json!({ "saved": true }));
+            }
+            Request::EnableFirewallSafely => {
+                crate::firewall::enable_safely_allow_default()?;
+                self.fw_profiles_cache = None;
+                let profiles = self.query_fw_profiles();
+                self.audit("firewall_enabled_safely policy=allowinbound,allowoutbound");
+                self.update(m, now, true)?;
+                return Ok(json!({
+                    "enabled": true,
+                    "firewall_profiles": profiles.map(|(d, p, pub_)| json!({
+                        "domain": d,
+                        "private": p,
+                        "public": pub_,
+                        "any_disabled": !(d && p && pub_),
+                    })),
+                }));
+            }
+            Request::DownloadGeoIpDb => {
+                let target = self
+                    .geoip_cfg
+                    .db_path
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        let dir = self
+                            .database_path
+                            .as_deref()
+                            .and_then(|p| p.parent())
+                            .or_else(|| self.config_path.as_deref().and_then(|p| p.parent()))
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData\RustGuard"));
+                        crate::geoip::default_db_path(&dir)
+                    });
+                let ranges = crate::geoip::download_offline_db(&target)
+                    .map_err(anyhow::Error::msg)?;
+                let loaded = self
+                    .geoip
+                    .load_csv_file(&target)
+                    .map_err(anyhow::Error::msg)?;
+                let path_str = target.to_string_lossy().into_owned();
+                self.geoip_cfg.db_path = Some(path_str.clone());
+                let _ = m.db.set_advanced_settings(
+                    &self.blocking_rules,
+                    &self.geoip_cfg,
+                    &self.actions_cfg,
+                );
+                self.audit(&format!(
+                    "geoip_offline_downloaded ranges={loaded} path={path_str}"
+                ));
+                return Ok(json!({
+                    "ok": true,
+                    "ranges": ranges.max(loaded),
+                    "path": path_str,
+                }));
             }
         }
         self.update(m, now, true)?;

@@ -2,6 +2,7 @@ use super::{
     advanced_dlg,
     central_dlg::{self, CentralAction},
     client::{Client, DEFAULT_HISTORY_LIMIT, Snapshot},
+    deploy_dlg,
     dpi,
     duration,
     general_dlg::{self, Prefs},
@@ -82,6 +83,8 @@ const CMD_COPY_ALL: usize = 51;
 const CMD_COPY_SELECTED: usize = 52;
 const CMD_CHECK_UPDATES: usize = 53;
 const CMD_ADVANCED: usize = 54;
+const CMD_ENABLE_FIREWALL: usize = 55;
+const CMD_DEPLOY_LINUX: usize = 56;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -600,8 +603,20 @@ fn menu(elevated: bool) -> HMENU {
         AppendMenuW(
             service,
             MF_STRING,
+            CMD_DEPLOY_LINUX,
+            wide("Развернуть сервер на Linux (SSH)…").as_ptr(),
+        );
+        AppendMenuW(
+            service,
+            MF_STRING,
             CMD_AUDIT_FW,
             wide("Аудит Windows Firewall").as_ptr(),
+        );
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_ENABLE_FIREWALL,
+            wide("Безопасно включить Windows Firewall…").as_ptr(),
         );
         AppendMenuW(
             service,
@@ -776,6 +791,7 @@ impl App {
                 (20, "Обновить"),
                 (21, "Синхронизация"),
                 (22, "Служба"),
+                (55, "Включить Firewall"),
                 (30, ""),
                 (31, ""),
                 (32, ""),
@@ -948,6 +964,7 @@ impl App {
                 MoveWindow(self.child(id), p(x), p(y), p(width), p(height), 1);
             };
             // Top header action buttons (right-aligned inside the 54px service header bar)
+            mv(55, w - 498, 13, 138, 28);
             mv(20, w - 354, 13, 94, 28);
             mv(21, w - 254, 13, 144, 28);
             mv(22, w - 104, 13, 90, 28);
@@ -1057,6 +1074,14 @@ impl App {
                     && !(id == 34 && self.tab == Tab::History);
                 EnableWindow(self.child(id), active as i32);
             }
+        }
+        let fw_disabled = self
+            .snap
+            .as_ref()
+            .and_then(|s| s.status["firewall_profiles"]["any_disabled"].as_bool())
+            .unwrap_or(false);
+        unsafe {
+            ShowWindow(self.child(55), if fw_disabled { SW_SHOW } else { SW_HIDE });
         }
         if let Some(s) = &self.snap {
             let blocked_cnt = s.blocked["desired"].as_array().map_or(0, Vec::len);
@@ -1178,6 +1203,11 @@ impl App {
             } else {
                 "Отключена — повтор через 4 с"
             };
+            let fw_disabled = self
+                .snap
+                .as_ref()
+                .and_then(|s| s.status["firewall_profiles"]["any_disabled"].as_bool())
+                .unwrap_or(false);
             sidebar::draw_header(
                 dc,
                 self.client_w,
@@ -1185,6 +1215,7 @@ impl App {
                 self.snap.is_some(),
                 mode,
                 debug,
+                fw_disabled,
                 subtitle,
             );
             sidebar::draw_protocols(
@@ -1615,6 +1646,40 @@ impl App {
                 Request::SetDebug {
                     enabled: !current_debug,
                 }
+            }
+            CMD_ENABLE_FIREWALL => {
+                if self.snap.is_none() {
+                    info(
+                        self.hwnd,
+                        "Управление Брандмауэром Windows доступно при подключении к GuardObserver.",
+                    );
+                    return;
+                }
+                if unsafe {
+                    MessageBoxW(
+                        self.hwnd,
+                        w!("Безопасно включить Брандмауэр Windows на всех профилях (Domain, Private, Public)?\n\nПеред включением будет установлено действие по умолчанию «Разрешить» (Allow) для входящих и исходящих соединений — RDP и все рабочие сервисы останутся доступны, а запрещающие правила RustGuard начнут действовать мгновенно."),
+                        w!("Безопасное включение Windows Firewall"),
+                        MB_YESNO | MB_ICONQUESTION,
+                    )
+                } == IDYES
+                {
+                    Request::EnableFirewallSafely
+                } else {
+                    return;
+                }
+            }
+            CMD_DEPLOY_LINUX => {
+                if let Some(_outcome) = deploy_dlg::show(self.hwnd)
+                    && self.snap.is_some()
+                {
+                    match central_dlg::show(self.hwnd, self.snap.as_ref(), self.prefs.local_time) {
+                        Some(CentralAction::Save(q)) => self.send_or_warn(*q),
+                        Some(CentralAction::SyncNow) => self.send_or_warn(Request::CentralSyncNow),
+                        None => {}
+                    }
+                }
+                return;
             }
             CMD_ADVANCED => {
                 if self.snap.is_none() {

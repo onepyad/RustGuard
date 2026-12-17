@@ -29,6 +29,7 @@ const ID_ACTIONS_ENABLED: i32 = 408;
 const ID_WEBHOOK_URL: i32 = 409;
 const ID_ON_BLOCK_CMD: i32 = 410;
 const ID_ACTION_TIMEOUT: i32 = 411;
+const ID_GEOIP_DOWNLOAD: i32 = 412;
 
 const GEOIP_MODES: [(&str, &str); 3] = [
     ("Выключено (только [XX] в списке)", "off"),
@@ -416,7 +417,7 @@ fn init(h: HWND, c: &Context<'_>) {
             geo_db,
             150,
             271,
-            414,
+            286,
             24,
             WS_EX_CLIENTEDGE,
             ES_AUTOHSCROLL as u32 | WS_TABSTOP,
@@ -425,8 +426,20 @@ fn init(h: HWND, c: &Context<'_>) {
             e_db,
             EM_SETCUEBANNER,
             0,
-            wide(r"C:\ProgramData\RustGuard\dbip-country-lite.csv").as_ptr() as isize,
+            wide(r"C:\ProgramData\RustGuard\geoip-country.csv").as_ptr() as isize,
         );
+        let dl_btn = control(
+            ID_GEOIP_DOWNLOAD,
+            w!("BUTTON"),
+            "Загрузить базу…",
+            442,
+            270,
+            122,
+            26,
+            0,
+            WS_TABSTOP,
+        );
+        EnableWindow(dl_btn, c.connected as i32);
 
         // Section 3: Custom Actions & Webhooks
         control(
@@ -570,6 +583,38 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
         match (wp & 0xffff) as i32 {
             IDCANCEL => {
                 EndDialog(h, 0);
+            }
+            ID_GEOIP_DOWNLOAD => {
+                EnableWindow(GetDlgItem(h, ID_GEOIP_DOWNLOAD), 0);
+                let res = super::client::call_sync(&Request::DownloadGeoIpDb);
+                EnableWindow(GetDlgItem(h, ID_GEOIP_DOWNLOAD), 1);
+                match res {
+                    Ok(v) => {
+                        let ranges = v["ranges"].as_u64().unwrap_or(0);
+                        let path = v["path"].as_str().unwrap_or("");
+                        if !path.is_empty() {
+                            SetDlgItemTextW(h, ID_GEOIP_DB, wide(path).as_ptr());
+                        }
+                        let msg = format!(
+                            "Офлайн-база GeoIP успешно загружена и активирована!\n\nДиапазонов IPv4: {ranges}\nФайл: {path}"
+                        );
+                        MessageBoxW(
+                            h,
+                            wide(&msg).as_ptr(),
+                            w!("Офлайн-база GeoIP"),
+                            MB_OK | MB_ICONINFORMATION,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("Не удалось загрузить офлайн-базу GeoIP:\n\n{e:#}");
+                        MessageBoxW(
+                            h,
+                            wide(&msg).as_ptr(),
+                            w!("Ошибка загрузки GeoIP"),
+                            MB_OK | MB_ICONWARNING,
+                        );
+                    }
+                }
             }
             IDOK => {
                 let mode_idx = SendDlgItemMessageW(h, ID_GEOIP_MODE, CB_GETCURSEL, 0, 0);

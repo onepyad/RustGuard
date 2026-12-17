@@ -101,4 +101,6 @@ pub enum Request {
         geoip: serde_json::Value,
         actions: serde_json::Value,
     },
+    EnableFirewallSafely,
+    DownloadGeoIpDb,
 }
