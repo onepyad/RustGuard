@@ -272,6 +272,18 @@ impl Sources {
         let mut cfg = self.config.clone();
         cfg.modules.insert(p, setting.clone());
         cfg.overridden.insert(p);
+        let mut raised_retention = false;
+        if setting.enabled {
+            let needed = setting
+                .window
+                .checked_add(setting.duration)
+                .context("duration overflow")?;
+            if needed > cfg.retention_secs {
+                ensure!(needed <= i64::MAX as u64, "duration overflow");
+                cfg.retention_secs = needed;
+                raised_retention = true;
+            }
+        }
         cfg.rebuild().map_err(anyhow::Error::msg)?;
         let mut next = Self::new_idle(&cfg)?;
         let exclusions = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
@@ -316,6 +328,10 @@ impl Sources {
             }
         }
         tx.commit()?;
+        if raised_retention {
+            m.db.set_general_overrides(cfg.poll_secs, cfg.retention_secs)?;
+            m.retention = cfg.retention_secs;
+        }
         m.engine.configure(p, cfg.policy.rule(p));
         m.engine.set_protocol_trusted(p, exclusions);
         next.traffic = std::mem::take(&mut self.traffic);

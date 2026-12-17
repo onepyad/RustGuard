@@ -485,6 +485,7 @@ impl Control {
                                     server_type,
                                 },
                             )?;
+                            self.retention_secs = self.sources.config.retention_secs;
                         }
                     }
                 }
@@ -924,6 +925,7 @@ impl Control {
                 let paths_count = settings.all_paths().len();
                 let ports_log = settings.ports.clone();
                 let result = self.sources.configure(m, index, settings)?;
+                self.retention_secs = self.sources.config.retention_secs;
                 let proto_name = Protocol::ALL
                     .get(index)
                     .map(|&p| crate::storage::label(p))
