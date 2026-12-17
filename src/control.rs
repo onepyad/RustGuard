@@ -955,13 +955,24 @@ impl Control {
         let protocol = protocol.filter(|s| !s.is_empty());
         let decision = decision.filter(|s| !s.is_empty());
         let mut rows = m.db.query_history(limit, offset, protocol, decision)?;
+        let mut online_budget = 8usize;
         for row in &mut rows {
-            if row["decision"].as_str() == Some("would_block")
-                && let Some(ip_str) = row["ip"].as_str()
+            if let Some(ip_str) = row["ip"].as_str()
                 && let Ok(ip) = ip_str.parse::<IpAddr>()
-                && let Some(cc) = self.geoip.lookup(ip)
             {
-                row["country"] = json!(cc);
+                let cc = if self.geoip.is_cached(ip) {
+                    self.geoip.lookup(ip)
+                } else if let Some(offline) = self.geoip.lookup_offline(ip) {
+                    Some(offline)
+                } else if online_budget > 0 {
+                    online_budget -= 1;
+                    self.geoip.lookup(ip)
+                } else {
+                    None
+                };
+                if let Some(cc) = cc {
+                    row["country"] = json!(cc);
+                }
             }
         }
         Ok(Value::Array(rows))

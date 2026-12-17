@@ -26,13 +26,29 @@ pub enum GeoIpMode {
     Allow,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+fn default_online_lookup() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct GeoIpConfig {
     pub mode: GeoIpMode,
     pub countries: Vec<String>,
     pub db_path: Option<String>,
+    #[serde(default = "default_online_lookup")]
     pub online_lookup: bool,
+}
+
+impl Default for GeoIpConfig {
+    fn default() -> Self {
+        Self {
+            mode: GeoIpMode::Off,
+            countries: Vec::new(),
+            db_path: None,
+            online_lookup: true,
+        }
+    }
 }
 
 impl GeoIpConfig {
@@ -184,6 +200,26 @@ impl GeoIpResolver {
         self.ipv4_ranges = ranges;
         self.cache.clear();
         count
+    }
+
+    /// Fast lookup using only the in-memory cache and offline CSV database (never hits network).
+    pub fn lookup_offline(&self, ip: IpAddr) -> Option<String> {
+        if is_non_public_ip(ip) {
+            return None;
+        }
+        if let Some(cached) = self.cache.get(&ip) {
+            return cached.clone();
+        }
+        let v4 = match ip {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(v6) => v6.to_ipv4_mapped(),
+        };
+        v4.and_then(|addr| self.lookup_ipv4_db(addr))
+    }
+
+    /// Returns `true` if `ip` is already cached in memory (hit or negative hit).
+    pub fn is_cached(&self, ip: IpAddr) -> bool {
+        is_non_public_ip(ip) || self.cache.contains_key(&ip)
     }
 
     /// Looks up the 2-letter uppercase ISO country code for `ip` (e.g. `"US"`, `"DE"`).
