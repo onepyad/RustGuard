@@ -1,0 +1,164 @@
+const DURATION_ERR: &str = "Укажите срок (напр.: 5м, 1ч, 7д, 1мес, 1г или секунды).";
+
+const SECS_MINUTE: u64 = 60;
+const SECS_HOUR: u64 = 3_600;
+const SECS_DAY: u64 = 86_400;
+const SECS_WEEK: u64 = 604_800;
+const SECS_MONTH: u64 = 2_592_000;
+const SECS_YEAR: u64 = 31_536_000;
+
+fn unit_multiplier(unit: &str) -> Option<u64> {
+    match unit.to_lowercase().as_str() {
+        "с" | "сек" | "сек." | "секунд" | "секунда" | "секунды" | "s" | "sec" | "sec." | "secs"
+        | "second" | "seconds" => Some(1),
+        "м" | "мин" | "мин." | "минут" | "минута" | "минуты" | "m" | "min" | "mins"
+        | "minute" | "minutes" => Some(SECS_MINUTE),
+        "ч" | "ч." | "час" | "часа" | "часов" | "h" | "hr" | "hrs" | "hour" | "hours" => {
+            Some(SECS_HOUR)
+        }
+        "д" | "д." | "дн" | "дн." | "день" | "дня" | "дней" | "d" | "day" | "days" => {
+            Some(SECS_DAY)
+        }
+        "н" | "нед" | "нед." | "неделя" | "недели" | "недель" | "w" | "wk" | "week" | "weeks" => {
+            Some(SECS_WEEK)
+        }
+        "мес" | "мес." | "месяц" | "месяца" | "месяцев" | "mo" | "mon" | "month" | "months" => {
+            Some(SECS_MONTH)
+        }
+        "г" | "г." | "год" | "года" | "лет" | "y" | "yr" | "yrs" | "year" | "years" => {
+            Some(SECS_YEAR)
+        }
+        _ => None,
+    }
+}
+
+/// Parses a human-readable duration (e.g. `"3600"`, `"5м"`, `"2ч 30м"`, `"7д"`, `"1мес"`, `"1г"`,
+/// `"1d 12h"`) into a positive number of seconds.
+pub fn parse_human_duration(raw: &str) -> Result<u64, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(DURATION_ERR.to_owned());
+    }
+
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return trimmed
+            .parse::<u64>()
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| DURATION_ERR.to_owned());
+    }
+
+    let mut rest = trimmed;
+    let mut total: u64 = 0;
+    let mut pairs = 0usize;
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return Err(DURATION_ERR.to_owned());
+        }
+        let num = rest[..num_end]
+            .parse::<u64>()
+            .map_err(|_| DURATION_ERR.to_owned())?;
+        rest = rest[num_end..].trim_start();
+
+        let unit_end = rest
+            .find(|c: char| c.is_whitespace() || c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if unit_end == 0 {
+            return Err(DURATION_ERR.to_owned());
+        }
+        let unit = &rest[..unit_end];
+        rest = &rest[unit_end..];
+
+        let mult = unit_multiplier(unit).ok_or_else(|| DURATION_ERR.to_owned())?;
+        let part = num.checked_mul(mult).ok_or_else(|| DURATION_ERR.to_owned())?;
+        total = total
+            .checked_add(part)
+            .ok_or_else(|| DURATION_ERR.to_owned())?;
+        pairs += 1;
+    }
+
+    if pairs == 0 || total == 0 {
+        return Err(DURATION_ERR.to_owned());
+    }
+
+    Ok(total)
+}
+
+/// Formats seconds into a concise Russian human-readable duration using exact multiples.
+pub fn format_human_duration(secs: u64) -> String {
+    if secs == 0 {
+        return "0с".to_owned();
+    }
+    if secs.is_multiple_of(SECS_YEAR) {
+        format!("{}г", secs / SECS_YEAR)
+    } else if secs.is_multiple_of(SECS_MONTH) {
+        format!("{}мес", secs / SECS_MONTH)
+    } else if secs.is_multiple_of(SECS_DAY) {
+        format!("{}д", secs / SECS_DAY)
+    } else if secs.is_multiple_of(SECS_HOUR) {
+        format!("{}ч", secs / SECS_HOUR)
+    } else if secs.is_multiple_of(SECS_MINUTE) {
+        format!("{}м", secs / SECS_MINUTE)
+    } else {
+        format!("{secs}с")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_plain_seconds_and_russian_english_units() {
+        assert_eq!(parse_human_duration("300"), Ok(300));
+        assert_eq!(parse_human_duration("  3600  "), Ok(3_600));
+        assert_eq!(parse_human_duration("5м"), Ok(300));
+        assert_eq!(parse_human_duration("1ч"), Ok(3_600));
+        assert_eq!(parse_human_duration("2ч 30м"), Ok(9_000));
+        assert_eq!(parse_human_duration("2ч30м"), Ok(9_000));
+        assert_eq!(parse_human_duration("7д"), Ok(604_800));
+        assert_eq!(parse_human_duration("1нед"), Ok(604_800));
+        assert_eq!(parse_human_duration("1мес"), Ok(2_592_000));
+        assert_eq!(parse_human_duration("1год"), Ok(31_536_000));
+        assert_eq!(parse_human_duration("2г"), Ok(63_072_000));
+        assert_eq!(parse_human_duration("1d 12h"), Ok(129_600));
+        assert_eq!(parse_human_duration("15 MIN 30 sec."), Ok(930));
+        assert_eq!(parse_human_duration("2 мес. 1 дн."), Ok(2 * 2_592_000 + 86_400));
+        assert_eq!(parse_human_duration("3 года"), Ok(3 * 31_536_000));
+        assert_eq!(parse_human_duration("5 лет"), Ok(5 * 31_536_000));
+        assert_eq!(parse_human_duration("1yr"), Ok(31_536_000));
+        assert_eq!(parse_human_duration("2mo"), Ok(2 * 2_592_000));
+        assert_eq!(parse_human_duration("1w"), Ok(604_800));
+    }
+
+    #[test]
+    fn rejects_invalid_or_zero_or_overflowing_durations() {
+        for bad in ["", "   ", "0", "0ч", "0д 0м", "abc", "10xyz", "-5м", "1ч 5", "ч"] {
+            let err = parse_human_duration(bad).expect_err(&format!("should reject {bad:?}"));
+            assert_eq!(err, DURATION_ERR);
+        }
+        assert!(parse_human_duration("99999999999999999999г").is_err());
+    }
+
+    #[test]
+    fn formats_exact_human_durations() {
+        assert_eq!(format_human_duration(31_536_000), "1г");
+        assert_eq!(format_human_duration(63_072_000), "2г");
+        assert_eq!(format_human_duration(2_592_000), "1мес");
+        assert_eq!(format_human_duration(604_800), "7д");
+        assert_eq!(format_human_duration(86_400), "1д");
+        assert_eq!(format_human_duration(3_600), "1ч");
+        assert_eq!(format_human_duration(300), "5м");
+        assert_eq!(format_human_duration(47), "47с");
+        assert_eq!(format_human_duration(570), "570с");
+    }
+}

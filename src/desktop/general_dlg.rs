@@ -1,4 +1,4 @@
-use super::{client::Snapshot, dpi, service_dlg};
+use super::{client::Snapshot, dpi, duration, service_dlg};
 use crate::request::Request;
 use std::{
     cell::RefCell,
@@ -258,12 +258,10 @@ pub(crate) fn validate_general_fields(poll_raw: &str, retention_raw: &str) -> Re
         .ok()
         .filter(|n| (1..=60).contains(n))
         .ok_or_else(|| "Интервал опроса должен быть числом от 1 до 60 секунд.".to_owned())?;
-    let retention_secs = retention_raw
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .filter(|&n| n >= 1 && n <= i64::MAX as u64)
-        .ok_or_else(|| "Укажите корректный срок хранения журнала в секундах (от 1).".to_owned())?;
+    let retention_secs = duration::parse_human_duration(retention_raw)?;
+    if retention_secs > i64::MAX as u64 {
+        return Err("Слишком большой срок хранения журнала.".to_owned());
+    }
     Ok((poll_secs, retention_secs))
 }
 
@@ -420,7 +418,7 @@ fn init(h: HWND, c: &Context<'_>) {
             "Интервал опроса (1–60 с):",
             18,
             42,
-            260,
+            292,
             22,
             0,
             0,
@@ -429,7 +427,7 @@ fn init(h: HWND, c: &Context<'_>) {
             ID_POLL,
             w!("EDIT"),
             &c.initial_poll.to_string(),
-            286,
+            316,
             39,
             120,
             26,
@@ -439,10 +437,10 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             0,
             w!("STATIC"),
-            "Срок хранения журнала (сек.):",
+            "Срок хранения журнала (напр. 7д, 1мес, 1г):",
             18,
             76,
-            260,
+            292,
             22,
             0,
             0,
@@ -450,13 +448,13 @@ fn init(h: HWND, c: &Context<'_>) {
         let ret_edit = control(
             ID_RETENTION,
             w!("EDIT"),
-            &c.initial_retention.to_string(),
-            286,
+            &duration::format_human_duration(c.initial_retention),
+            316,
             73,
             120,
             26,
             WS_EX_CLIENTEDGE,
-            (ES_NUMBER | ES_AUTOHSCROLL) as u32 | WS_TABSTOP,
+            ES_AUTOHSCROLL as u32 | WS_TABSTOP,
         );
         EnableWindow(poll_edit, connected as i32);
         EnableWindow(ret_edit, connected as i32);
@@ -465,7 +463,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             w!("STATIC"),
             if connected {
-                "Подсказка: 86400 с = 1 день · 604800 с = 7 дней · 2592000 с = 30 дней"
+                "Подсказка: 1д = сутки · 7д = неделя · 1мес = 30 дней · 1г = год"
             } else {
                 "Параметры службы доступны при подключении к GuardObserver."
             },
@@ -796,10 +794,15 @@ mod tests {
     fn validates_general_service_fields() {
         assert_eq!(validate_general_fields("1", "3900"), Ok((1, 3900)));
         assert_eq!(validate_general_fields("60", "86400"), Ok((60, 86400)));
+        assert_eq!(validate_general_fields("5", "604800"), Ok((5, 604_800)));
+        assert_eq!(validate_general_fields("5", "7д"), Ok((5, 604_800)));
+        assert_eq!(validate_general_fields("5", "1мес"), Ok((5, 2_592_000)));
+        assert_eq!(validate_general_fields("5", "1г"), Ok((5, 31_536_000)));
         assert!(validate_general_fields("0", "86400").is_err());
         assert!(validate_general_fields("61", "86400").is_err());
         assert!(validate_general_fields("abc", "86400").is_err());
         assert!(validate_general_fields("5", "0").is_err());
+        assert!(validate_general_fields("5", "bad").is_err());
     }
 
     #[test]
@@ -866,7 +869,7 @@ mod tests {
             );
             assert!(!h.is_null());
             assert_eq!(read_dlg_text(h, ID_POLL), "7");
-            assert_eq!(read_dlg_text(h, ID_RETENTION), "172800");
+            assert_eq!(read_dlg_text(h, ID_RETENTION), "2д");
             assert_eq!(SendDlgItemMessageW(h, ID_CHK_MINIMIZE, BM_GETCHECK, 0, 0), 1);
             assert_eq!(
                 SendDlgItemMessageW(h, ID_CHK_NOTIFICATIONS, BM_GETCHECK, 0, 0),

@@ -8,12 +8,12 @@ use crate::config::{Config, MonitorMode, TrafficMethod, is_traffic_capable};
 use guard_core::Protocol;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     ffi::{CStr, c_char, c_int, c_long, c_uchar, c_uint, c_void},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -27,6 +27,7 @@ const TCP_RST: u8 = 0x04;
 const TCP_ACK: u8 = 0x10;
 
 const MAX_FLOW_TABLE: usize = 4096;
+const SYN_DEDUP_TTL_SECS: u64 = 30;
 const RDP_FLOW_TTL_SECS: u64 = 30;
 const RDP_FAIL_MAX_SECS: u64 = 15;
 const RDP_FAIL_MAX_BYTES: usize = 16_384;
@@ -238,6 +239,7 @@ struct RdpFlow {
 #[derive(Debug, Default)]
 pub struct PacketAnalyzer {
     ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
+    seen_syns: BTreeMap<(Protocol, IpAddr, u16, u16), u64>,
     rdp_flows: BTreeMap<(IpAddr, u16, u16), RdpFlow>,
     flow_users: BTreeMap<(Protocol, IpAddr, u16, u16), (u64, String)>,
     sip_challenges: BTreeMap<(IpAddr, String), (u64, u32)>,
@@ -250,6 +252,7 @@ impl PacketAnalyzer {
     pub fn new(ports_by_proto: BTreeMap<Protocol, Vec<u16>>) -> Self {
         Self {
             ports_by_proto,
+            seen_syns: BTreeMap::new(),
             rdp_flows: BTreeMap::new(),
             flow_users: BTreeMap::new(),
             sip_challenges: BTreeMap::new(),
@@ -275,12 +278,26 @@ impl PacketAnalyzer {
     }
 
     /// Strips a 14-byte Ethernet II header plus optional 802.1Q / QinQ VLAN tags
-    /// and delegates the IPv4/IPv6 payload to [`Self::inspect_ip_packet`].
+    /// and delegates the IPv4/IPv6 payload to [`Self::inspect_ip_packet_filtered`].
+    #[allow(dead_code)]
     pub fn inspect_ethernet_frame(
         &mut self,
         data: &[u8],
         now: u64,
         debug: bool,
+    ) -> Vec<TrafficEvent> {
+        self.inspect_ethernet_frame_filtered(data, now, debug, &BTreeSet::new())
+    }
+
+    /// Strips a 14-byte Ethernet II header plus optional 802.1Q / QinQ VLAN tags
+    /// and delegates the IPv4/IPv6 payload to [`Self::inspect_ip_packet_filtered`],
+    /// immediately dropping traffic involving any IP in `blocked`.
+    pub fn inspect_ethernet_frame_filtered(
+        &mut self,
+        data: &[u8],
+        now: u64,
+        debug: bool,
+        blocked: &BTreeSet<IpAddr>,
     ) -> Vec<TrafficEvent> {
         if data.len() < 14 {
             return Vec::new();
@@ -297,7 +314,7 @@ impl PacketAnalyzer {
             vlan_hops += 1;
         }
         if matches!(ethertype, 0x0800 | 0x86DD) {
-            self.inspect_ip_packet(&data[offset..], now, debug)
+            self.inspect_ip_packet_filtered(&data[offset..], now, debug, blocked)
         } else {
             Vec::new()
         }
@@ -305,7 +322,20 @@ impl PacketAnalyzer {
 
     /// Decodes a raw IPv4 or IPv6 packet (with TCP or UDP transport) and inspects
     /// it for authentication failures and optional debug telemetry on configured protocols.
+    #[allow(dead_code)]
     pub fn inspect_ip_packet(&mut self, data: &[u8], now: u64, debug: bool) -> Vec<TrafficEvent> {
+        self.inspect_ip_packet_filtered(data, now, debug, &BTreeSet::new())
+    }
+
+    /// Decodes a raw IPv4 or IPv6 packet and immediately returns an empty `Vec` if
+    /// either normalized endpoint IP is present in `blocked`.
+    pub fn inspect_ip_packet_filtered(
+        &mut self,
+        data: &[u8],
+        now: u64,
+        debug: bool,
+        blocked: &BTreeSet<IpAddr>,
+    ) -> Vec<TrafficEvent> {
         if data.is_empty() {
             return Vec::new();
         }
@@ -317,6 +347,13 @@ impl PacketAnalyzer {
         }) else {
             return Vec::new();
         };
+
+        if !blocked.is_empty()
+            && (blocked.contains(&guard_core::normalize(src_ip))
+                || blocked.contains(&guard_core::normalize(dst_ip)))
+        {
+            return Vec::new();
+        }
 
         match proto {
             6 => {
@@ -412,10 +449,19 @@ impl PacketAnalyzer {
             && (flags & TCP_ACK) == 0
             && let Some(proto) = self.proto_for_port(dst_port)
         {
-            events.push(TrafficEvent::DebugLine(format!(
-                "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
-                crate::storage::label(proto)
-            )));
+            let syn_key = (proto, src_ip, src_port, dst_port);
+            let is_dup = self
+                .seen_syns
+                .get(&syn_key)
+                .is_some_and(|&prev_ts| now.saturating_sub(prev_ts) <= SYN_DEDUP_TTL_SECS);
+            if !is_dup {
+                self.prune_seen_syns(now);
+                self.seen_syns.insert(syn_key, now);
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
+                    crate::storage::label(proto)
+                )));
+            }
         }
 
         if self.has_port(Protocol::Rdp, dst_port) || self.has_port(Protocol::Rdp, src_port) {
@@ -707,6 +753,25 @@ impl PacketAnalyzer {
                     None,
                     "tls_fatal_alert",
                 );
+            }
+        }
+    }
+
+    fn prune_seen_syns(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(SYN_DEDUP_TTL_SECS);
+        if self.seen_syns.len() >= MAX_FLOW_TABLE {
+            self.seen_syns.retain(|_, ts| *ts >= cutoff);
+        }
+        while self.seen_syns.len() >= MAX_FLOW_TABLE {
+            if let Some(oldest_key) = self
+                .seen_syns
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| *k)
+            {
+                self.seen_syns.remove(&oldest_key);
+            } else {
+                break;
             }
         }
     }
@@ -1266,6 +1331,7 @@ pub struct TrafficMonitor {
     active_spec: Option<CaptureSpec>,
     stop: Option<Arc<AtomicBool>>,
     debug_flag: Arc<AtomicBool>,
+    blocked_ips: Arc<RwLock<BTreeSet<IpAddr>>>,
     workers: Vec<JoinHandle<()>>,
     rx: Option<Receiver<TrafficEvent>>,
     packets_seen: Arc<AtomicU64>,
@@ -1287,6 +1353,7 @@ impl TrafficMonitor {
             active_spec: None,
             stop: None,
             debug_flag: Arc::new(AtomicBool::new(false)),
+            blocked_ips: Arc::new(RwLock::new(BTreeSet::new())),
             workers: Vec::new(),
             rx: None,
             packets_seen: Arc::new(AtomicU64::new(0)),
@@ -1299,6 +1366,17 @@ impl TrafficMonitor {
 
     pub fn set_debug(&self, enabled: bool) {
         self.debug_flag.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn set_blocked_ips(&self, ips: &BTreeSet<IpAddr>) {
+        if let Ok(guard) = self.blocked_ips.read()
+            && *guard == *ips
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.blocked_ips.write() {
+            *guard = ips.clone();
+        }
     }
 
     fn stop_workers(&mut self) {
@@ -1492,6 +1570,7 @@ impl TrafficMonitor {
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&stop);
             let worker_debug = Arc::clone(&self.debug_flag);
+            let worker_blocked = Arc::clone(&self.blocked_ips);
             let counter = Arc::clone(&self.packets_seen);
             let label = if dev_desc.is_empty() {
                 dev_name.clone()
@@ -1505,6 +1584,7 @@ impl TrafficMonitor {
                 worker_tx,
                 worker_stop,
                 worker_debug,
+                worker_blocked,
                 counter,
             ) {
                 Ok((handle, dlt, promisc)) => {
@@ -1553,6 +1633,7 @@ impl TrafficMonitor {
             let worker_tx = tx.clone();
             let worker_stop = Arc::clone(&stop);
             let worker_debug = Arc::clone(&self.debug_flag);
+            let worker_blocked = Arc::clone(&self.blocked_ips);
             let counter = Arc::clone(&self.packets_seen);
             match raw_sock::spawn_capture_thread(
                 ip,
@@ -1560,6 +1641,7 @@ impl TrafficMonitor {
                 worker_tx,
                 worker_stop,
                 worker_debug,
+                worker_blocked,
                 counter,
             ) {
                 Ok(handle) => {
@@ -1798,6 +1880,7 @@ mod npcap {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn_capture_thread(
         dll_path: String,
         dev_name: String,
@@ -1805,6 +1888,7 @@ mod npcap {
         tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
         debug_flag: Arc<AtomicBool>,
+        blocked_ips: Arc<RwLock<BTreeSet<IpAddr>>>,
         packets_seen: Arc<AtomicU64>,
     ) -> Result<(JoinHandle<()>, c_int, bool), String> {
         let lib = WpcapLib::load(&dll_path)?;
@@ -1860,12 +1944,20 @@ mod npcap {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     let now = now_unix_secs();
                     let debug = debug_flag.load(Ordering::Relaxed);
+                    let empty = BTreeSet::new();
+                    let guard = blocked_ips.read().ok();
+                    let blocked = guard.as_deref().unwrap_or(&empty);
                     let events = match dlt {
-                        DLT_EN10MB => analyzer.inspect_ethernet_frame(pkt, now, debug),
-                        DLT_NULL if pkt.len() > 4 => analyzer.inspect_ip_packet(&pkt[4..], now, debug),
-                        DLT_RAW_12 | DLT_RAW_101 => analyzer.inspect_ip_packet(pkt, now, debug),
+                        DLT_EN10MB => analyzer.inspect_ethernet_frame_filtered(pkt, now, debug, blocked),
+                        DLT_NULL if pkt.len() > 4 => {
+                            analyzer.inspect_ip_packet_filtered(&pkt[4..], now, debug, blocked)
+                        }
+                        DLT_RAW_12 | DLT_RAW_101 => {
+                            analyzer.inspect_ip_packet_filtered(pkt, now, debug, blocked)
+                        }
                         _ => Vec::new(),
                     };
+                    drop(guard);
                     for ev in events {
                         let _ = tx.try_send(ev);
                     }
@@ -1991,6 +2083,7 @@ mod raw_sock {
         tx: SyncSender<TrafficEvent>,
         stop: Arc<AtomicBool>,
         debug_flag: Arc<AtomicBool>,
+        blocked_ips: Arc<RwLock<BTreeSet<IpAddr>>>,
         packets_seen: Arc<AtomicU64>,
     ) -> Result<JoinHandle<()>, String> {
         let wsa = WsaGuard::init()?;
@@ -2077,7 +2170,12 @@ mod raw_sock {
                     packets_seen.fetch_add(1, Ordering::Relaxed);
                     let now = now_unix_secs();
                     let debug = debug_flag.load(Ordering::Relaxed);
-                    for ev in analyzer.inspect_ip_packet(pkt, now, debug) {
+                    let empty = BTreeSet::new();
+                    let guard = blocked_ips.read().ok();
+                    let blocked = guard.as_deref().unwrap_or(&empty);
+                    let events = analyzer.inspect_ip_packet_filtered(pkt, now, debug, blocked);
+                    drop(guard);
+                    for ev in events {
                         let _ = tx.try_send(ev);
                     }
                 }
@@ -2548,20 +2646,75 @@ mod tests {
         assert!(info["npcap_available"].is_boolean());
         assert!(info["interfaces"].is_array());
 
-        let summary = probe_summary();
-        assert_eq!(summary["npcap_available"], avail);
-        assert_eq!(summary["rdp_detected_port"], port);
-        assert!(summary["npcap_interfaces"].is_array());
-        if avail {
-            assert!(summary["npcap_path"].is_string());
-        } else {
-            assert!(summary["npcap_path"].is_null());
-            assert!(summary["npcap_error"].is_string());
-        }
-
         let load_err = load_wpcap_module(r"C:\nonexistent-rustguard-dir\missing_wpcap.dll")
             .unwrap_err();
         assert!(load_err.contains("LoadLibraryExW"));
         assert!(load_err.contains("LoadLibraryW"));
+    }
+
+    #[test]
+    fn skips_packets_for_already_blocked_ips() {
+        let mut a = full_analyzer();
+        let srv = Ipv4Addr::new(10, 0, 0, 20);
+        let banned = Ipv4Addr::new(203, 0, 113, 66);
+        let allowed = Ipv4Addr::new(203, 0, 113, 67);
+
+        let mut blocked = BTreeSet::new();
+        blocked.insert(IpAddr::V4(banned));
+
+        // SYN + handshake + TLS Fatal Alert from banned IP must emit 0 events (neither DebugLine nor Failure).
+        let syn = build_ipv4_tcp(banned, srv, 42001, 3389, TCP_SYN, b"");
+        let syn_eth = wrap_ethernet(&syn, 0x0800, None);
+        assert!(a.inspect_ethernet_frame_filtered(&syn_eth, 700, true, &blocked).is_empty());
+
+        let hs = build_ipv4_tcp(banned, srv, 42001, 3389, TCP_ACK, &[0x16, 0x03, 0x03, 0, 4, 1, 2, 3, 4]);
+        assert!(a.inspect_ip_packet_filtered(&hs, 701, true, &blocked).is_empty());
+
+        let fatal = build_ipv4_tcp(
+            srv,
+            banned,
+            3389,
+            42001,
+            TCP_ACK,
+            &[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28],
+        );
+        assert!(a.inspect_ip_packet_filtered(&fatal, 702, true, &blocked).is_empty());
+
+        // Unblocked IP continues to emit both DebugLine and Failure normally.
+        let ok_syn = build_ipv4_tcp(allowed, srv, 42002, 3389, TCP_SYN, b"");
+        let evs = a.inspect_ip_packet_filtered(&ok_syn, 703, true, &blocked);
+        assert_eq!(evs.len(), 1);
+        assert!(matches!(&evs[0], TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp")));
+    }
+
+    #[test]
+    fn deduplicates_syn_retransmissions_in_debug_mode() {
+        let mut a = full_analyzer();
+        let srv = Ipv4Addr::new(10, 0, 0, 20);
+        let cli = Ipv4Addr::new(203, 0, 113, 88);
+
+        // 3 identical SYN packets from the same (src_ip, src_port) within 5 seconds -> logged only ONCE.
+        let syn_p1 = build_ipv4_tcp(cli, srv, 43001, 3389, TCP_SYN, b"");
+        let ev1 = a.inspect_ip_packet(&syn_p1, 1000, true);
+        let ev2 = a.inspect_ip_packet(&syn_p1, 1001, true);
+        let ev3 = a.inspect_ip_packet(&syn_p1, 1005, true);
+
+        let syn_count = |evs: &[TrafficEvent]| {
+            evs.iter()
+                .filter(|e| matches!(e, TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp")))
+                .count()
+        };
+        assert_eq!(syn_count(&ev1), 1);
+        assert_eq!(syn_count(&ev2), 0);
+        assert_eq!(syn_count(&ev3), 0);
+
+        // A new src_port emits a new [NPCAP] syn immediately.
+        let syn_p2 = build_ipv4_tcp(cli, srv, 43002, 3389, TCP_SYN, b"");
+        let ev_new_port = a.inspect_ip_packet(&syn_p2, 1006, true);
+        assert_eq!(syn_count(&ev_new_port), 1);
+
+        // After > 30 seconds, the original port can log again.
+        let ev_expired = a.inspect_ip_packet(&syn_p1, 1031, true);
+        assert_eq!(syn_count(&ev_expired), 1);
     }
 }

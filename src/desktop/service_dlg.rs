@@ -28,6 +28,10 @@ use windows_sys::{
         Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation},
         System::{
             LibraryLoader::GetModuleHandleW,
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW,
+                RegQueryValueExW,
+            },
             RemoteDesktop::{
                 WTS_CLIENT_ADDRESS, WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION,
                 WTSClientAddress, WTSFreeMemory, WTSQuerySessionInformationW,
@@ -132,8 +136,175 @@ pub(crate) fn parse_wts_client_address(family: u32, address: &[u8; 20]) -> Optio
     Some(ip)
 }
 
-/// Detects the remote client IP if the current Windows session is an active RDP session.
-pub fn current_rdp_client_ip() -> Option<IpAddr> {
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MibTcpRowOwnerPid {
+    dw_state: u32,
+    dw_local_addr: u32,
+    dw_local_port: u32,
+    dw_remote_addr: u32,
+    dw_remote_port: u32,
+    dw_owning_pid: u32,
+}
+
+#[link(name = "iphlpapi")]
+unsafe extern "system" {
+    fn GetExtendedTcpTable(
+        p_tcp_table: *mut u8,
+        pdw_size: *mut u32,
+        b_order: i32,
+        ul_af: u32,
+        table_class: u32,
+        reserved: u32,
+    ) -> u32;
+}
+
+const MIB_TCP_STATE_ESTAB: u32 = 5;
+const AF_INET_U32: u32 = 2;
+const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
+
+fn detect_local_rdp_port() -> u16 {
+    let subkey_w = wide(r"SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp");
+    let value_w = wide("PortNumber");
+    let mut key: HKEY = null_mut();
+    // SAFETY: reading HKLM DWORD with KEY_QUERY_VALUE and closing key handle.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            subkey_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE,
+            &mut key,
+        ) != ERROR_SUCCESS
+        {
+            return 3389;
+        }
+        let mut ty: u32 = 0;
+        let mut data: u32 = 0;
+        let mut len: u32 = std::mem::size_of::<u32>() as u32;
+        let status = RegQueryValueExW(
+            key,
+            value_w.as_ptr(),
+            null_mut(),
+            &mut ty,
+            (&mut data as *mut u32).cast(),
+            &mut len,
+        );
+        RegCloseKey(key);
+        if status == ERROR_SUCCESS && ty == REG_DWORD && len == 4 && (1..=65535).contains(&data) {
+            data as u16
+        } else {
+            3389
+        }
+    }
+}
+
+fn active_rdp_tcp_peers(rdp_port: u16) -> Vec<IpAddr> {
+    let mut size: u32 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    // SAFETY: GetExtendedTcpTable writes up to `size` bytes into `buf` after sizing query.
+    unsafe {
+        let mut status = GetExtendedTcpTable(
+            null_mut(),
+            &mut size,
+            0,
+            AF_INET_U32,
+            TCP_TABLE_OWNER_PID_CONNECTIONS,
+            0,
+        );
+        for _ in 0..3 {
+            if status != ERROR_INSUFFICIENT_BUFFER || size < 4 {
+                break;
+            }
+            buf.resize(size as usize, 0);
+            status = GetExtendedTcpTable(
+                buf.as_mut_ptr(),
+                &mut size,
+                0,
+                AF_INET_U32,
+                TCP_TABLE_OWNER_PID_CONNECTIONS,
+                0,
+            );
+            if status == NO_ERROR {
+                break;
+            }
+        }
+        if status != NO_ERROR || buf.len() < 4 {
+            return Vec::new();
+        }
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
+        let max_rows = (buf.len() - 4) / row_size;
+        let n = count.min(max_rows);
+        let mut peers = Vec::new();
+        for i in 0..n {
+            let offset = 4 + i * row_size;
+            let row = std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid);
+            if row.dw_state != MIB_TCP_STATE_ESTAB {
+                continue;
+            }
+            let local_port = u16::from_be(row.dw_local_port as u16);
+            if local_port != rdp_port {
+                continue;
+            }
+            let ip = guard_core::normalize(IpAddr::V4(Ipv4Addr::from(
+                row.dw_remote_addr.to_ne_bytes(),
+            )));
+            if ip.is_unspecified() || ip.is_loopback() {
+                continue;
+            }
+            if !peers.contains(&ip) {
+                peers.push(ip);
+            }
+        }
+        peers
+    }
+}
+
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !is_unique_local
+                && !is_link_local
+        }
+    }
+}
+
+pub(crate) fn select_best_rdp_peer_ip(tcp_peers: &[IpAddr], wts_ip: Option<IpAddr>) -> Option<IpAddr> {
+    let valid_peers: Vec<IpAddr> = tcp_peers
+        .iter()
+        .map(|&ip| guard_core::normalize(ip))
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+        .collect();
+    if let Some(&pub_ip) = valid_peers.iter().find(|&&ip| is_public_ip(ip)) {
+        return Some(pub_ip);
+    }
+    if let Some(&lan_ip) = valid_peers.first() {
+        return Some(lan_ip);
+    }
+    wts_ip
+        .map(guard_core::normalize)
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+}
+
+fn query_wts_client_ip() -> Option<IpAddr> {
     unsafe {
         let mut buf: *mut u16 = null_mut();
         let mut bytes: u32 = 0;
@@ -156,6 +327,20 @@ pub fn current_rdp_client_ip() -> Option<IpAddr> {
         WTSFreeMemory(buf.cast());
         parsed
     }
+}
+
+/// Detects the remote client IP if the current Windows session is an active RDP session.
+/// Prefers the real external TCP peer IP seen by Windows Firewall over WTSClientAddress (which
+/// behind NAT/VPN often reports the client's internal LAN IP).
+pub fn current_rdp_client_ip() -> Option<IpAddr> {
+    let wts_ip = query_wts_client_ip();
+    let is_remote = wts_ip.is_some() || unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 };
+    if !is_remote {
+        return None;
+    }
+    let rdp_port = detect_local_rdp_port();
+    let tcp_peers = active_rdp_tcp_peers(rdp_port);
+    select_best_rdp_peer_ip(&tcp_peers, wts_ip)
 }
 
 /// Returns `true` if `ip` is covered by `lists["allow"]`, `lists["trusted_config"]`, or `lists["central_allow"]`.
@@ -1773,5 +1958,37 @@ mod tests {
         assert!(is_ipc_access_denied("Отказано в доступе. (os error 5)"));
         assert!(is_ipc_access_denied("IPC error: access denied"));
         assert!(!is_ipc_access_denied("The system cannot find the file specified. (os error 2)"));
+    }
+
+    #[test]
+    fn selects_external_tcp_peer_over_internal_wts_ip() {
+        let external: IpAddr = "85.10.20.30".parse().unwrap();
+        let internal_wts: IpAddr = "192.168.50.12".parse().unwrap();
+        let lan_tcp: IpAddr = "10.0.0.5".parse().unwrap();
+        let cgnat: IpAddr = "100.64.1.2".parse().unwrap();
+
+        // Public TCP peer wins over internal WTS IP and private/CGNAT TCP peers
+        assert_eq!(
+            select_best_rdp_peer_ip(&[lan_tcp, cgnat, external], Some(internal_wts)),
+            Some(external)
+        );
+        assert_eq!(
+            select_best_rdp_peer_ip(&[external], Some(internal_wts)),
+            Some(external)
+        );
+
+        // LAN-only RDP: non-loopback TCP peer wins over WTS IP
+        assert_eq!(
+            select_best_rdp_peer_ip(&[lan_tcp], Some(internal_wts)),
+            Some(lan_tcp)
+        );
+
+        // Empty TCP peers: falls back to WTS IP
+        assert_eq!(select_best_rdp_peer_ip(&[], Some(internal_wts)), Some(internal_wts));
+
+        // Loopback TCP peer ignored, falls back to WTS IP
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        assert_eq!(select_best_rdp_peer_ip(&[lo], Some(internal_wts)), Some(internal_wts));
+        assert_eq!(select_best_rdp_peer_ip(&[lo], None), None);
     }
 }

@@ -706,6 +706,7 @@ impl Control {
             .copied()
             .filter(|ip| !trusted.iter().any(|net| net.contains(*ip)))
             .collect();
+        self.sources.set_blocked_ips(&self.desired);
         m.engine.set_trusted(trusted);
         self.sources.sync_exclusions(&mut m.engine)?;
         if let Some(fw) = &mut self.firewall {

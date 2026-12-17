@@ -54,7 +54,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Протокол", 80),
             ("Решение", 135),
             ("До (UTC)", 150),
-            ("Запись", 85),
+            ("№", 85),
         ],
         (Tab::History, true) => &[
             ("IP-адрес", 160),
@@ -63,7 +63,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Протокол", 80),
             ("Решение", 135),
             ("До (местн.)", 150),
-            ("Запись", 85),
+            ("№", 85),
         ],
         (Tab::ServiceLog, false) => &[("Время (UTC)", 155), ("Событие службы / Отладка", 580)],
         (Tab::ServiceLog, true) => &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)],
@@ -360,6 +360,11 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("—");
+                let seq_str = entry["seq"]
+                    .as_u64()
+                    .or_else(|| entry["record"].as_u64())
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into());
                 out.push(vec![
                     entry["ip"].as_str().unwrap_or("—").into(),
                     username.into(),
@@ -367,7 +372,7 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
                     decision.into(),
                     date(&entry["until"], local),
-                    entry["record"].to_string(),
+                    seq_str,
                 ])
             }
         }
@@ -656,7 +661,7 @@ mod tests {
             blocked: json!({"desired":["192.0.2.1","2001:db8::1"]}),
             lists: json!({"deny":{"192.0.2.1":null},"allow":["192.0.2.4"],"trusted_config":["192.0.2.5/32"]}),
             history: json!([
-                {"ip":"2001:db8::1","username":"Administrator","at":0,"protocol":"rdp","decision":"counted","record":1},
+                {"ip":"2001:db8::1","username":"Administrator","at":0,"protocol":"rdp","decision":"counted","seq":42,"record":13716124},
                 {"ip":"192.0.2.9","username":"","at":60,"protocol":"ssh","decision":"counted","record":2},
                 {"ip":"192.0.2.10","at":120,"protocol":"ftp","decision":"counted","record":3}
             ]),
@@ -669,9 +674,11 @@ mod tests {
         assert_eq!(rdp_row[0], "2001:db8::1");
         assert_eq!(rdp_row[1], "Administrator");
         assert_eq!(rdp_row[2], "01.01.1970 00:00:00");
-        assert_eq!(rdp_row[6], "1");
+        assert_eq!(rdp_row[6], "42");
         assert_eq!(rows(Tab::History, &s, "admin").len(), 1);
-        assert_eq!(rows(Tab::History, &s, "ssh")[0][1], "—");
+        let ssh_row = &rows(Tab::History, &s, "ssh")[0];
+        assert_eq!(ssh_row[1], "—");
+        assert_eq!(ssh_row[6], "2");
         assert_eq!(rows(Tab::History, &s, "ftp")[0][1], "—");
     }
 
@@ -818,6 +825,8 @@ mod tests {
         assert_eq!(columns(Tab::History, true)[2].0, "Дата (местн.)");
         assert_eq!(columns(Tab::History, false)[5].0, "До (UTC)");
         assert_eq!(columns(Tab::History, true)[5].0, "До (местн.)");
+        assert_eq!(columns(Tab::History, false)[6].0, "№");
+        assert_eq!(columns(Tab::History, true)[6].0, "№");
         assert_eq!(columns(Tab::ServiceLog, false)[0].0, "Время (UTC)");
         assert_eq!(columns(Tab::ServiceLog, true)[0].0, "Время (местн.)");
     }

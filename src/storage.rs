@@ -282,7 +282,7 @@ impl Store {
         decision: Option<&str>,
     ) -> Result<Vec<Value>> {
         let mut stmt = self.0.prepare(
-            "SELECT record, at, ip, protocol, decision, until_at, username
+            "SELECT seq, record, at, ip, protocol, decision, until_at, username
              FROM failures
              WHERE (?1 IS NULL OR protocol = ?1)
                AND (?2 IS NULL OR decision = ?2)
@@ -291,13 +291,14 @@ impl Store {
         )?;
         let rows = stmt.query_map(params![protocol, decision, limit, offset], |r| {
             Ok(json!({
-                "record": r.get::<_, u64>(0)?,
-                "at": r.get::<_, u64>(1)?,
-                "ip": r.get::<_, String>(2)?,
-                "protocol": r.get::<_, String>(3)?,
-                "decision": r.get::<_, String>(4)?,
-                "until": r.get::<_, Option<u64>>(5)?,
-                "username": r.get::<_, Option<String>>(6)?,
+                "seq": r.get::<_, u64>(0)?,
+                "record": r.get::<_, u64>(1)?,
+                "at": r.get::<_, u64>(2)?,
+                "ip": r.get::<_, String>(3)?,
+                "protocol": r.get::<_, String>(4)?,
+                "decision": r.get::<_, String>(5)?,
+                "until": r.get::<_, Option<u64>>(6)?,
+                "username": r.get::<_, Option<String>>(7)?,
             }))
         })?;
         rows.collect()
@@ -792,17 +793,21 @@ mod tests {
         // Unfiltered pagination (newest first: seq 4, 3, 2, 1)
         let page1 = db.query_history(2, 0, None, None)?;
         assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0]["seq"], 4);
         assert_eq!(page1[0]["record"], 11);
         assert_eq!(page1[0]["protocol"], "openssh");
         assert_eq!(page1[0]["decision"], "already_blocked");
         assert!(page1[0]["until"].is_null());
+        assert_eq!(page1[1]["seq"], 3);
         assert_eq!(page1[1]["record"], 10);
 
         let page2 = db.query_history(2, 2, None, None)?;
         assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0]["seq"], 2);
         assert_eq!(page2[0]["record"], 2);
         assert_eq!(page2[0]["decision"], "would_block");
         assert_eq!(page2[0]["until"], 3701);
+        assert_eq!(page2[1]["seq"], 1);
         assert_eq!(page2[1]["record"], 1);
 
         // Filter by protocol

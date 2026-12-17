@@ -2,6 +2,7 @@ use super::{
     central_dlg::{self, CentralAction},
     client::{Client, DEFAULT_HISTORY_LIMIT, Snapshot},
     dpi,
+    duration,
     general_dlg::{self, Prefs},
     request::Request,
     service_dlg,
@@ -86,12 +87,13 @@ const TRAY_OPEN: u32 = 401;
 const TRAY_SYNC: u32 = 402;
 const TRAY_EXIT: u32 = 403;
 
-const DURATION_PRESETS: [(&str, Option<&str>); 6] = [
-    ("15 минут (900 с)", Some("900")),
-    ("1 час (3600 с)", Some("3600")),
-    ("24 часа (86400 с)", Some("86400")),
-    ("7 дней (604800 с)", Some("604800")),
-    ("30 дней (2592000 с)", Some("2592000")),
+const DURATION_PRESETS: [(&str, Option<&str>); 7] = [
+    ("15 минут", Some("15м")),
+    ("1 час", Some("1ч")),
+    ("24 часа", Some("1д")),
+    ("7 дней", Some("7д")),
+    ("1 месяц", Some("1мес")),
+    ("1 год", Some("1г")),
     ("Бессрочно (очистить)", None),
 ];
 
@@ -769,7 +771,7 @@ impl App {
             for (id, msg) in [
                 (30, "Поиск в таблице (Ctrl+F)"),
                 (31, "IP-адрес или сеть CIDR"),
-                (32, "Сек. (пусто=вечно)"),
+                (32, "Срок (1ч, 7д, 1г)"),
             ] {
                 SendMessageW(
                     app.child(id),
@@ -1388,10 +1390,10 @@ impl App {
         }
         let duration = read(self.child(32));
         let seconds = if add && !allow && !duration.trim().is_empty() {
-            let t = duration.trim().parse::<u64>()?;
+            let t = duration::parse_human_duration(&duration).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
-                (1..=315360000).contains(&t),
-                "Допустимо от 1 до 315360000 секунд"
+                (1..=315_360_000).contains(&t),
+                "Допустимый срок блокировки: от 1с до 10г (315360000 с)."
             );
             Some(t)
         } else {

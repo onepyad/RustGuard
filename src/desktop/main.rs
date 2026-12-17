@@ -3,6 +3,7 @@
 mod central_dlg;
 mod client;
 mod dpi;
+mod duration;
 mod general_dlg;
 #[allow(dead_code, unused_imports)]
 #[path = "../ipc.rs"]

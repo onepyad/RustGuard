@@ -141,6 +141,10 @@ impl Sources {
         self.traffic.set_debug(enabled);
     }
 
+    pub fn set_blocked_ips(&self, ips: &BTreeSet<IpAddr>) {
+        self.traffic.set_blocked_ips(ips);
+    }
+
     fn sync_traffic_errors(&mut self) {
         let err = self.traffic.capture_error().map(str::to_owned);
         for (&p, setting) in &self.config.modules {

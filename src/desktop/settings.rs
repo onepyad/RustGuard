@@ -1,4 +1,4 @@
-use super::{client, dpi, sidebar::LABELS};
+use super::{client, dpi, duration, sidebar::LABELS};
 use crate::request::Request;
 use serde_json::Value;
 use std::{
@@ -386,15 +386,8 @@ impl Form {
             .ok()
             .filter(|n| *n > 0)
             .ok_or("Укажите положительный порог.")?;
-        let seconds = |v: &str| {
-            v.trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|n| *n > 0)
-                .ok_or("Укажите положительное число секунд.")
-        };
-        let window = seconds(&self.window)?;
-        let duration = seconds(&self.duration)?;
+        let window = duration::parse_human_duration(&self.window)?;
+        let duration = duration::parse_human_duration(&self.duration)?;
         window
             .checked_add(duration)
             .ok_or("Слишком большой интервал.")?;
@@ -722,32 +715,42 @@ fn init(h: HWND, c: &Context<'_>) {
             m["enabled"].as_bool().unwrap_or(false) as usize,
             0,
         );
-        let summary_h = if c.index == 0 { 30 } else { 16 };
+        let summary_h = if c.index == 0 { 36 } else { 18 };
         label(0, &telemetry_summary(c.index, m), 18, 28, 604, summary_h);
 
-        let mut cur_y = 28 + summary_h + 4;
+        let mut cur_y = 28 + summary_h + 8;
 
         // Threshold / Window / Duration / Server Type
-        for (i, (caption, key, default)) in [
-            ("Порог ошибок", "threshold", 3),
-            ("Окно, с", "window", 300),
-            ("Блокировка, с", "duration", 3600),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let x = 18 + i as i32 * 148;
-            label(0, caption, x, cur_y, 136, 16);
-            edit(
-                ID_THRESHOLD + i as i32,
-                &m[*key].as_u64().unwrap_or(*default).to_string(),
-                x,
-                cur_y + 17,
-                136,
-                22,
-                (ES_NUMBER | ES_AUTOHSCROLL) as u32,
-            );
-        }
+        label(0, "Порог ошибок", 18, cur_y, 144, 16);
+        edit(
+            ID_THRESHOLD,
+            &m["threshold"].as_u64().unwrap_or(3).to_string(),
+            18,
+            cur_y + 17,
+            136,
+            22,
+            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        );
+        label(0, "Окно (напр. 5м)", 166, cur_y, 144, 16);
+        edit(
+            ID_WINDOW,
+            &duration::format_human_duration(m["window"].as_u64().unwrap_or(300)),
+            166,
+            cur_y + 17,
+            136,
+            22,
+            ES_AUTOHSCROLL as u32,
+        );
+        label(0, "Блокировка (1ч, 1д, 1г)", 314, cur_y, 144, 16);
+        edit(
+            ID_DURATION,
+            &duration::format_human_duration(m["duration"].as_u64().unwrap_or(3600)),
+            314,
+            cur_y + 17,
+            136,
+            22,
+            ES_AUTOHSCROLL as u32,
+        );
 
         label(0, "Тип сервера", 462, cur_y, 160, 16);
         let combo = create(
@@ -873,13 +876,13 @@ fn init(h: HWND, c: &Context<'_>) {
 
             inner_y = method_y + 40;
             let ports_caption = if is_rdp {
-                "Порты RDP (пусто — автоопределение, напр. 3389, 3390):"
+                "Порты RDP (пусто = авто, напр. 3389, 3390):"
             } else if c.index == 8 {
                 "Порты SIP (напр. 5060, 5070):"
             } else {
                 "Порты трафика (через запятую):"
             };
-            label(0, ports_caption, 30, inner_y + 2, 370, 18);
+            label(0, ports_caption, 30, inner_y + 2, 380, 18);
             let ports_text = m["ports"]
                 .as_array()
                 .map(|arr| {
@@ -893,9 +896,9 @@ fn init(h: HWND, c: &Context<'_>) {
             edit(
                 ID_PORTS,
                 &ports_text,
-                406,
+                416,
                 inner_y,
-                204,
+                194,
                 22,
                 WS_GROUP | ES_AUTOHSCROLL as u32,
             );
@@ -921,7 +924,7 @@ fn init(h: HWND, c: &Context<'_>) {
         label(
             0,
             if c.index == 0 {
-                "Оставьте пустым для журнала Windows (Security 4625 + RdpCoreTS 140) или выберите файл/папку."
+                "Пусто = Windows Event Log (Security 4625 + RdpCoreTS 140), либо файл/папка."
             } else if events(c.index) {
                 "Оставьте пустым для журнала событий Windows или выберите файл/папку."
             } else {
@@ -1465,8 +1468,8 @@ mod tests {
                 );
                 assert!(!h.is_null());
                 assert_eq!(text(h, 11), "19");
-                assert_eq!(text(h, 12), "47");
-                assert_eq!(text(h, 13), "570");
+                assert_eq!(text(h, 12), "47с");
+                assert_eq!(text(h, 13), "570с");
                 assert_eq!(text(h, 14), "sample.log");
                 assert_eq!(SendDlgItemMessageW(h, 10, BM_GETCHECK, 0, 0), 1);
                 assert!(!GetDlgItem(h, 17).is_null());
@@ -1775,10 +1778,43 @@ mod tests {
             let dpi_val = dpi::window_dpi(h) as i32;
             let logical_h = (client_rect.bottom * 96 + dpi_val / 2) / dpi_val;
             assert!(
-                logical_h <= 600,
-                "settings dialog client height should be compact (<=600px at 96 DPI), got {logical_h}"
+                logical_h <= 610,
+                "settings dialog client height should be compact (<=610px at 96 DPI), got {logical_h}"
             );
             DestroyWindow(h);
         }
+    }
+
+    #[test]
+    fn validates_human_durations_in_form() {
+        let mut f = form(0);
+        f.window = "5м".into();
+        f.duration = "1мес".into();
+        match f.validate().expect("human durations should validate") {
+            Request::Configure {
+                window, duration, ..
+            } => {
+                assert_eq!(window, 300);
+                assert_eq!(duration, 2_592_000);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let mut f2 = form(0);
+        f2.window = "47с".into();
+        f2.duration = "1г".into();
+        match f2.validate().expect("year duration should validate") {
+            Request::Configure {
+                window, duration, ..
+            } => {
+                assert_eq!(window, 47);
+                assert_eq!(duration, 31_536_000);
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+
+        let mut bad = form(0);
+        bad.duration = "0ч".into();
+        assert!(bad.validate().is_err());
     }
 }
