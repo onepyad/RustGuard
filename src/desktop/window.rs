@@ -773,7 +773,11 @@ impl App {
                 );
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
                 if combo {
-                    duration::populate_unit_combo(control, duration::DurationUnit::Hours);
+                    duration::populate_unit_combo(
+                        control,
+                        &duration::BAN_UNITS,
+                        duration::DurationUnit::Hours,
+                    );
                 }
             }
             for (id, msg) in [
@@ -1373,7 +1377,11 @@ impl App {
         let duration_num = read(self.child(32));
         let seconds = if add && !allow && !duration_num.trim().is_empty() {
             let unit = unsafe {
-                duration::selected_unit_from_combo(self.child(36), duration::DurationUnit::Hours)
+                duration::selected_unit_from_combo(
+                    self.child(36),
+                    &duration::BAN_UNITS,
+                    duration::DurationUnit::Hours,
+                )
             };
             let t = duration::combine_duration(&duration_num, unit).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(

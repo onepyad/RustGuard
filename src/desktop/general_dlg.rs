@@ -450,7 +450,8 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             0,
         );
-        let (ret_val, ret_unit) = duration::split_duration(c.initial_retention);
+        let (ret_val, ret_unit) =
+            duration::split_duration_in(c.initial_retention, &duration::BAN_UNITS);
         let ret_edit = control(
             ID_RETENTION,
             w!("EDIT"),
@@ -473,7 +474,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
-        duration::populate_unit_combo(ret_combo, ret_unit);
+        duration::populate_unit_combo(ret_combo, &duration::BAN_UNITS, ret_unit);
         EnableWindow(poll_edit, connected as i32);
         EnableWindow(ret_edit, connected as i32);
         EnableWindow(ret_combo, connected as i32);
@@ -482,7 +483,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             w!("STATIC"),
             if connected {
-                "Введите число и выберите единицу измерения (сек, мин, час, день, мес, год)."
+                "Введите число и выберите единицу измерения (час, мес, год)."
             } else {
                 "Параметры службы доступны при подключении к GuardObserver."
             },
@@ -684,7 +685,8 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 let service_req = if c.snap.is_some() {
                     let ret_unit = duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_RETENTION_UNIT),
-                        duration::DurationUnit::Days,
+                        &duration::BAN_UNITS,
+                        duration::DurationUnit::Hours,
                     );
                     let (poll_secs, retention_secs) = match validate_general_fields(
                         &read_dlg_text(h, ID_POLL),
@@ -819,14 +821,14 @@ mod tests {
         use duration::DurationUnit;
         assert_eq!(validate_general_fields("1", "3900", DurationUnit::Seconds), Ok((1, 3900)));
         assert_eq!(validate_general_fields("60", "86400", DurationUnit::Seconds), Ok((60, 86400)));
-        assert_eq!(validate_general_fields("5", "7", DurationUnit::Days), Ok((5, 604_800)));
+        assert_eq!(validate_general_fields("5", "24", DurationUnit::Hours), Ok((5, 86_400)));
         assert_eq!(validate_general_fields("5", "1", DurationUnit::Months), Ok((5, 2_592_000)));
         assert_eq!(validate_general_fields("5", "1", DurationUnit::Years), Ok((5, 31_536_000)));
         assert!(validate_general_fields("0", "86400", DurationUnit::Seconds).is_err());
         assert!(validate_general_fields("61", "86400", DurationUnit::Seconds).is_err());
         assert!(validate_general_fields("abc", "86400", DurationUnit::Seconds).is_err());
-        assert!(validate_general_fields("5", "0", DurationUnit::Days).is_err());
-        assert!(validate_general_fields("5", "bad", DurationUnit::Days).is_err());
+        assert!(validate_general_fields("5", "0", DurationUnit::Hours).is_err());
+        assert!(validate_general_fields("5", "bad", DurationUnit::Hours).is_err());
     }
 
     #[test]
@@ -893,13 +895,14 @@ mod tests {
             );
             assert!(!h.is_null());
             assert_eq!(read_dlg_text(h, ID_POLL), "7");
-            assert_eq!(read_dlg_text(h, ID_RETENTION), "2");
+            assert_eq!(read_dlg_text(h, ID_RETENTION), "48");
             assert_eq!(
                 duration::selected_unit_from_combo(
                     GetDlgItem(h, ID_RETENTION_UNIT),
-                    duration::DurationUnit::Seconds
+                    &duration::BAN_UNITS,
+                    duration::DurationUnit::Months
                 ),
-                duration::DurationUnit::Days
+                duration::DurationUnit::Hours
             );
             assert_eq!(SendDlgItemMessageW(h, ID_CHK_MINIMIZE, BM_GETCHECK, 0, 0), 1);
             assert_eq!(

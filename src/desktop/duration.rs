@@ -14,21 +14,23 @@ const SECS_YEAR: u64 = 31_536_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DurationUnit {
-    Seconds = 0,
-    Minutes = 1,
-    Hours = 2,
-    Days = 3,
-    Months = 4,
-    Years = 5,
+    Seconds,
+    Minutes,
+    Hours,
+    Months,
+    Years,
 }
 
-pub const ALL_UNITS: [DurationUnit; 6] = [
+pub const BAN_UNITS: [DurationUnit; 3] = [
+    DurationUnit::Hours,
+    DurationUnit::Months,
+    DurationUnit::Years,
+];
+
+pub const SHORT_UNITS: [DurationUnit; 3] = [
     DurationUnit::Seconds,
     DurationUnit::Minutes,
     DurationUnit::Hours,
-    DurationUnit::Days,
-    DurationUnit::Months,
-    DurationUnit::Years,
 ];
 
 impl DurationUnit {
@@ -37,7 +39,6 @@ impl DurationUnit {
             Self::Seconds => "сек",
             Self::Minutes => "мин",
             Self::Hours => "час",
-            Self::Days => "день",
             Self::Months => "мес",
             Self::Years => "год",
         }
@@ -48,35 +49,26 @@ impl DurationUnit {
             Self::Seconds => 1,
             Self::Minutes => SECS_MINUTE,
             Self::Hours => SECS_HOUR,
-            Self::Days => SECS_DAY,
             Self::Months => SECS_MONTH,
             Self::Years => SECS_YEAR,
         }
     }
-
-    pub fn from_index(idx: usize) -> Option<Self> {
-        ALL_UNITS.get(idx).copied()
-    }
 }
 
-/// Splits a duration in seconds into `(value, unit)` using the largest exact unit.
-pub fn split_duration(secs: u64) -> (u64, DurationUnit) {
+/// Splits a duration in seconds into `(value, unit)` choosing from `units` (ordered ascending).
+pub fn split_duration_in(secs: u64, units: &[DurationUnit]) -> (u64, DurationUnit) {
+    let fallback = units.first().copied().unwrap_or(DurationUnit::Hours);
     if secs == 0 {
-        return (0, DurationUnit::Seconds);
+        return (1, fallback);
     }
-    if secs.is_multiple_of(SECS_YEAR) {
-        (secs / SECS_YEAR, DurationUnit::Years)
-    } else if secs.is_multiple_of(SECS_MONTH) {
-        (secs / SECS_MONTH, DurationUnit::Months)
-    } else if secs.is_multiple_of(SECS_DAY) {
-        (secs / SECS_DAY, DurationUnit::Days)
-    } else if secs.is_multiple_of(SECS_HOUR) {
-        (secs / SECS_HOUR, DurationUnit::Hours)
-    } else if secs.is_multiple_of(SECS_MINUTE) {
-        (secs / SECS_MINUTE, DurationUnit::Minutes)
-    } else {
-        (secs, DurationUnit::Seconds)
+    for &unit in units.iter().rev() {
+        let m = unit.multiplier();
+        if secs.is_multiple_of(m) {
+            return (secs / m, unit);
+        }
     }
+    let m = fallback.multiplier();
+    (secs.div_ceil(m).max(1), fallback)
 }
 
 /// Combines a numeric text input and a selected `DurationUnit` into seconds.
@@ -95,24 +87,32 @@ pub fn combine_duration(raw_number: &str, unit: DurationUnit) -> Result<u64, Str
         .ok_or_else(|| "Слишком большой интервал.".to_owned())
 }
 
-/// Populates a Win32 ComboBox with all `DurationUnit` labels and selects `selected`.
-pub unsafe fn populate_unit_combo(combo: HWND, selected: DurationUnit) {
-    for unit in ALL_UNITS {
+/// Populates a Win32 ComboBox with `units` and selects `selected`.
+pub unsafe fn populate_unit_combo(combo: HWND, units: &[DurationUnit], selected: DurationUnit) {
+    let mut sel_idx = 0usize;
+    for (idx, &unit) in units.iter().enumerate() {
         let label_w: Vec<u16> = unit.label().encode_utf16().chain([0]).collect();
         unsafe {
             SendMessageW(combo, CB_ADDSTRING, 0, label_w.as_ptr() as isize);
         }
+        if unit == selected {
+            sel_idx = idx;
+        }
     }
     unsafe {
-        SendMessageW(combo, CB_SETCURSEL, selected as usize, 0);
+        SendMessageW(combo, CB_SETCURSEL, sel_idx, 0);
     }
 }
 
-/// Reads the selected `DurationUnit` from a Win32 ComboBox (falls back to `default`).
-pub unsafe fn selected_unit_from_combo(combo: HWND, default: DurationUnit) -> DurationUnit {
+/// Reads the selected `DurationUnit` from a Win32 ComboBox populated with `units`.
+pub unsafe fn selected_unit_from_combo(
+    combo: HWND,
+    units: &[DurationUnit],
+    default: DurationUnit,
+) -> DurationUnit {
     let sel = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
     if sel >= 0 {
-        DurationUnit::from_index(sel as usize).unwrap_or(default)
+        units.get(sel as usize).copied().unwrap_or(default)
     } else {
         default
     }
@@ -234,17 +234,19 @@ mod tests {
 
     #[test]
     fn splits_and_combines_duration_with_units() {
-        assert_eq!(split_duration(31_536_000), (1, DurationUnit::Years));
-        assert_eq!(split_duration(2_592_000), (1, DurationUnit::Months));
-        assert_eq!(split_duration(604_800), (7, DurationUnit::Days));
-        assert_eq!(split_duration(86_400), (1, DurationUnit::Days));
-        assert_eq!(split_duration(3_600), (1, DurationUnit::Hours));
-        assert_eq!(split_duration(300), (5, DurationUnit::Minutes));
-        assert_eq!(split_duration(45), (45, DurationUnit::Seconds));
+        assert_eq!(split_duration_in(31_536_000, &BAN_UNITS), (1, DurationUnit::Years));
+        assert_eq!(split_duration_in(2_592_000, &BAN_UNITS), (1, DurationUnit::Months));
+        assert_eq!(split_duration_in(604_800, &BAN_UNITS), (168, DurationUnit::Hours));
+        assert_eq!(split_duration_in(86_400, &BAN_UNITS), (24, DurationUnit::Hours));
+        assert_eq!(split_duration_in(3_600, &BAN_UNITS), (1, DurationUnit::Hours));
+        assert_eq!(split_duration_in(570, &BAN_UNITS), (1, DurationUnit::Hours));
+
+        assert_eq!(split_duration_in(3_600, &SHORT_UNITS), (1, DurationUnit::Hours));
+        assert_eq!(split_duration_in(300, &SHORT_UNITS), (5, DurationUnit::Minutes));
+        assert_eq!(split_duration_in(45, &SHORT_UNITS), (45, DurationUnit::Seconds));
 
         assert_eq!(combine_duration("15", DurationUnit::Minutes), Ok(900));
         assert_eq!(combine_duration("2", DurationUnit::Hours), Ok(7_200));
-        assert_eq!(combine_duration("7", DurationUnit::Days), Ok(604_800));
         assert_eq!(combine_duration("1", DurationUnit::Months), Ok(2_592_000));
         assert_eq!(combine_duration("1", DurationUnit::Years), Ok(31_536_000));
         assert_eq!(combine_duration("30", DurationUnit::Seconds), Ok(30));

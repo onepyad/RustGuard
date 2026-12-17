@@ -725,8 +725,10 @@ fn init(h: HWND, c: &Context<'_>) {
         let mut cur_y = 28 + summary_h + 8;
 
         // Threshold / Window / Duration / Server Type
-        let (win_val, win_unit) = duration::split_duration(m["window"].as_u64().unwrap_or(300));
-        let (dur_val, dur_unit) = duration::split_duration(m["duration"].as_u64().unwrap_or(3600));
+        let (win_val, win_unit) =
+            duration::split_duration_in(m["window"].as_u64().unwrap_or(300), &duration::SHORT_UNITS);
+        let (dur_val, dur_unit) =
+            duration::split_duration_in(m["duration"].as_u64().unwrap_or(3600), &duration::BAN_UNITS);
 
         label(0, "Порог", 18, cur_y, 74, 16);
         edit(
@@ -759,7 +761,7 @@ fn init(h: HWND, c: &Context<'_>) {
             160,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
-        duration::populate_unit_combo(win_combo, win_unit);
+        duration::populate_unit_combo(win_combo, &duration::SHORT_UNITS, win_unit);
 
         label(0, "Блокировка", 266, cur_y, 150, 16);
         edit(
@@ -782,7 +784,7 @@ fn init(h: HWND, c: &Context<'_>) {
             160,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
-        duration::populate_unit_combo(dur_combo, dur_unit);
+        duration::populate_unit_combo(dur_combo, &duration::BAN_UNITS, dur_unit);
 
         label(0, "Тип сервера", 428, cur_y, 194, 16);
         let combo = create(
@@ -1230,11 +1232,13 @@ fn collect_form(h: HWND, c: &Context<'_>) -> Form {
             window: text(h, ID_WINDOW),
             window_unit: duration::selected_unit_from_combo(
                 GetDlgItem(h, ID_WINDOW_UNIT),
+                &duration::SHORT_UNITS,
                 duration::DurationUnit::Minutes,
             ),
             duration: text(h, ID_DURATION),
             duration_unit: duration::selected_unit_from_combo(
                 GetDlgItem(h, ID_DURATION_UNIT),
+                &duration::BAN_UNITS,
                 duration::DurationUnit::Hours,
             ),
             path: text(h, ID_PATH),
@@ -1514,17 +1518,19 @@ mod tests {
                 assert_eq!(
                     duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_WINDOW_UNIT),
+                        &duration::SHORT_UNITS,
                         duration::DurationUnit::Minutes
                     ),
                     duration::DurationUnit::Seconds
                 );
-                assert_eq!(text(h, 13), "570");
+                assert_eq!(text(h, 13), "1");
                 assert_eq!(
                     duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_DURATION_UNIT),
+                        &duration::BAN_UNITS,
                         duration::DurationUnit::Hours
                     ),
-                    duration::DurationUnit::Seconds
+                    duration::DurationUnit::Hours
                 );
                 assert_eq!(text(h, 14), "sample.log");
                 assert_eq!(SendDlgItemMessageW(h, 10, BM_GETCHECK, 0, 0), 1);

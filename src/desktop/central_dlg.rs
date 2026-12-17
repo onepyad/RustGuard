@@ -343,7 +343,8 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             wide("По умолчанию имя компьютера").as_ptr() as isize,
         );
-        let (sync_val, sync_unit) = duration::split_duration(sync_secs);
+        let (sync_val, sync_unit) =
+            duration::split_duration_in(sync_secs, &duration::SHORT_UNITS);
         control(
             ID_SYNC_SECS,
             w!("EDIT"),
@@ -366,7 +367,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
-        duration::populate_unit_combo(sync_combo, sync_unit);
+        duration::populate_unit_combo(sync_combo, &duration::SHORT_UNITS, sync_unit);
 
         control(
             0,
@@ -527,6 +528,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     sync_secs: read_dlg_text(h, ID_SYNC_SECS),
                     sync_unit: duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_SYNC_UNIT),
+                        &duration::SHORT_UNITS,
                         duration::DurationUnit::Seconds,
                     ),
                     pull_settings: SendDlgItemMessageW(h, ID_PULL_SETTINGS, BM_GETCHECK, 0, 0) == 1,
@@ -779,6 +781,7 @@ mod tests {
             assert_eq!(
                 duration::selected_unit_from_combo(
                     GetDlgItem(h, ID_SYNC_UNIT),
+                    &duration::SHORT_UNITS,
                     duration::DurationUnit::Minutes
                 ),
                 duration::DurationUnit::Seconds
