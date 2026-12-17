@@ -855,24 +855,32 @@ fn detect_direct_public_interface_ip() -> Option<IpAddr> {
     let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("1.1.1.1:80").ok()?;
     let ip = guard_core::normalize(sock.local_addr().ok()?.ip());
-    if is_non_public_ip(ip) { None } else { Some(ip) }
+    let is_cgnat = matches!(ip, IpAddr::V4(v4) if {
+        let o = v4.octets();
+        o[0] == 100 && (64..=127).contains(&o[1])
+    });
+    if is_non_public_ip(ip) || is_cgnat {
+        None
+    } else {
+        Some(ip)
+    }
 }
 
 /// Detects the server's own public (external) IP address.
 ///
 /// First checks whether the default outbound network interface already holds a public IP
-/// (instant, zero network traffic); if the host is behind NAT, queries lightweight HTTPS
-/// echo endpoints (`api.ipify.org`, `ifconfig.me/ip`, `icanhazip.com`) via native WinHTTP
-/// (TLS 1.2+, Windows 7–11 compatible).
+/// (instant, zero network traffic); if the host is behind NAT, queries direct HTTPS
+/// echo endpoints (`ifconfig.me/ip`, `checkip.amazonaws.com`, fallback `api.ipify.org`)
+/// via native WinHTTP with `NO_PROXY` (TLS 1.2+, Windows 7–11 compatible).
 #[cfg(windows)]
 pub fn detect_public_ip() -> Option<IpAddr> {
     if let Some(ip) = detect_direct_public_interface_ip() {
         return Some(ip);
     }
     for (host, path) in [
-        ("api.ipify.org", "/"),
         ("ifconfig.me", "/ip"),
-        ("icanhazip.com", "/"),
+        ("checkip.amazonaws.com", "/"),
+        ("api.ipify.org", "/"),
     ] {
         if let Some(body) = winhttp_get_small_https(host, path)
             && let Some(ip) = parse_public_ip_response(&body)
@@ -896,7 +904,7 @@ fn winhttp_get_small_https(host_str: &str, path_str: &str) -> Option<String> {
         ptr::{null, null_mut},
     };
     use windows_sys::Win32::Networking::WinHttp::{
-        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
+        INTERNET_DEFAULT_HTTPS_PORT, WINHTTP_ACCESS_TYPE_NO_PROXY, WINHTTP_FLAG_SECURE,
         WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2, WINHTTP_OPTION_SECURE_PROTOCOLS,
         WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle, WinHttpConnect,
         WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
@@ -929,7 +937,7 @@ fn winhttp_get_small_https(host_str: &str, path_str: &str) -> Option<String> {
     let session = Handle(unsafe {
         WinHttpOpen(
             user_agent.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+            WINHTTP_ACCESS_TYPE_NO_PROXY,
             null(),
             null(),
             0,
