@@ -1,0 +1,1317 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RustGuard — Центр управления</title>
+<style>
+:root {
+  --bg: #0b1120;
+  --surface: #111827;
+  --card: #162032;
+  --card-hover: #1c2940;
+  --border: #253248;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --accent-hover: #0ea5e9;
+  --green: #10b981;
+  --green-bg: rgba(16, 185, 129, 0.14);
+  --red: #ef4444;
+  --red-bg: rgba(239, 68, 68, 0.14);
+  --amber: #f59e0b;
+  --amber-bg: rgba(245, 158, 11, 0.14);
+  --blue-bg: rgba(56, 189, 248, 0.14);
+  --radius: 10px;
+  --mono: ui-monospace, 'Cascadia Code', 'SFMono-Regular', Menlo, Consolas, monospace;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: var(--bg); color: var(--text);
+  font-family: system-ui, -apple-system, 'Segoe UI', Roboto, Ubuntu, sans-serif;
+  font-size: 14px; line-height: 1.45;
+}
+button, input, select, textarea { font-family: inherit; font-size: 13px; }
+a { color: var(--accent); text-decoration: none; }
+.hidden { display: none !important; }
+.mono { font-family: var(--mono); }
+.muted { color: var(--muted); }
+.small { font-size: 12px; }
+
+/* Login */
+.login-wrap {
+  min-height: 100vh; display: flex; align-items: center; justify-content: center;
+  padding: 20px;
+  background: radial-gradient(circle at 50% 0%, #172554 0%, var(--bg) 60%);
+}
+.login-card {
+  width: 100%; max-width: 380px; background: var(--surface);
+  border: 1px solid var(--border); border-radius: 14px; padding: 32px 28px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.55);
+}
+.login-logo { display: flex; align-items: center; gap: 12px; margin-bottom: 22px; }
+.login-logo svg { width: 34px; height: 34px; color: var(--accent); flex-shrink: 0; }
+.login-logo h1 { margin: 0; font-size: 20px; letter-spacing: -0.02em; }
+.login-logo p { margin: 2px 0 0; font-size: 12px; color: var(--muted); }
+
+/* App shell */
+.app { display: flex; min-height: 100vh; }
+.sidebar {
+  width: 240px; flex-shrink: 0; background: var(--surface);
+  border-right: 1px solid var(--border); display: flex; flex-direction: column;
+  padding: 18px 12px;
+}
+.brand {
+  display: flex; align-items: center; gap: 10px; padding: 4px 10px 18px;
+  border-bottom: 1px solid var(--border); margin-bottom: 14px;
+}
+.brand svg { width: 26px; height: 26px; color: var(--accent); flex-shrink: 0; }
+.brand-title { font-weight: 700; font-size: 16px; letter-spacing: -0.01em; }
+.brand-sub { font-size: 11px; color: var(--muted); }
+.nav { display: flex; flex-direction: column; gap: 4px; flex: 1; }
+.nav-btn {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  background: transparent; border: 1px solid transparent; color: var(--muted);
+  padding: 10px 12px; border-radius: 8px; cursor: pointer; text-align: left;
+  font-size: 14px; font-weight: 500; transition: 0.15s;
+}
+.nav-btn:hover { background: var(--card); color: var(--text); }
+.nav-btn.active {
+  background: var(--blue-bg); color: var(--accent);
+  border-color: rgba(56, 189, 248, 0.25);
+}
+.sidebar-foot {
+  border-top: 1px solid var(--border); padding-top: 14px; margin-top: 14px;
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.user-badge { font-size: 13px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; }
+
+.main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.topbar {
+  height: 58px; background: var(--surface); border-bottom: 1px solid var(--border);
+  padding: 0 24px; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.topbar h2 { margin: 0; font-size: 17px; font-weight: 600; }
+.topbar-actions { display: flex; align-items: center; gap: 10px; }
+.content { padding: 22px 24px; max-width: 1440px; width: 100%; }
+
+/* Cards & Grid */
+.kpi-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px; margin-bottom: 20px;
+}
+.kpi {
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px;
+}
+.kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+.kpi-val { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
+.kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; }
+@media (max-width: 1024px) {
+  .grid-2 { grid-template-columns: 1fr; }
+  .sidebar { width: 200px; }
+}
+@media (max-width: 760px) {
+  .app { flex-direction: column; }
+  .sidebar { width: 100%; border-right: none; border-bottom: 1px solid var(--border); }
+  .nav { flex-direction: row; flex-wrap: wrap; }
+  .nav-btn { width: auto; }
+}
+.panel {
+  background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+  overflow: hidden; margin-bottom: 18px;
+}
+.panel-head {
+  padding: 14px 18px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+}
+.panel-head h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.panel-body { padding: 16px 18px; }
+
+/* Tables */
+.table-wrap { overflow-x: auto; }
+table { width: 100%; border-collapse: collapse; }
+th, td {
+  padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+th {
+  font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em;
+  color: var(--muted); background: rgba(15, 23, 42, 0.5); font-weight: 600;
+}
+tr:last-child td { border-bottom: none; }
+tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
+
+/* Inputs & Buttons */
+.field { margin-bottom: 14px; }
+.field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 500; }
+input[type="text"], input[type="password"], input[type="number"], select, textarea {
+  width: 100%; background: var(--bg); color: var(--text);
+  border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
+  outline: none; transition: border-color 0.15s;
+}
+input:focus, select:focus, textarea:focus { border-color: var(--accent); }
+.inline-form { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.inline-form .field { margin-bottom: 0; flex: 1 1 150px; }
+
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 14px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--card-hover); color: var(--text); cursor: pointer;
+  font-weight: 500; transition: 0.15s; white-space: nowrap;
+}
+.btn:hover { border-color: #3b4f70; background: #23334f; }
+.btn-primary { background: var(--accent); color: #082f49; border-color: var(--accent); font-weight: 600; }
+.btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+.btn-danger { background: var(--red-bg); color: #fca5a5; border-color: rgba(239, 68, 68, 0.35); }
+.btn-danger:hover { background: rgba(239, 68, 68, 0.25); }
+.btn-sm { padding: 5px 9px; font-size: 12px; }
+.btn-ghost { background: transparent; border-color: transparent; color: var(--muted); }
+.btn-ghost:hover { background: var(--card); color: var(--text); }
+
+/* Badges */
+.badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600;
+}
+.badge-green { background: var(--green-bg); color: #34d399; }
+.badge-red { background: var(--red-bg); color: #f87171; }
+.badge-amber { background: var(--amber-bg); color: #fbbf24; }
+.badge-blue { background: var(--blue-bg); color: #7dd3fc; }
+.badge-gray { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; }
+.dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+.dot-on { background: var(--green); box-shadow: 0 0 8px var(--green); }
+.dot-off { background: #64748b; }
+
+/* Tabs */
+.tabs { display: flex; gap: 6px; margin-bottom: 14px; }
+.tab-btn {
+  padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); color: var(--muted); cursor: pointer; font-weight: 600;
+}
+.tab-btn.active { background: var(--blue-bg); color: var(--accent); border-color: rgba(56, 189, 248, 0.35); }
+
+/* Code / Command box */
+.code-box {
+  background: #070b14; border: 1px solid var(--border); border-radius: 8px;
+  padding: 10px 12px; font-family: var(--mono); font-size: 12px;
+  word-break: break-all; color: #bae6fd; margin: 6px 0 12px;
+}
+.code-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+
+/* Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; background: rgba(2, 6, 23, 0.78);
+  display: flex; align-items: center; justify-content: center;
+  padding: 20px; z-index: 100;
+}
+.modal {
+  width: 100%; max-width: 640px; max-height: 90vh; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 24px 64px rgba(0, 0, 0, 0.7);
+}
+.modal-head {
+  padding: 16px 20px; border-bottom: 1px solid var(--border);
+  display: flex; align-items: center; justify-content: space-between;
+}
+.modal-head h3 { margin: 0; font-size: 16px; }
+.modal-body { padding: 18px 20px; }
+.modal-foot {
+  padding: 12px 20px; border-top: 1px solid var(--border);
+  display: flex; justify-content: flex-end; gap: 8px;
+}
+
+/* Alert & Toast */
+.alert {
+  padding: 10px 12px; border-radius: 8px; margin-bottom: 14px; font-size: 13px;
+}
+.alert-red { background: var(--red-bg); border: 1px solid rgba(239, 68, 68, 0.35); color: #fecaca; }
+.alert-amber { background: var(--amber-bg); border: 1px solid rgba(245, 158, 11, 0.35); color: #fde68a; }
+.toast {
+  position: fixed; right: 20px; bottom: 20px; z-index: 200;
+  background: #1e293b; border: 1px solid var(--accent); color: var(--text);
+  padding: 11px 16px; border-radius: 9px; box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  font-size: 13px; max-width: 420px;
+}
+
+/* Profile editor layout */
+.profile-layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
+@media (max-width: 960px) { .profile-layout { grid-template-columns: 1fr; } }
+.profile-item {
+  padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+  background: var(--surface); cursor: pointer; margin-bottom: 8px; transition: 0.15s;
+}
+.profile-item:hover { border-color: #3b4f70; }
+.profile-item.active { border-color: var(--accent); background: var(--blue-bg); }
+.proto-table input[type="number"] { width: 78px; padding: 5px 6px; }
+.proto-table input[type="text"] { min-width: 170px; padding: 5px 7px; font-family: var(--mono); font-size: 12px; }
+.checkbox-row { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
+.checkbox-row input { width: auto; }
+</style>
+</head>
+<body>
+
+<!-- Login View -->
+<div id="login-view" class="login-wrap">
+  <form id="login-form" class="login-card">
+    <div class="login-logo">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/>
+        <path d="M9 12l2 2 4-4"/>
+      </svg>
+      <div>
+        <h1>RustGuard Server</h1>
+        <p>Централизованная защита Windows-серверов</p>
+      </div>
+    </div>
+    <div id="login-error" class="alert alert-red hidden"></div>
+    <div class="field">
+      <label for="login-user">Логин</label>
+      <input id="login-user" type="text" autocomplete="username" value="admin" required>
+    </div>
+    <div class="field">
+      <label for="login-pass">Пароль</label>
+      <input id="login-pass" type="password" autocomplete="current-password" required>
+    </div>
+    <button type="submit" class="btn btn-primary" style="width:100%;margin-top:6px;">Войти</button>
+  </form>
+</div>
+
+<!-- Main App Shell -->
+<div id="app-view" class="app hidden">
+  <aside class="sidebar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+        <path d="M12 2L4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/>
+        <path d="M9 12l2 2 4-4"/>
+      </svg>
+      <div>
+        <div class="brand-title">RustGuard</div>
+        <div class="brand-sub">Центр управления</div>
+      </div>
+    </div>
+    <nav class="nav">
+      <button class="nav-btn active" data-view="dashboard">Обзор</button>
+      <button class="nav-btn" data-view="agents">Серверы Windows</button>
+      <button class="nav-btn" data-view="lists">Централизованные списки</button>
+      <button class="nav-btn" data-view="profiles">Профили настроек</button>
+      <button class="nav-btn" data-view="events">Журнал атак</button>
+    </nav>
+    <div class="sidebar-foot">
+      <div class="user-badge" id="current-user">admin</div>
+      <button class="btn btn-sm btn-ghost" id="logout-btn">Выйти</button>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="topbar">
+      <h2 id="view-title">Обзор</h2>
+      <div class="topbar-actions">
+        <label class="checkbox-row small muted">
+          <input type="checkbox" id="auto-refresh" checked>
+          Автообновление (15с)
+        </label>
+        <button class="btn btn-sm" id="refresh-btn">Обновить</button>
+      </div>
+    </header>
+    <main class="content" id="main-content"></main>
+  </div>
+</div>
+
+<!-- Modal Container -->
+<div id="modal-root" class="modal-backdrop hidden"></div>
+<div id="toast" class="toast hidden"></div>
+
+<script>
+const PROTOCOLS = [
+  { index: 0, key: 'rdp', label: 'RDP (Служба удалённых рабочих столов)' },
+  { index: 1, key: 'ftp', label: 'FTP (IIS)' },
+  { index: 2, key: 'http', label: 'HTTP / IIS' },
+  { index: 3, key: 'imap', label: 'IMAP' },
+  { index: 4, key: 'pop3', label: 'POP3' },
+  { index: 5, key: 'smtp', label: 'SMTP' },
+  { index: 6, key: 'mysql', label: 'MySQL' },
+  { index: 7, key: 'mssql', label: 'MS SQL Server' },
+  { index: 8, key: 'sip', label: 'SIP / Asterisk' },
+  { index: 9, key: 'openssh', label: 'OpenSSH' },
+  { index: 10, key: 'webforms', label: 'Web Forms (regex)' },
+  { index: 11, key: 'rdwebaccess', label: 'RD Web Access' },
+  { index: 12, key: 'msvpn', label: 'MS VPN (RRAS)' }
+];
+
+const state = {
+  user: null,
+  view: 'dashboard',
+  overview: null,
+  agents: [],
+  lists: { revision: 1, items: [] },
+  listTab: 'deny',
+  profiles: [],
+  selectedProfileId: null,
+  events: [],
+  eventFilters: { q: '', agent_id: '', protocol: '', limit: '100' },
+  timer: null
+};
+
+function esc(val) {
+  return String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+let toastTimer = null;
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.add('hidden'), 3200);
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+    ...opts
+  });
+  const text = await res.text();
+  let data = {};
+  try { data = text ? JSON.parse(text) : {}; } catch { data = { error: text }; }
+  if (res.status === 401 && !path.startsWith('/api/v1/auth/')) {
+    showLogin();
+    throw new Error('Требуется авторизация');
+  }
+  if (!res.ok) {
+    throw new Error(data.error || ('Ошибка HTTP ' + res.status));
+  }
+  return data;
+}
+
+function fmtTime(ts) {
+  if (!ts) return '—';
+  const d = new Date(ts * 1000);
+  return d.toLocaleString('ru-RU', {
+    day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', second: '2-digit'
+  });
+}
+
+function fmtRelative(ts) {
+  if (!ts) return 'Никогда';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return diff + ' сек назад';
+  if (diff < 3600) return Math.floor(diff / 60) + ' мин назад';
+  if (diff < 86400) return Math.floor(diff / 3600) + ' ч назад';
+  return Math.floor(diff / 86400) + ' дн назад';
+}
+
+function modeBadge(mode) {
+  const m = (mode || 'observe').toLowerCase();
+  if (m === 'enforce') return '<span class="badge badge-red">enforce</span>';
+  if (m === 'cleanup') return '<span class="badge badge-gray">cleanup</span>';
+  return '<span class="badge badge-amber">observe</span>';
+}
+
+function decisionBadge(dec) {
+  const d = (dec || '').toLowerCase();
+  if (d.includes('block') && !d.includes('would')) return '<span class="badge badge-red">' + esc(dec) + '</span>';
+  if (d.includes('would')) return '<span class="badge badge-amber">' + esc(dec) + '</span>';
+  return '<span class="badge badge-blue">' + esc(dec) + '</span>';
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    toast('Скопировано в буфер обмена');
+  } catch {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand('copy');
+    document.body.removeChild(ta);
+    toast('Скопировано в буфер обмена');
+  }
+}
+
+// --- Auth ---
+
+function showLogin() {
+  state.user = null;
+  stopTimer();
+  document.getElementById('app-view').classList.add('hidden');
+  document.getElementById('login-view').classList.remove('hidden');
+  document.getElementById('login-pass').value = '';
+}
+
+function showApp(username) {
+  state.user = username;
+  document.getElementById('current-user').textContent = username;
+  document.getElementById('login-view').classList.add('hidden');
+  document.getElementById('app-view').classList.remove('hidden');
+  startTimer();
+  loadCurrentView();
+}
+
+async function checkAuth() {
+  try {
+    const me = await api('/api/v1/auth/me');
+    if (me.authenticated) {
+      showApp(me.username || 'admin');
+    } else {
+      showLogin();
+    }
+  } catch {
+    showLogin();
+  }
+}
+
+document.getElementById('login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const errEl = document.getElementById('login-error');
+  errEl.classList.add('hidden');
+  const username = document.getElementById('login-user').value.trim();
+  const password = document.getElementById('login-pass').value;
+  try {
+    const res = await api('/api/v1/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password })
+    });
+    showApp(res.username || username);
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+document.getElementById('logout-btn').addEventListener('click', async () => {
+  try { await api('/api/v1/auth/logout', { method: 'POST', body: '{}' }); } catch {}
+  showLogin();
+});
+
+// --- Navigation & Timer ---
+
+const VIEW_TITLES = {
+  dashboard: 'Обзор',
+  agents: 'Серверы Windows',
+  lists: 'Централизованные списки',
+  profiles: 'Профили настроек',
+  events: 'Журнал атак'
+};
+
+document.querySelectorAll('.nav-btn').forEach(btn => {
+  btn.addEventListener('click', () => {
+    state.view = btn.dataset.view;
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
+    document.getElementById('view-title').textContent = VIEW_TITLES[state.view] || '';
+    loadCurrentView();
+  });
+});
+
+document.getElementById('refresh-btn').addEventListener('click', () => loadCurrentView());
+document.getElementById('auto-refresh').addEventListener('change', (e) => {
+  if (e.target.checked) startTimer(); else stopTimer();
+});
+
+function startTimer() {
+  stopTimer();
+  if (!document.getElementById('auto-refresh').checked) return;
+  state.timer = setInterval(() => {
+    // Do not interrupt profile editing or open modals
+    if (!document.getElementById('modal-root').classList.contains('hidden')) return;
+    if (state.view === 'profiles') return;
+    loadCurrentView(true);
+  }, 15000);
+}
+function stopTimer() {
+  if (state.timer) { clearInterval(state.timer); state.timer = null; }
+}
+
+async function loadCurrentView(silent = false) {
+  try {
+    if (state.view === 'dashboard') {
+      state.overview = await api('/api/v1/admin/overview');
+      renderDashboard();
+    } else if (state.view === 'agents') {
+      const [ag, pr] = await Promise.all([
+        api('/api/v1/admin/agents'),
+        api('/api/v1/admin/profiles')
+      ]);
+      state.agents = ag.agents || [];
+      state.profiles = pr.profiles || [];
+      renderAgents();
+    } else if (state.view === 'lists') {
+      state.lists = await api('/api/v1/admin/lists');
+      renderLists();
+    } else if (state.view === 'profiles') {
+      const pr = await api('/api/v1/admin/profiles');
+      state.profiles = pr.profiles || [];
+      if (!state.selectedProfileId && state.profiles.length > 0) {
+        state.selectedProfileId = state.profiles[0].id;
+      }
+      renderProfiles();
+    } else if (state.view === 'events') {
+      const f = state.eventFilters;
+      const params = new URLSearchParams();
+      params.set('limit', f.limit || '100');
+      if (f.q) params.set('q', f.q);
+      if (f.agent_id) params.set('agent_id', f.agent_id);
+      if (f.protocol) params.set('protocol', f.protocol);
+      const [ev, ag] = await Promise.all([
+        api('/api/v1/admin/events?' + params.toString()),
+        api('/api/v1/admin/agents')
+      ]);
+      state.events = ev.events || [];
+      state.agents = ag.agents || [];
+      renderEvents();
+    }
+  } catch (err) {
+    if (!silent) toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- Quick global ban action ---
+
+async function quickBanEverywhere(ip, proto) {
+  if (!confirm('Заблокировать IP ' + ip + ' глобально на всех серверах на 24 часа?')) return;
+  try {
+    await api('/api/v1/admin/lists', {
+      method: 'POST',
+      body: JSON.stringify({
+        allow: false,
+        address: ip,
+        seconds: 86400,
+        scope: 'global',
+        comment: 'Ручной бан из журнала' + (proto ? ' (' + proto + ')' : '')
+      })
+    });
+    toast('IP ' + ip + ' добавлен в глобальный чёрный список (24ч)');
+    loadCurrentView(true);
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- 1. Dashboard ---
+
+function renderDashboard() {
+  const o = state.overview;
+  if (!o) return;
+  const topRows = (o.top_ips || []).map(item => `
+    <tr>
+      <td class="mono">${esc(item.ip)}</td>
+      <td><span class="badge badge-red">${esc(item.count)}</span></td>
+      <td>${esc(item.last_protocol || '—')}</td>
+      <td class="muted small">${esc(fmtRelative(item.last_seen))}</td>
+      <td><button class="btn btn-sm btn-danger" onclick="quickBanEverywhere('${esc(item.ip)}','${esc(item.last_protocol)}')">Заблокировать везде</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="muted">Атак за последние 24 часа не зафиксировано</td></tr>';
+
+  const evRows = (o.recent_events || []).map(ev => `
+    <tr>
+      <td class="small muted">${esc(fmtTime(ev.at))}</td>
+      <td>${esc(ev.agent_name)}</td>
+      <td class="mono">${esc(ev.ip)}</td>
+      <td>${esc(ev.protocol)}</td>
+      <td>${decisionBadge(ev.decision)}</td>
+    </tr>
+  `).join('') || '<tr><td colspan="5" class="muted">Событий пока нет</td></tr>';
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="kpi-label">Серверы Windows</div>
+        <div class="kpi-val"><span style="color:var(--green)">${esc(o.online_agents)}</span> / ${esc(o.total_agents)}</div>
+        <div class="kpi-sub">Онлайн / Всего (офлайн: ${esc(o.offline_agents)})</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Активные блокировки</div>
+        <div class="kpi-val" style="color:var(--red)">${esc(o.active_bans_fleet)}</div>
+        <div class="kpi-sub">На активных серверах сейчас</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Централизованные списки</div>
+        <div class="kpi-val">${esc(o.global_deny_count)} <span class="muted" style="font-size:16px">/ ${esc(o.global_allow_count)}</span></div>
+        <div class="kpi-sub">Чёрный / Белый список (рев. #${esc(o.lists_revision)})</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-label">Событий за 24 часа</div>
+        <div class="kpi-val" style="color:var(--accent)">${esc(o.events_24h)}</div>
+        <div class="kpi-sub">Всего в базе: ${esc(o.total_events)}</div>
+      </div>
+    </div>
+    <div class="grid-2">
+      <div class="panel">
+        <div class="panel-head"><h3>Топ атакующих IP (24ч)</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>IP-адрес</th><th>Событий</th><th>Протокол</th><th>Последний раз</th><th></th></tr></thead>
+            <tbody>${topRows}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Последние события</h3></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Время</th><th>Сервер</th><th>IP</th><th>Протокол</th><th>Решение</th></tr></thead>
+            <tbody>${evRows}</tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+// --- 2. Windows Agents ---
+
+function renderAgents() {
+  const rows = state.agents.map(a => {
+    const enabledCount = Array.isArray(a.protocols)
+      ? a.protocols.filter(p => p && p.enabled).length
+      : 0;
+    const statusHtml = a.online
+      ? '<span class="dot dot-on"></span> <span style="color:var(--green)">Онлайн</span>'
+      : '<span class="dot dot-off"></span> <span class="muted">Офлайн</span>';
+    return `
+      <tr>
+        <td>
+          <div>${statusHtml}</div>
+          <div class="small muted">${esc(fmtRelative(a.last_seen_at))}</div>
+        </td>
+        <td>
+          <div style="font-weight:600">${esc(a.name)}</div>
+          <div class="small muted mono">${esc(a.hostname || 'ожидает подключения')}</div>
+        </td>
+        <td><span class="badge badge-blue">${esc(a.group_name)}</span></td>
+        <td>${esc(a.profile_name || '— не назначен —')}</td>
+        <td>
+          <div class="small">${esc(a.os_version || '—')}</div>
+          <div class="small muted">${a.agent_version ? 'v' + esc(a.agent_version) : ''}</div>
+        </td>
+        <td>${modeBadge(a.mode)}</td>
+        <td>
+          <div>Банов: <b>${esc(a.desired_count)}</b></div>
+          <div class="small muted">Модулей вкл.: ${esc(enabledCount)}</div>
+        </td>
+        <td>
+          <div style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="btn btn-sm" onclick="openEditAgentModal(${a.id})">Настроить</button>
+            <button class="btn btn-sm" onclick="rotateAgentToken(${a.id})">Токен</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteAgent(${a.id}, '${esc(a.name)}')">Удалить</button>
+          </div>
+        </td>
+      </tr>
+    `;
+  }).join('') || '<tr><td colspan="8" class="muted">Серверы ещё не добавлены. Нажмите «+ Добавить сервер».</td></tr>';
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Подключённые серверы Windows (${state.agents.length})</h3>
+        <button class="btn btn-primary" onclick="openCreateAgentModal()">+ Добавить сервер</button>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Статус</th><th>Имя / Хост</th><th>Группа</th><th>Профиль</th>
+              <th>ОС / Агент</th><th>Firewall</th><th>Защита</th><th>Действия</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+}
+
+function profileOptionsHtml(selectedId) {
+  const opts = ['<option value="">— без централизованного профиля —</option>'];
+  for (const p of state.profiles) {
+    const sel = String(p.id) === String(selectedId) ? ' selected' : '';
+    opts.push(`<option value="${p.id}"${sel}>${esc(p.name)} (${esc(p.mode)})</option>`);
+  }
+  return opts.join('');
+}
+
+function openModal(html) {
+  const root = document.getElementById('modal-root');
+  root.innerHTML = html;
+  root.classList.remove('hidden');
+}
+function closeModal() {
+  const root = document.getElementById('modal-root');
+  root.classList.add('hidden');
+  root.innerHTML = '';
+}
+document.getElementById('modal-root').addEventListener('click', (e) => {
+  if (e.target.id === 'modal-root') closeModal();
+});
+
+function openCreateAgentModal() {
+  const defaultProf = state.profiles.length > 0 ? state.profiles[0].id : '';
+  openModal(`
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Добавить сервер Windows</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal()">✕</button>
+      </div>
+      <form id="create-agent-form">
+        <div class="modal-body">
+          <div class="field">
+            <label>Имя сервера (для отображения)</label>
+            <input name="name" type="text" placeholder="WIN-RDS-01" required maxlength="80">
+          </div>
+          <div class="field">
+            <label>Группа (для привязки списков по области)</label>
+            <input name="group_name" type="text" value="default" maxlength="64">
+          </div>
+          <div class="field">
+            <label>Профиль настроек</label>
+            <select name="profile_id">${profileOptionsHtml(defaultProf)}</select>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" onclick="closeModal()">Отмена</button>
+          <button type="submit" class="btn btn-primary">Создать и получить команду</button>
+        </div>
+      </form>
+    </div>
+  `);
+  document.getElementById('create-agent-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pidRaw = fd.get('profile_id');
+    try {
+      const res = await api('/api/v1/admin/agents', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: fd.get('name'),
+          group_name: fd.get('group_name') || 'default',
+          profile_id: pidRaw ? Number(pidRaw) : null
+        })
+      });
+      showTokenModal(res, false);
+      loadCurrentView(true);
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    }
+  });
+}
+
+function showTokenModal(res, isRotation) {
+  const modern = res.install_cmd_modern || '';
+  const legacy = res.install_cmd_legacy || '';
+  const token = res.token || '';
+  openModal(`
+    <div class="modal">
+      <div class="modal-head">
+        <h3>${isRotation ? 'Новый токен агента: ' : 'Подключение сервера: '}${esc(res.agent?.name)}</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="alert alert-amber">
+          Токен показывается <b>только один раз</b> — на сервере хранится только его SHA-256 хэш. Скопируйте команду установки прямо сейчас.
+        </div>
+
+        <div class="code-head">
+          <span class="small muted">Токен агента</span>
+          <button class="btn btn-sm" id="copy-tok-btn">Копировать</button>
+        </div>
+        <div class="code-box" id="box-tok"></div>
+
+        <div class="code-head">
+          <span class="small muted">Windows 10 / 11 / Server 2016–2025 (PowerShell от имени Администратора)</span>
+          <button class="btn btn-sm btn-primary" id="copy-mod-btn">Копировать</button>
+        </div>
+        <div class="code-box" id="box-mod"></div>
+
+        <div class="code-head">
+          <span class="small muted">Windows 7 / Server 2008 R2 (PowerShell с TLS 1.2)</span>
+          <button class="btn btn-sm" id="copy-leg-btn">Копировать</button>
+        </div>
+        <div class="code-box" id="box-leg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" onclick="closeModal()">Готово</button>
+      </div>
+    </div>
+  `);
+  document.getElementById('box-tok').textContent = token;
+  document.getElementById('box-mod').textContent = modern;
+  document.getElementById('box-leg').textContent = legacy;
+  document.getElementById('copy-tok-btn').onclick = () => copyText(token);
+  document.getElementById('copy-mod-btn').onclick = () => copyText(modern);
+  document.getElementById('copy-leg-btn').onclick = () => copyText(legacy);
+}
+
+function openEditAgentModal(id) {
+  const a = state.agents.find(x => x.id === id);
+  if (!a) return;
+  openModal(`
+    <div class="modal">
+      <div class="modal-head">
+        <h3>Настройка сервера: ${esc(a.name)}</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal()">✕</button>
+      </div>
+      <form id="edit-agent-form">
+        <div class="modal-body">
+          <div class="field">
+            <label>Имя сервера</label>
+            <input name="name" type="text" value="${esc(a.name)}" required maxlength="80">
+          </div>
+          <div class="field">
+            <label>Группа</label>
+            <input name="group_name" type="text" value="${esc(a.group_name)}" maxlength="64">
+          </div>
+          <div class="field">
+            <label>Профиль настроек</label>
+            <select name="profile_id">${profileOptionsHtml(a.profile_id || '')}</select>
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn" onclick="closeModal()">Отмена</button>
+          <button type="submit" class="btn btn-primary">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  `);
+  document.getElementById('edit-agent-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const pidRaw = fd.get('profile_id');
+    try {
+      await api('/api/v1/admin/agents/' + id, {
+        method: 'PUT',
+        body: JSON.stringify({
+          name: fd.get('name'),
+          group_name: fd.get('group_name') || 'default',
+          profile_id: pidRaw ? Number(pidRaw) : null
+        })
+      });
+      closeModal();
+      toast('Сервер обновлён');
+      loadCurrentView();
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    }
+  });
+}
+
+async function rotateAgentToken(id) {
+  if (!confirm('Перевыпустить токен для этого сервера? Старый токен перестанет работать.')) return;
+  try {
+    const res = await api('/api/v1/admin/agents/' + id + '/rotate-token', {
+      method: 'POST', body: '{}'
+    });
+    showTokenModal(res, true);
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+async function deleteAgent(id, name) {
+  if (!confirm('Удалить сервер «' + name + '» и его журнал событий?')) return;
+  try {
+    await api('/api/v1/admin/agents/' + id, { method: 'DELETE' });
+    toast('Сервер удалён');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- 3. Centralized Lists ---
+
+function renderLists() {
+  const isAllow = state.listTab === 'allow';
+  const filtered = (state.lists.items || []).filter(i => i.allow === isAllow);
+  const denyCount = (state.lists.items || []).filter(i => !i.allow).length;
+  const allowCount = (state.lists.items || []).filter(i => i.allow).length;
+
+  const rows = filtered.map(item => `
+    <tr>
+      <td class="mono" style="font-weight:600">${esc(item.address)}</td>
+      <td><span class="badge badge-blue">${esc(item.scope)}</span></td>
+      <td>${item.expires ? esc(fmtTime(item.expires)) : '<span class="badge badge-gray">Бессрочно</span>'}</td>
+      <td class="small muted">${esc(item.source)}</td>
+      <td class="small">${esc(item.comment || '—')}</td>
+      <td class="small muted">${esc(fmtTime(item.created_at))}</td>
+      <td><button class="btn btn-sm btn-danger" onclick="deleteListItem(${item.id})">Удалить</button></td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" class="muted">Список пуст</td></tr>';
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="tabs">
+      <button class="tab-btn ${!isAllow ? 'active' : ''}" onclick="setListTab('deny')">Чёрный список (Deny) — ${denyCount}</button>
+      <button class="tab-btn ${isAllow ? 'active' : ''}" onclick="setListTab('allow')">Белый список (Allow) — ${allowCount}</button>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head">
+        <h3>${isAllow ? 'Добавить IP или CIDR в белый список' : 'Заблокировать IP на серверах'}</h3>
+        <span class="small muted">Ревизия списков: #${esc(state.lists.revision)}</span>
+      </div>
+      <div class="panel-body">
+        <form id="add-list-form" class="inline-form">
+          <div class="field" style="flex:1.4 1 200px">
+            <label>${isAllow ? 'IP или CIDR (например 192.168.10.0/24)' : 'IP-адрес (IPv4 или IPv6)'}</label>
+            <input name="address" type="text" placeholder="${isAllow ? '10.0.0.0/8' : '203.0.113.50'}" required>
+          </div>
+          ${!isAllow ? `
+          <div class="field" style="flex:0.8 1 140px">
+            <label>Срок блокировки</label>
+            <select name="seconds">
+              <option value="3600">1 час</option>
+              <option value="86400" selected>24 часа</option>
+              <option value="604800">7 дней</option>
+              <option value="">Бессрочно</option>
+            </select>
+          </div>` : ''}
+          <div class="field" style="flex:0.8 1 130px">
+            <label>Область (scope)</label>
+            <input name="scope" type="text" value="global" placeholder="global или группа">
+          </div>
+          <div class="field" style="flex:1.4 1 180px">
+            <label>Комментарий</label>
+            <input name="comment" type="text" placeholder="Причина добавления">
+          </div>
+          <button type="submit" class="btn ${isAllow ? 'btn-primary' : 'btn-danger'}">
+            ${isAllow ? '+ Добавить в Allow' : '+ Заблокировать'}
+          </button>
+        </form>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Адрес</th><th>Область</th><th>Истекает</th><th>Источник</th><th>Комментарий</th><th>Добавлено</th><th></th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('add-list-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    const secRaw = fd.get('seconds');
+    try {
+      await api('/api/v1/admin/lists', {
+        method: 'POST',
+        body: JSON.stringify({
+          allow: isAllow,
+          address: fd.get('address'),
+          seconds: (!isAllow && secRaw) ? Number(secRaw) : null,
+          scope: fd.get('scope') || 'global',
+          comment: fd.get('comment') || ''
+        })
+      });
+      toast('Запись добавлена');
+      loadCurrentView();
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    }
+  });
+}
+
+function setListTab(tab) {
+  state.listTab = tab;
+  renderLists();
+}
+
+async function deleteListItem(id) {
+  try {
+    await api('/api/v1/admin/lists/' + id, { method: 'DELETE' });
+    toast('Запись удалена');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- 4. Policy Profiles ---
+
+function renderProfiles() {
+  const sel = state.profiles.find(p => p.id === state.selectedProfileId) || state.profiles[0] || null;
+  if (sel) state.selectedProfileId = sel.id;
+
+  const listHtml = state.profiles.map(p => `
+    <div class="profile-item ${sel && p.id === sel.id ? 'active' : ''}" onclick="selectProfile(${p.id})">
+      <div style="font-weight:600">${esc(p.name)}</div>
+      <div class="small muted" style="margin-top:4px">
+        ${modeBadge(p.mode)} · рев. #${esc(p.revision)} · серверов: ${esc(p.agent_count)}
+      </div>
+    </div>
+  `).join('');
+
+  let editorHtml = '<div class="panel"><div class="panel-body muted">Выберите профиль или создайте новый.</div></div>';
+  if (sel) {
+    const byIdx = {};
+    for (const pr of (sel.protocols || [])) byIdx[pr.index] = pr;
+
+    const protoRows = PROTOCOLS.map(meta => {
+      const cfg = byIdx[meta.index] || { index: meta.index, enabled: false, threshold: 3, window: 300, duration: 3600, path: null, pattern: null };
+      return `
+        <tr data-proto-idx="${meta.index}">
+          <td>
+            <label class="checkbox-row">
+              <input type="checkbox" class="p-enabled" ${cfg.enabled ? 'checked' : ''}>
+              <span>${esc(meta.label)}</span>
+            </label>
+          </td>
+          <td><input type="number" class="p-threshold" min="1" value="${esc(cfg.threshold)}"></td>
+          <td><input type="number" class="p-window" min="1" value="${esc(cfg.window)}"></td>
+          <td><input type="number" class="p-duration" min="1" value="${esc(cfg.duration)}"></td>
+          <td><input type="text" class="p-path" value="${esc(cfg.path || '')}" placeholder="авто / журнал событий"></td>
+          <td><input type="text" class="p-pattern" value="${esc(cfg.pattern || '')}" placeholder="опциональный regex (?P<ip>...)"></td>
+        </tr>
+      `;
+    }).join('');
+
+    editorHtml = `
+      <form id="profile-editor" class="panel">
+        <div class="panel-head">
+          <h3>Редактирование профиля: ${esc(sel.name)} <span class="muted small">(ревизия #${esc(sel.revision)})</span></h3>
+          <div style="display:flex;gap:8px">
+            <button type="button" class="btn btn-sm btn-danger" onclick="deleteProfile(${sel.id}, '${esc(sel.name)}')">Удалить</button>
+            <button type="submit" class="btn btn-sm btn-primary">Сохранить профиль</button>
+          </div>
+        </div>
+        <div class="panel-body">
+          <div class="inline-form" style="margin-bottom:16px">
+            <div class="field" style="flex:1.4 1 200px">
+              <label>Название профиля</label>
+              <input id="pf-name" type="text" value="${esc(sel.name)}" required maxlength="80">
+            </div>
+            <div class="field" style="flex:0.8 1 130px">
+              <label>Режим Firewall</label>
+              <select id="pf-mode">
+                <option value="observe" ${sel.mode === 'observe' ? 'selected' : ''}>observe (наблюдение)</option>
+                <option value="enforce" ${sel.mode === 'enforce' ? 'selected' : ''}>enforce (блокировка)</option>
+                <option value="cleanup" ${sel.mode === 'cleanup' ? 'selected' : ''}>cleanup (очистка)</option>
+              </select>
+            </div>
+            <div class="field" style="flex:0.6 1 110px">
+              <label>Опрос, сек (1–60)</label>
+              <input id="pf-poll" type="number" min="1" max="60" value="${esc(sel.poll_secs)}" required>
+            </div>
+            <div class="field" style="flex:0.8 1 140px">
+              <label>Хранение событий, сек</label>
+              <input id="pf-ret" type="number" min="1" value="${esc(sel.retention_secs)}" required>
+            </div>
+          </div>
+
+          <div class="field" style="margin-bottom:16px">
+            <label class="checkbox-row">
+              <input id="pf-share" type="checkbox" ${sel.share_bans ? 'checked' : ''}>
+              <span><b>Распространять локальные баны на весь парк</b> (share_bans — автобаны с любого сервера этого профиля автоматически добавляются в глобальный Deny-список, с учётом Allow-списка)</span>
+            </label>
+          </div>
+
+          <div class="table-wrap">
+            <table class="proto-table">
+              <thead>
+                <tr>
+                  <th>Протокол (13 модулей Windows)</th>
+                  <th>Порог</th>
+                  <th>Окно (с)</th>
+                  <th>Бан (с)</th>
+                  <th>Путь к логу</th>
+                  <th>Regex</th>
+                </tr>
+              </thead>
+              <tbody>${protoRows}</tbody>
+            </table>
+          </div>
+        </div>
+      </form>
+    `;
+  }
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="profile-layout">
+      <div>
+        <button class="btn btn-primary" style="width:100%;margin-bottom:12px" onclick="createNewProfile()">+ Новый профиль</button>
+        ${listHtml}
+      </div>
+      <div>${editorHtml}</div>
+    </div>
+  `;
+
+  const form = document.getElementById('profile-editor');
+  if (form && sel) {
+    form.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const protocols = [];
+      form.querySelectorAll('tr[data-proto-idx]').forEach(tr => {
+        const idx = Number(tr.dataset.protoIdx);
+        const pathVal = tr.querySelector('.p-path').value.trim();
+        const patVal = tr.querySelector('.p-pattern').value.trim();
+        protocols.push({
+          index: idx,
+          enabled: tr.querySelector('.p-enabled').checked,
+          threshold: Number(tr.querySelector('.p-threshold').value),
+          window: Number(tr.querySelector('.p-window').value),
+          duration: Number(tr.querySelector('.p-duration').value),
+          path: pathVal || null,
+          pattern: patVal || null
+        });
+      });
+      try {
+        await api('/api/v1/admin/profiles/' + sel.id, {
+          method: 'PUT',
+          body: JSON.stringify({
+            name: document.getElementById('pf-name').value.trim(),
+            mode: document.getElementById('pf-mode').value,
+            poll_secs: Number(document.getElementById('pf-poll').value),
+            retention_secs: Number(document.getElementById('pf-ret').value),
+            share_bans: document.getElementById('pf-share').checked,
+            protocols
+          })
+        });
+        toast('Профиль сохранён (ревизия увеличена)');
+        loadCurrentView();
+      } catch (err) {
+        toast('Ошибка: ' + err.message);
+      }
+    });
+  }
+}
+
+function selectProfile(id) {
+  state.selectedProfileId = id;
+  renderProfiles();
+}
+
+async function createNewProfile() {
+  const name = prompt('Название нового профиля настроек:', 'Production Enforce');
+  if (!name || !name.trim()) return;
+  const baseProtocols = state.profiles[0]?.protocols || PROTOCOLS.map(p => ({
+    index: p.index, enabled: p.index === 0, threshold: 3, window: 300, duration: 3600, path: null, pattern: null
+  }));
+  try {
+    const res = await api('/api/v1/admin/profiles', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: name.trim(),
+        mode: 'observe',
+        poll_secs: 2,
+        retention_secs: 604800,
+        share_bans: false,
+        protocols: baseProtocols
+      })
+    });
+    state.selectedProfileId = res.profile.id;
+    toast('Профиль создан');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+async function deleteProfile(id, name) {
+  if (!confirm('Удалить профиль «' + name + '»? Назначенные на него серверы останутся без профиля.')) return;
+  try {
+    await api('/api/v1/admin/profiles/' + id, { method: 'DELETE' });
+    state.selectedProfileId = null;
+    toast('Профиль удалён');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- 5. Events Log ---
+
+function renderEvents() {
+  const f = state.eventFilters;
+  const agentOpts = ['<option value="">Все серверы</option>']
+    .concat(state.agents.map(a => `<option value="${a.id}" ${String(a.id) === String(f.agent_id) ? 'selected' : ''}>${esc(a.name)}</option>`))
+    .join('');
+  const protoOpts = ['<option value="">Все протоколы</option>']
+    .concat(PROTOCOLS.map(p => `<option value="${p.key}" ${p.key === f.protocol ? 'selected' : ''}>${esc(p.key.toUpperCase())}</option>`))
+    .join('');
+
+  const rows = state.events.map(ev => `
+    <tr>
+      <td class="small muted">${esc(fmtTime(ev.at))}</td>
+      <td>${esc(ev.agent_name)}</td>
+      <td class="mono" style="font-weight:600">${esc(ev.ip)}</td>
+      <td><span class="badge badge-blue">${esc(ev.protocol)}</span></td>
+      <td>${decisionBadge(ev.decision)}</td>
+      <td class="small muted">${ev.until_at ? esc(fmtTime(ev.until_at)) : '—'}</td>
+      <td>
+        <button class="btn btn-sm btn-danger" onclick="quickBanEverywhere('${esc(ev.ip)}', '${esc(ev.protocol)}')">Заблокировать везде</button>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="7" class="muted">События по заданному фильтру не найдены</td></tr>';
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="panel">
+      <div class="panel-body">
+        <form id="events-filter-form" class="inline-form">
+          <div class="field" style="flex:1.6 1 200px">
+            <label>Поиск (IP / сервер / решение)</label>
+            <input name="q" type="text" value="${esc(f.q)}" placeholder="203.0.113.5 или WIN-SRV">
+          </div>
+          <div class="field">
+            <label>Сервер</label>
+            <select name="agent_id">${agentOpts}</select>
+          </div>
+          <div class="field">
+            <label>Протокол</label>
+            <select name="protocol">${protoOpts}</select>
+          </div>
+          <div class="field" style="flex:0.5 1 100px">
+            <label>Лимит</label>
+            <select name="limit">
+              <option value="100" ${f.limit === '100' ? 'selected' : ''}>100</option>
+              <option value="250" ${f.limit === '250' ? 'selected' : ''}>250</option>
+              <option value="500" ${f.limit === '500' ? 'selected' : ''}>500</option>
+            </select>
+          </div>
+          <button type="submit" class="btn btn-primary">Применить</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h3>Журнал атак (${state.events.length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>Время</th><th>Сервер</th><th>IP-адрес</th><th>Протокол</th><th>Решение</th><th>Бан до</th><th>Действие</th></tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  document.getElementById('events-filter-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    const fd = new FormData(e.target);
+    state.eventFilters = {
+      q: fd.get('q') || '',
+      agent_id: fd.get('agent_id') || '',
+      protocol: fd.get('protocol') || '',
+      limit: fd.get('limit') || '100'
+    };
+    loadCurrentView();
+  });
+}
+
+checkAuth();
+</script>
+</body>
+</html>

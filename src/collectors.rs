@@ -11,13 +11,35 @@ use anyhow::{Context, Result, ensure};
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Seek, SeekFrom},
+    net::IpAddr,
 };
+
+const RDP_NLA_KEY: &str = "rdp_nla";
+const RDP_NLA_SOURCE: &str = "event:rdp_nla";
+const RDP_NLA_MISSING_NOTE: &str =
+    "Канал RdpCoreTS/Operational отсутствует в этой версии Windows (используется Security 4625)";
+
+fn rdp_nla_fallback_note(err: &str) -> String {
+    if events::is_channel_not_found(err) {
+        RDP_NLA_MISSING_NOTE.into()
+    } else {
+        format!("RDP NLA channel unavailable ({err}); monitoring via Security 4625 only")
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ProtocolStats {
+    events_seen: u64,
+    blocks_triggered: u64,
+    last_event_at: Option<u64>,
+}
 
 impl Config {
     pub fn overlays(&mut self, db: &Store) -> Result<()> {
+        self.overridden.clear();
         for p in Protocol::ALL {
             if let Some(raw) =
                 db.0.query_row(
@@ -28,6 +50,7 @@ impl Config {
                 .optional()?
             {
                 self.modules.insert(p, serde_json::from_str(&raw)?);
+                self.overridden.insert(p);
             }
         }
         self.rebuild().map_err(anyhow::Error::msg)
@@ -38,6 +61,12 @@ pub struct Sources {
     pub config: Config,
     errors: BTreeMap<Protocol, String>,
     patterns: BTreeMap<Protocol, regex::Regex>,
+    overridden: BTreeSet<Protocol>,
+    stats: BTreeMap<Protocol, ProtocolStats>,
+    stats_hydrated: bool,
+    nla_active: bool,
+    rdp_note: Option<String>,
+    recent_rdp: BTreeMap<IpAddr, (u64, bool)>,
 }
 impl Sources {
     pub fn new(cfg: &Config) -> Result<Self> {
@@ -45,6 +74,12 @@ impl Sources {
             config: cfg.clone(),
             errors: BTreeMap::new(),
             patterns: BTreeMap::new(),
+            overridden: cfg.overridden.clone(),
+            stats: BTreeMap::new(),
+            stats_hydrated: false,
+            nla_active: false,
+            rdp_note: None,
+            recent_rdp: BTreeMap::new(),
         };
         for (&p, setting) in &cfg.modules {
             if let Some(expr) = &setting.pattern {
@@ -53,12 +88,43 @@ impl Sources {
         }
         Ok(s)
     }
+
+    pub fn hydrate_stats(&mut self, db: &Store) -> Result<()> {
+        self.stats.clear();
+        for (p, (events_seen, blocks_triggered, last_event_at)) in db.protocol_stats()? {
+            self.stats.insert(
+                p,
+                ProtocolStats {
+                    events_seen,
+                    blocks_triggered,
+                    last_event_at,
+                },
+            );
+        }
+        self.stats_hydrated = true;
+        Ok(())
+    }
+
+    fn record_stat(&mut self, p: Protocol, at: u64, decision: crate::Decision) {
+        let entry = self.stats.entry(p).or_default();
+        entry.events_seen = entry.events_seen.saturating_add(1);
+        if matches!(decision, crate::Decision::BlockUntil(_)) {
+            entry.blocks_triggered = entry.blocks_triggered.saturating_add(1);
+        }
+        entry.last_event_at = Some(entry.last_event_at.map_or(at, |prev| prev.max(at)));
+    }
+
+    pub fn is_overridden(&self, p: Protocol) -> bool {
+        self.overridden.contains(&p)
+    }
+
     pub fn status(&self) -> Value {
         Value::Array(
             Protocol::ALL
                 .into_iter()
                 .map(|p| {
                     let mut item = json!(self.config.modules[&p]);
+                    let stats = self.stats.get(&p).copied().unwrap_or_default();
                     item["module"] = json!(format!("{p:?}"));
                     item["available"] = json!(true);
                     item["error"] = json!(self.errors.get(&p));
@@ -67,6 +133,16 @@ impl Sources {
                             && !self.errors.contains_key(&p)
                             && self.config.firewall != crate::config::Mode::Cleanup
                     );
+                    item["events_seen"] = json!(stats.events_seen);
+                    item["blocks_triggered"] = json!(stats.blocks_triggered);
+                    item["last_event_at"] = json!(stats.last_event_at);
+                    item["overridden"] = json!(self.overridden.contains(&p));
+                    if p == Protocol::Rdp {
+                        item["nla_active"] = json!(self.nla_active);
+                        if let Some(note) = &self.rdp_note {
+                            item["note"] = json!(note);
+                        }
+                    }
                     item
                 })
                 .collect(),
@@ -88,10 +164,28 @@ impl Sources {
         setting.revision = old.revision.checked_add(1).context("revision overflow")?;
         let mut cfg = self.config.clone();
         cfg.modules.insert(p, setting.clone());
+        cfg.overridden.insert(p);
         cfg.rebuild().map_err(anyhow::Error::msg)?;
         let mut next = Self::new(&cfg)?;
         next.errors = self.errors.clone();
         next.errors.remove(&p);
+        next.stats = self.stats.clone();
+        next.stats_hydrated = self.stats_hydrated;
+        next.nla_active = if p == Protocol::Rdp && setting.path.is_some() {
+            false
+        } else {
+            self.nla_active
+        };
+        next.rdp_note = if p == Protocol::Rdp {
+            None
+        } else {
+            self.rdp_note.clone()
+        };
+        next.recent_rdp = if p == Protocol::Rdp {
+            BTreeMap::new()
+        } else {
+            self.recent_rdp.clone()
+        };
         let tx = m.db.0.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO overrides(protocol,settings) VALUES(?1,?2)",
@@ -100,6 +194,9 @@ impl Sources {
         tx.execute("INSERT OR REPLACE INTO counter_reset(protocol,through_seq) SELECT protocol,MAX(seq) FROM failures WHERE protocol=?1 GROUP BY protocol",[label(p)])?;
         if old.path != setting.path || old.enabled != setting.enabled {
             tx.execute("DELETE FROM sources WHERE protocol=?1", [label(p)])?;
+            if p == Protocol::Rdp {
+                tx.execute("DELETE FROM sources WHERE protocol=?1", [RDP_NLA_KEY])?;
+            }
         }
         tx.commit()?;
         m.engine.configure(p, cfg.policy.rule(p));
@@ -107,28 +204,180 @@ impl Sources {
         Ok(json!({"saved":true,"revision":setting.revision}))
     }
 
+    #[allow(dead_code)]
+    pub fn reset_protocol(&mut self, m: &mut Monitor, index: usize) -> Result<Value> {
+        let &p = Protocol::ALL.get(index).context("Unknown protocol")?;
+        let old = &self.config.modules[&p];
+        let new_rev = old.revision.checked_add(1).context("revision overflow")?;
+        let mut restored = self.config.defaults.get(&p).cloned().unwrap_or_default();
+        restored.revision = new_rev;
+        let mut cfg = self.config.clone();
+        cfg.modules.insert(p, restored);
+        cfg.overridden.remove(&p);
+        cfg.rebuild().map_err(anyhow::Error::msg)?;
+        let mut next = Self::new(&cfg)?;
+        next.errors = self.errors.clone();
+        next.errors.remove(&p);
+        next.stats = self.stats.clone();
+        next.stats_hydrated = self.stats_hydrated;
+        next.nla_active = if p == Protocol::Rdp {
+            false
+        } else {
+            self.nla_active
+        };
+        next.rdp_note = if p == Protocol::Rdp {
+            None
+        } else {
+            self.rdp_note.clone()
+        };
+        next.recent_rdp = if p == Protocol::Rdp {
+            BTreeMap::new()
+        } else {
+            self.recent_rdp.clone()
+        };
+        let tx = m.db.0.transaction()?;
+        tx.execute("DELETE FROM overrides WHERE protocol=?1", [label(p)])?;
+        tx.execute("INSERT OR REPLACE INTO counter_reset(protocol,through_seq) SELECT protocol,MAX(seq) FROM failures WHERE protocol=?1 GROUP BY protocol", [label(p)])?;
+        tx.execute("DELETE FROM sources WHERE protocol=?1", [label(p)])?;
+        if p == Protocol::Rdp {
+            tx.execute("DELETE FROM sources WHERE protocol=?1", [RDP_NLA_KEY])?;
+        }
+        tx.commit()?;
+        m.engine.configure(p, cfg.policy.rule(p));
+        *self = next;
+        Ok(json!({"reset": true, "revision": new_rev}))
+    }
+
+    #[allow(dead_code)]
+    pub fn test_pattern(
+        &self,
+        index: usize,
+        path: Option<String>,
+        pattern: Option<String>,
+        sample: Option<String>,
+    ) -> Result<Value> {
+        let &p = Protocol::ALL.get(index).context("Unknown protocol")?;
+        let compiled = match pattern.as_deref() {
+            Some(expr) => {
+                ensure!(expr.len() <= 1024, "Pattern must be at most 1024 bytes");
+                let re = regex::RegexBuilder::new(expr)
+                    .size_limit(1024 * 1024)
+                    .build()
+                    .map_err(|e| anyhow::anyhow!("Invalid regex: {e}"))?;
+                ensure!(
+                    re.capture_names().flatten().any(|name| name == "ip"),
+                    "Pattern requires a named (?P<ip>...) capture group"
+                );
+                Some(re)
+            }
+            None => None,
+        };
+
+        let mut file_readable: Option<bool> = None;
+        let mut file_error: Option<String> = None;
+        let mut file_sample: Option<(String, String)> = None;
+
+        if let Some(raw_path) = path.as_deref() {
+            let safe = std::path::Path::new(raw_path).is_absolute()
+                && !raw_path.starts_with(r"\\")
+                && !raw_path.starts_with("//")
+                && !raw_path.contains('\0')
+                && raw_path.len() <= 1024;
+            if !safe {
+                file_readable = Some(false);
+                file_error = Some("Specify an absolute local log path".into());
+            } else {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let resolved = resolve_log_path(raw_path, now_secs);
+                match read_tail_sample(&resolved) {
+                    Ok(found) => {
+                        file_readable = Some(true);
+                        file_sample = found;
+                    }
+                    Err(err) => {
+                        file_readable = Some(false);
+                        file_error = Some(format!("{err:#}"));
+                    }
+                }
+            }
+        }
+
+        let explicit_sample = sample.filter(|s| !s.is_empty());
+        let (sample_used, matched_ip) = if let Some(s) = explicit_sample {
+            let ip = log_web::test_line(p, &s, compiled.as_ref());
+            (Some(s), ip)
+        } else if let Some((display_line, test_input)) = file_sample {
+            let ip = log_web::test_line(p, &test_input, compiled.as_ref());
+            (Some(display_line), ip)
+        } else {
+            (None, None)
+        };
+
+        Ok(json!({
+            "matched_ip": matched_ip.map(|ip| ip.to_string()),
+            "sample_used": sample_used,
+            "file_readable": file_readable,
+            "file_error": file_error,
+        }))
+    }
+
     pub fn poll(&mut self, m: &mut Monitor, now: u64, rescan: bool) -> Result<bool> {
+        if !self.stats_hydrated {
+            self.hydrate_stats(&m.db)?;
+        }
         let mut backlog = false;
         for p in Protocol::ALL {
             let s = &self.config.modules[&p];
             if !s.enabled {
                 continue;
             }
+            if p == Protocol::Rdp && s.path.is_none() {
+                let sec_prev = load_saved(&m.db, label(p))?;
+                let nla_prev = load_saved(&m.db, RDP_NLA_KEY)?;
+                let sec_res = event_batch(p, sec_prev.as_ref(), rescan);
+                let nla_res = rdp_nla_batch(nla_prev.as_ref(), rescan);
+                match (sec_res, nla_res) {
+                    (Ok(sec_batch), Ok(nla_batch)) => {
+                        self.errors.remove(&p);
+                        self.nla_active = true;
+                        self.rdp_note = None;
+                        backlog |= self.apply_primary_batch(m, p, sec_batch, now)?;
+                        backlog |= self.apply_aux_batch(m, p, RDP_NLA_KEY, nla_batch, now)?;
+                    }
+                    (Err(sec_err), Ok(nla_batch)) => {
+                        self.errors.remove(&p);
+                        self.nla_active = true;
+                        self.rdp_note = Some(format!(
+                            "Security log unavailable ({sec_err:#}); monitoring via RDP NLA (RdpCoreTS/Operational)"
+                        ));
+                        backlog |= self.apply_aux_batch(m, p, RDP_NLA_KEY, nla_batch, now)?;
+                    }
+                    (Ok(sec_batch), Err(nla_err)) => {
+                        self.errors.remove(&p);
+                        self.nla_active = false;
+                        self.rdp_note = Some(rdp_nla_fallback_note(&format!("{nla_err:#}")));
+                        backlog |= self.apply_primary_batch(m, p, sec_batch, now)?;
+                    }
+                    (Err(sec_err), Err(nla_err)) => {
+                        self.nla_active = false;
+                        self.rdp_note = None;
+                        self.errors.insert(
+                            p,
+                            format!("Security: {sec_err:#}; RDP NLA: {nla_err:#}"),
+                        );
+                    }
+                }
+                continue;
+            }
+            if p == Protocol::Rdp {
+                self.nla_active = false;
+                self.rdp_note = None;
+            }
             let key = label(p);
-            let previous =
-                m.db.0
-                    .query_row(
-                        "SELECT source,pos,header FROM sources WHERE protocol=?1",
-                        [key],
-                        |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, Option<u64>>(1)?,
-                                r.get::<_, Option<String>>(2)?,
-                            ))
-                        },
-                    )
-                    .optional()?;
+            let previous = load_saved(&m.db, key)?;
             let result = if let Some(path) = s.path.as_deref() {
                 file_batch(p, path, self.patterns.get(&p), previous.as_ref(), now)
             } else {
@@ -142,34 +391,180 @@ impl Sources {
                 Ok(b) => b,
             };
             self.errors.remove(&p);
-            if batch.reset {
-                m.db.0.execute("INSERT OR REPLACE INTO sources(protocol,source,pos,header) VALUES(?1,?2,?3,?4)",params![key,batch.source,batch.start,batch.header])?;
-            }
-            backlog |= batch.more;
-            for entry in batch.items {
-                match entry {
-                    Item::Header(pos, fields) => {
-                        m.db.0.execute(
-                            "UPDATE sources SET header=?2,pos=?3 WHERE protocol=?1",
-                            params![key, fields, pos],
-                        )?;
-                    }
-                    Item::Failure(ev) => {
-                        m.receive(p, ev, now)?;
-                    }
-                }
-            }
-            if batch.end > batch.start && m.db.cursor_for(p)? != Some(batch.end) {
-                m.db.checkpoint_for(p, batch.end)?;
-            }
+            backlog |= self.apply_primary_batch(m, p, batch, now)?;
         }
         Ok(backlog)
     }
+
+    /// Returns `true` if `ip` at `at` duplicates an RDP failure recorded on the
+    /// opposite channel within 3 seconds. Otherwise records `(at, is_nla)` and returns `false`.
+    fn is_rdp_cross_channel_dup(&mut self, ip: IpAddr, at: u64, is_nla: bool, now: u64) -> bool {
+        if self.recent_rdp.len() > 256 {
+            let cutoff = now.max(at).saturating_sub(60);
+            self.recent_rdp.retain(|_, (ts, _)| *ts >= cutoff);
+        }
+        if let Some(&(prev_at, prev_is_nla)) = self.recent_rdp.get(&ip)
+            && prev_is_nla != is_nla
+            && prev_at.abs_diff(at) <= 3
+        {
+            self.recent_rdp.remove(&ip);
+            return true;
+        }
+        self.recent_rdp.insert(ip, (at, is_nla));
+        false
+    }
+
+    fn apply_primary_batch(
+        &mut self,
+        m: &mut Monitor,
+        p: Protocol,
+        batch: Batch,
+        now: u64,
+    ) -> Result<bool> {
+        let key = label(p);
+        if batch.reset {
+            m.db.0.execute(
+                "INSERT OR REPLACE INTO sources(protocol,source,pos,header) VALUES(?1,?2,?3,?4)",
+                params![key, batch.source, batch.start, batch.header],
+            )?;
+        }
+        let dedup_rdp = p == Protocol::Rdp && batch.source == "event";
+        for entry in batch.items {
+            match entry {
+                Item::Header(pos, fields) => {
+                    m.db.0.execute(
+                        "UPDATE sources SET header=?2,pos=?3 WHERE protocol=?1",
+                        params![key, fields, pos],
+                    )?;
+                }
+                Item::Success(ip) => {
+                    m.engine.reset_attempts(ip, p);
+                }
+                Item::Failure(ev) => {
+                    if dedup_rdp
+                        && !m.db.cursor_for(p)?.is_some_and(|id| ev.record <= id)
+                        && let Some(raw_ip) = ev
+                            .ip
+                            .filter(|_| ev.at >= now.saturating_sub(m.retention))
+                    {
+                        let ip = guard_core::normalize(raw_ip);
+                        if self.is_rdp_cross_channel_dup(ip, ev.at, false, now) {
+                            m.db.checkpoint_for(p, ev.record)?;
+                            continue;
+                        }
+                    }
+                    if let Some(decision) = m.receive(p, ev, now)? {
+                        self.record_stat(p, m.last, decision);
+                    }
+                }
+            }
+        }
+        if batch.end > batch.start && m.db.cursor_for(p)? != Some(batch.end) {
+            m.db.checkpoint_for(p, batch.end)?;
+        }
+        Ok(batch.more)
+    }
+
+    fn apply_aux_batch(
+        &mut self,
+        m: &mut Monitor,
+        p: Protocol,
+        stream_key: &str,
+        batch: Batch,
+        now: u64,
+    ) -> Result<bool> {
+        if batch.reset {
+            m.db.set_source_cursor(stream_key, &batch.source, batch.start)?;
+        }
+        let dedup_rdp = p == Protocol::Rdp && stream_key == RDP_NLA_KEY;
+        for entry in batch.items {
+            if let Item::Failure(ev) = entry {
+                if dedup_rdp
+                    && !m
+                        .db
+                        .source_cursor(stream_key)?
+                        .is_some_and(|id| ev.record <= id)
+                    && let Some(raw_ip) = ev
+                        .ip
+                        .filter(|_| ev.at >= now.saturating_sub(m.retention))
+                {
+                    let ip = guard_core::normalize(raw_ip);
+                    if self.is_rdp_cross_channel_dup(ip, ev.at, true, now) {
+                        m.db.set_source_cursor(stream_key, &batch.source, ev.record)?;
+                        continue;
+                    }
+                }
+                if let Some((at, decision)) =
+                    receive_stream(m, stream_key, &batch.source, p, ev, now)?
+                {
+                    self.record_stat(p, at, decision);
+                }
+            }
+        }
+        if batch.end > batch.start && m.db.source_cursor(stream_key)? != Some(batch.end) {
+            m.db.set_source_cursor(stream_key, &batch.source, batch.end)?;
+        }
+        Ok(batch.more)
+    }
+}
+
+fn load_saved(db: &Store, key: &str) -> Result<Option<Saved>> {
+    Ok(db
+        .0
+        .query_row(
+            "SELECT source,pos,header FROM sources WHERE protocol=?1",
+            [key],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<u64>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            },
+        )
+        .optional()?)
+}
+
+fn receive_stream(
+    m: &mut Monitor,
+    stream_key: &str,
+    source_name: &str,
+    protocol: Protocol,
+    ev: Event,
+    now: u64,
+) -> Result<Option<(u64, crate::Decision)>> {
+    if m.db
+        .source_cursor(stream_key)?
+        .is_some_and(|id| ev.record <= id)
+    {
+        return Ok(None);
+    }
+    let Some(ip) = ev
+        .ip
+        .filter(|_| ev.at >= now.saturating_sub(m.retention))
+    else {
+        m.db.set_source_cursor(stream_key, source_name, ev.record)?;
+        return Ok(None);
+    };
+    let at = m.last.max(ev.at.min(now));
+    let ip = guard_core::normalize(ip);
+    m.last = at;
+    let decision = m
+        .engine
+        .failure(at, protocol, ip)
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    anyhow::ensure!(
+        m.db
+            .record_stream(stream_key, ev.record, at, ip, protocol, decision)?,
+        "concurrent observer on same database"
+    );
+    Ok(Some((at, decision)))
 }
 
 type Saved = (String, Option<u64>, Option<String>);
 enum Item {
     Failure(Event),
+    Success(IpAddr),
     Header(u64, String),
 }
 #[derive(Default)]
@@ -182,7 +577,6 @@ struct Batch {
     items: Vec<Item>,
     more: bool,
 }
-#[cfg(windows)]
 fn event_batch(p: Protocol, prev: Option<&Saved>, rescan: bool) -> Result<Batch> {
     let pos = prev.filter(|r| r.0 == "event").and_then(|r| r.1);
     let mut b = Batch {
@@ -215,12 +609,38 @@ fn event_batch(p: Protocol, prev: Option<&Saved>, rescan: bool) -> Result<Batch>
     }
     Ok(b)
 }
-#[cfg(not(windows))]
-fn event_batch(_: Protocol, _: Option<&Saved>, _: bool) -> Result<Batch> {
-    anyhow::bail!("Windows required")
+fn rdp_nla_batch(prev: Option<&Saved>, rescan: bool) -> Result<Batch> {
+    let pos = prev.filter(|r| r.0 == RDP_NLA_SOURCE).and_then(|r| r.1);
+    let mut b = Batch {
+        source: RDP_NLA_SOURCE.into(),
+        start: pos.unwrap_or_default(),
+        ..Batch::default()
+    };
+    if pos.is_none() || rescan {
+        let latest = events::poll_rdp_nla(None, 1)
+            .map_err(anyhow::Error::msg)?
+            .first()
+            .map_or(0, |e| e.record);
+        if pos.is_none() {
+            b.reset = true;
+            b.start = latest;
+            return Ok(b);
+        }
+        if latest < b.start {
+            b.reset = true;
+            b.start = 0;
+        }
+    }
+    let events = events::poll_rdp_nla(Some(b.start), 256).map_err(anyhow::Error::msg)?;
+    b.more = events.len() == 256;
+    for e in events {
+        b.end = e.record;
+        if e.ip.is_some() {
+            b.items.push(Item::Failure(e));
+        }
+    }
+    Ok(b)
 }
-
-#[cfg(windows)]
 fn identity(f: &File) -> Result<String> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -236,11 +656,6 @@ fn identity(f: &File) -> Result<String> {
         i.dwVolumeSerialNumber, i.nFileIndexHigh, i.nFileIndexLow
     ))
 }
-#[cfg(unix)]
-fn identity(f: &File) -> Result<String> {
-    use std::os::unix::fs::MetadataExt;
-    Ok(f.metadata()?.ino().to_string())
-}
 
 fn decode(data: &[u8], utf16: bool) -> String {
     if utf16 {
@@ -255,6 +670,86 @@ fn decode(data: &[u8], utf16: bool) -> String {
     } else {
         String::from_utf8_lossy(data).into_owned()
     }
+}
+
+fn resolve_log_path(path: &str, now: u64) -> String {
+    let Ok(secs) = i64::try_from(now) else {
+        return path.to_owned();
+    };
+    let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(secs) else {
+        return path.to_owned();
+    };
+    let date = dt.date();
+    let stamp = format!(
+        "{:04}{:02}{:02}",
+        date.year(),
+        u8::from(date.month()),
+        date.day()
+    );
+    path.replace("{yyyyMMdd}", &stamp)
+        .replace("{yyMMdd}", &stamp[2..])
+}
+
+fn read_tail_sample(resolved: &str) -> Result<Option<(String, String)>> {
+    let mut f = File::open(resolved).context("Cannot open local log")?;
+    let meta = f.metadata()?;
+    ensure!(meta.is_file(), "Not a regular file");
+    let len = meta.len();
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut bom = [0; 2];
+    let utf16 = f.read(&mut bom)? == 2 && bom == [255, 254];
+    let step = if utf16 { 2u64 } else { 1u64 };
+
+    // Inspect prefix for a W3C #Fields header if present.
+    f.rewind()?;
+    let prefix_len = len.min(65536) - (len.min(65536) % step);
+    let mut prefix = vec![0; prefix_len as usize];
+    f.read_exact(&mut prefix)?;
+    let prefix_text = decode(&prefix, utf16);
+    let mut header = prefix_text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .rfind(|l| l.starts_with("#Fields:"))
+        .map(String::from);
+
+    let tail_start = if len > 65536 {
+        let s = len - 65536;
+        s - (s % step)
+    } else {
+        0
+    };
+    f.seek(SeekFrom::Start(tail_start))?;
+    let tail_len = (len - tail_start) - ((len - tail_start) % step);
+    let mut tail = vec![0; tail_len as usize];
+    f.read_exact(&mut tail)?;
+    let tail_text = decode(&tail, utf16);
+    let tail_clean = tail_text.trim_start_matches('\u{feff}');
+    if let Some(h) = tail_clean.lines().rfind(|l| l.starts_with("#Fields:")) {
+        header = Some(h.to_owned());
+    }
+
+    let last_non_comment = tail_clean
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.starts_with('#'));
+    let last_line = last_non_comment.or_else(|| {
+        tail_clean
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+    });
+
+    Ok(last_line.map(|line| {
+        let test_input = match &header {
+            Some(h) if !line.starts_with('#') => format!("{h}\n{line}"),
+            _ => line.to_owned(),
+        };
+        (line.to_owned(), test_input)
+    }))
 }
 
 fn file_batch(
@@ -333,11 +828,18 @@ fn file_batch(
                 None
             }
         }) {
+            let at = log_web::parse_timestamp(line)
+                .map(|ts| ts.clamp(now.saturating_sub(86400), now))
+                .unwrap_or(now);
             b.items.push(Item::Failure(Event {
-                at: now,
+                at,
                 ip: Some(ip),
                 record: b.end,
             }));
+        } else if pattern.is_none()
+            && let Some(ip) = events::log_success(p, line)
+        {
+            b.items.push(Item::Success(ip));
         }
         if b.items.len() >= 256 {
             break;
@@ -485,5 +987,291 @@ mod tests {
         src.poll(&mut m, 53, false)?;
         assert_eq!(m.db.history(0)?.len(), 3);
         Ok(())
+    }
+
+    #[test]
+    fn reset_protocol_stats_test_pattern_and_nla_stream() -> Result<()> {
+        let (_, mut m, mut src) = setup()?;
+        let f = Temp::new("reset-and-test");
+        std::fs::write(&f.0, "init\n")?;
+
+        // Override RDP (index 0) with custom file rule
+        let res = src.configure(&mut m, 0, rule(&f, true))?;
+        assert_eq!(res["revision"], 1);
+        assert_eq!(src.status()[0]["overridden"], true);
+        assert_eq!(src.status()[0]["events_seen"], 0);
+        assert_eq!(src.status()[0]["blocks_triggered"], 0);
+        assert_eq!(src.status()[0]["nla_active"], false);
+
+        // Poll file with real timestamps and verify live stats + clamping
+        // 2026-01-02T03:04:05Z = 1767323045; now = 1767323100
+        let now = 1_767_323_100;
+        src.poll(&mut m, now - 10, false)?;
+        f.append(b"FAIL 198.51.100.10\nFAIL 198.51.100.10\n");
+        src.poll(&mut m, now, false)?;
+        let st = src.status();
+        assert_eq!(st[0]["events_seen"], 2);
+        assert_eq!(st[0]["blocks_triggered"], 1);
+        assert_eq!(st[0]["last_event_at"], now);
+
+        // Test pattern helper: explicit sample, file tail sample, and invalid regex
+        let tp = src.test_pattern(
+            0,
+            None,
+            Some(r"^FAIL (?P<ip>\S+)$".into()),
+            Some("FAIL 203.0.113.77".into()),
+        )?;
+        assert_eq!(tp["matched_ip"], "203.0.113.77");
+        assert_eq!(tp["sample_used"], "FAIL 203.0.113.77");
+
+        let tp_file = src.test_pattern(
+            0,
+            Some(f.0.display().to_string()),
+            Some(r"^FAIL (?P<ip>\S+)$".into()),
+            None,
+        )?;
+        assert_eq!(tp_file["file_readable"], true);
+        assert_eq!(tp_file["file_error"], Value::Null);
+        assert_eq!(tp_file["matched_ip"], "198.51.100.10");
+
+        assert!(
+            src.test_pattern(0, None, Some(r"^FAIL (\S+)$".into()), Some("FAIL 1.2.3.4".into()))
+                .is_err()
+        );
+
+        // Reset RDP back to TOML defaults
+        let reset = src.reset_protocol(&mut m, 0)?;
+        assert_eq!(reset["reset"], true);
+        assert_eq!(reset["revision"], 2);
+        let st_after = src.status();
+        assert_eq!(st_after[0]["overridden"], false);
+        assert_eq!(st_after[0]["threshold"], 3);
+        assert_eq!(st_after[0]["path"], Value::Null);
+        assert_eq!(m.engine.blocked().len(), 1);
+
+        // Independent NLA stream ingestion updates "rdp_nla" cursor without disturbing "rdp"
+        m.db.set_source_cursor("rdp", "event", 900_000)?;
+        m.db.set_source_cursor(RDP_NLA_KEY, RDP_NLA_SOURCE, 50)?;
+        let nla_ip: std::net::IpAddr = "203.0.113.99".parse().unwrap();
+        let batch = Batch {
+            source: RDP_NLA_SOURCE.into(),
+            reset: false,
+            start: 50,
+            end: 51,
+            header: None,
+            items: vec![Item::Failure(Event {
+                record: 51,
+                at: now + 5,
+                ip: Some(nla_ip),
+            })],
+            more: false,
+        };
+        src.apply_aux_batch(&mut m, Protocol::Rdp, RDP_NLA_KEY, batch, now + 5)?;
+        assert_eq!(m.db.source_cursor("rdp")?, Some(900_000));
+        assert_eq!(m.db.source_cursor(RDP_NLA_KEY)?, Some(51));
+        assert_eq!(src.status()[0]["events_seen"], 3);
+        Ok(())
+    }
+
+    #[test]
+    fn file_batch_extracts_and_clamps_timestamps() -> Result<()> {
+        let (_, mut m, mut src) = setup()?;
+        let f = Temp::new("timestamps");
+        std::fs::write(&f.0, "header\n")?;
+        // Use HTTP (index 2) with Apache Combined log format
+        let setting = Settings {
+            enabled: true,
+            threshold: 5,
+            path: Some(f.0.display().to_string()),
+            ..Settings::default()
+        };
+        src.configure(&mut m, 2, setting)?;
+        // 2026-01-02T03:04:05Z == 1767323045
+        let ts = 1_767_323_045;
+        let now = ts + 120;
+        src.poll(&mut m, ts, false)?;
+        f.append(
+            br#"203.0.113.20 - u [02/Jan/2026:03:04:05 +0000] "GET /secret HTTP/1.1" 401 0
+"#,
+        );
+        src.poll(&mut m, now, false)?;
+        let rows = m.db.history(0)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, ts);
+        assert_eq!(rows[0].1.to_string(), "203.0.113.20");
+        assert_eq!(rows[0].2, Protocol::Http);
+        Ok(())
+    }
+
+    #[test]
+    fn rdp_cross_channel_deduplication() -> Result<()> {
+        let (_, mut m, mut src) = setup()?;
+        // RDP default threshold is 3.
+        m.db.set_source_cursor("rdp", "event", 100)?;
+        m.db.set_source_cursor(RDP_NLA_KEY, RDP_NLA_SOURCE, 500)?;
+
+        let ip_dup: IpAddr = "203.0.113.41".parse().unwrap();
+        let ip_same: IpAddr = "203.0.113.42".parse().unwrap();
+        let ip_far: IpAddr = "203.0.113.43".parse().unwrap();
+
+        // 1) Same IP from Security + RdpCoreTS within 3s counts ONCE; cursor still advances.
+        let sec1 = Batch {
+            source: "event".into(),
+            reset: false,
+            start: 100,
+            end: 101,
+            header: None,
+            items: vec![Item::Failure(Event {
+                record: 101,
+                at: 1000,
+                ip: Some(ip_dup),
+            })],
+            more: false,
+        };
+        let nla1 = Batch {
+            source: RDP_NLA_SOURCE.into(),
+            reset: false,
+            start: 500,
+            end: 501,
+            header: None,
+            items: vec![Item::Failure(Event {
+                record: 501,
+                at: 1003,
+                ip: Some(ip_dup),
+            })],
+            more: false,
+        };
+        src.apply_primary_batch(&mut m, Protocol::Rdp, sec1, 1003)?;
+        src.apply_aux_batch(&mut m, Protocol::Rdp, RDP_NLA_KEY, nla1, 1003)?;
+        assert_eq!(src.status()[0]["events_seen"], 1);
+        assert_eq!(m.engine.active_attempts(Protocol::Rdp), 1);
+        assert_eq!(m.db.cursor_for(Protocol::Rdp)?, Some(101));
+        assert_eq!(m.db.source_cursor(RDP_NLA_KEY)?, Some(501));
+        assert_eq!(m.db.history_count()?, 1);
+
+        // 2) Same IP from the SAME channel twice within 1s counts TWICE (real brute force).
+        let sec_same = Batch {
+            source: "event".into(),
+            reset: false,
+            start: 101,
+            end: 103,
+            header: None,
+            items: vec![
+                Item::Failure(Event {
+                    record: 102,
+                    at: 1010,
+                    ip: Some(ip_same),
+                }),
+                Item::Failure(Event {
+                    record: 103,
+                    at: 1011,
+                    ip: Some(ip_same),
+                }),
+            ],
+            more: false,
+        };
+        src.apply_primary_batch(&mut m, Protocol::Rdp, sec_same, 1011)?;
+        assert_eq!(src.status()[0]["events_seen"], 3);
+        assert_eq!(m.engine.active_attempts(Protocol::Rdp), 3);
+
+        // 3) Same IP from opposite channels >= 4s apart counts TWICE.
+        let sec_far = Batch {
+            source: "event".into(),
+            reset: false,
+            start: 103,
+            end: 104,
+            header: None,
+            items: vec![Item::Failure(Event {
+                record: 104,
+                at: 1020,
+                ip: Some(ip_far),
+            })],
+            more: false,
+        };
+        let nla_far = Batch {
+            source: RDP_NLA_SOURCE.into(),
+            reset: false,
+            start: 501,
+            end: 502,
+            header: None,
+            items: vec![Item::Failure(Event {
+                record: 502,
+                at: 1024,
+                ip: Some(ip_far),
+            })],
+            more: false,
+        };
+        src.apply_primary_batch(&mut m, Protocol::Rdp, sec_far, 1024)?;
+        src.apply_aux_batch(&mut m, Protocol::Rdp, RDP_NLA_KEY, nla_far, 1024)?;
+        assert_eq!(src.status()[0]["events_seen"], 5);
+        assert_eq!(m.engine.active_attempts(Protocol::Rdp), 5);
+        assert_eq!(m.db.history_count()?, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_login_success_resets_counter_but_keeps_active_ban() -> Result<()> {
+        let (_, mut m, mut src) = setup()?;
+        let f = Temp::new("ssh-success");
+        std::fs::write(&f.0, "init\n")?;
+        // OpenSsh is index 9; threshold = 3
+        let setting = Settings {
+            enabled: true,
+            threshold: 3,
+            window: 300,
+            duration: 3600,
+            path: Some(f.0.display().to_string()),
+            pattern: None,
+            revision: 0,
+        };
+        src.configure(&mut m, 9, setting)?;
+        src.poll(&mut m, 100, false)?;
+
+        let user_ip: IpAddr = "203.0.113.60".parse().unwrap();
+        let banned_ip: IpAddr = "203.0.113.61".parse().unwrap();
+
+        // 2 failed attempts + 1 successful login resets the counter
+        f.append(
+            b"sshd: Failed password for alice from 203.0.113.60 port 50001 ssh2\n\
+              sshd: Failed password for alice from 203.0.113.60 port 50002 ssh2\n\
+              sshd: Accepted password for alice from 203.0.113.60 port 50003 ssh2\n",
+        );
+        src.poll(&mut m, 105, false)?;
+        assert!(!m.engine.blocked().contains(&user_ip));
+        assert_eq!(m.engine.active_attempts(Protocol::OpenSsh), 0);
+
+        // Next failure counts as 1 instead of triggering a ban (threshold = 3)
+        f.append(b"sshd: Failed password for alice from 203.0.113.60 port 50004 ssh2\n");
+        src.poll(&mut m, 106, false)?;
+        assert!(!m.engine.blocked().contains(&user_ip));
+        assert_eq!(m.engine.active_attempts(Protocol::OpenSsh), 1);
+
+        // Already-banned IP stays banned even if a success line is logged afterward
+        f.append(
+            b"sshd: Failed password for root from 203.0.113.61 port 60001 ssh2\n\
+              sshd: Failed password for root from 203.0.113.61 port 60002 ssh2\n\
+              sshd: Failed password for root from 203.0.113.61 port 60003 ssh2\n\
+              sshd: Accepted publickey for root from 203.0.113.61 port 60004 ssh2\n",
+        );
+        src.poll(&mut m, 110, false)?;
+        assert!(m.engine.blocked().contains(&banned_ip));
+        Ok(())
+    }
+
+    #[test]
+    fn win7_missing_nla_channel_note() {
+        assert_eq!(
+            rdp_nla_fallback_note(
+                "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational EvtQuery: The specified channel could not be found. (os error 15007)"
+            ),
+            RDP_NLA_MISSING_NOTE
+        );
+        assert_eq!(
+            rdp_nla_fallback_note("RdpCoreTS/Operational EvtQuery: ERROR_EVT_CHANNEL_NOT_FOUND"),
+            RDP_NLA_MISSING_NOTE
+        );
+        let other = rdp_nla_fallback_note("Access is denied. (os error 5)");
+        assert!(other.contains("Security 4625 only"));
+        assert!(other.contains("os error 5"));
     }
 }

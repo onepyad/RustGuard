@@ -1,11 +1,17 @@
 use super::client::Snapshot;
 use serde_json::Value;
-use std::ptr::{null, null_mut};
+use std::{
+    cmp::Ordering,
+    ptr::{null, null_mut},
+};
 use windows_sys::Win32::{
-    Foundation::HWND,
+    Foundation::{FILETIME, HWND, SYSTEMTIME},
     Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject, InvalidateRect},
+    System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
     UI::{Controls::*, WindowsAndMessaging::*},
 };
+
+pub const SOURCE_CENTRAL: &str = "Центральный сервер";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tab {
@@ -15,17 +21,32 @@ pub enum Tab {
     History,
 }
 
-fn columns(tab: Tab) -> &'static [(&'static str, i32)] {
-    match tab {
-        Tab::Blocked => &[
-            ("IP-адрес", 220),
-            ("Источник", 160),
+fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
+    match (tab, local) {
+        (Tab::Blocked, false) => &[
+            ("IP-адрес", 205),
+            ("Источник", 185),
             ("До (UTC)", 158),
-            ("Режим", 130),
+            ("Режим", 125),
         ],
-        Tab::Allow => &[("IP-адрес или сеть", 270), ("Источник", 220)],
-        Tab::Deny => &[("IP-адрес", 245), ("До (UTC)", 185)],
-        Tab::History => &[
+        (Tab::Blocked, true) => &[
+            ("IP-адрес", 205),
+            ("Источник", 185),
+            ("До (местн.)", 158),
+            ("Режим", 125),
+        ],
+        (Tab::Allow, _) => &[("IP-адрес или сеть", 270), ("Источник", 220)],
+        (Tab::Deny, false) => &[
+            ("IP-адрес", 225),
+            ("До (UTC)", 175),
+            ("Источник", 170),
+        ],
+        (Tab::Deny, true) => &[
+            ("IP-адрес", 225),
+            ("До (местн.)", 175),
+            ("Источник", 170),
+        ],
+        (Tab::History, false) => &[
             ("IP-адрес", 175),
             ("Дата (UTC)", 155),
             ("Протокол", 85),
@@ -33,17 +54,23 @@ fn columns(tab: Tab) -> &'static [(&'static str, i32)] {
             ("До (UTC)", 155),
             ("Запись", 95),
         ],
+        (Tab::History, true) => &[
+            ("IP-адрес", 175),
+            ("Дата (местн.)", 155),
+            ("Протокол", 85),
+            ("Решение", 145),
+            ("До (местн.)", 155),
+            ("Запись", 95),
+        ],
     }
 }
-fn date(v: &Value) -> String {
-    let Some(t) = v
-        .as_i64()
-        .and_then(|n| time::OffsetDateTime::from_unix_timestamp(n).ok())
-    else {
+
+fn format_utc_timestamp(unix_secs: i64) -> String {
+    let Some(t) = time::OffsetDateTime::from_unix_timestamp(unix_secs).ok() else {
         return "—".into();
     };
     format!(
-        "{:02}.{:02}.{} {:02}:{:02}:{:02}",
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
         t.day(),
         u8::from(t.month()),
         t.year(),
@@ -52,14 +79,170 @@ fn date(v: &Value) -> String {
         t.second()
     )
 }
-fn expiry(v: &Value) -> String {
+
+pub(crate) fn format_timestamp(unix_secs: i64, local: bool) -> String {
+    if !local {
+        return format_utc_timestamp(unix_secs);
+    }
+    const UNIX_TO_WIN_EPOCH_SECS: i64 = 11_644_473_600;
+    let Some(ticks) = unix_secs
+        .checked_add(UNIX_TO_WIN_EPOCH_SECS)
+        .filter(|&s| s >= 0)
+        .and_then(|s| (s as u64).checked_mul(10_000_000))
+    else {
+        return format_utc_timestamp(unix_secs);
+    };
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc_st = SYSTEMTIME::default();
+    let mut local_st = SYSTEMTIME::default();
+    // SAFETY: valid pointers to stack-allocated FILETIME and SYSTEMTIME structs.
+    let ok = unsafe {
+        FileTimeToSystemTime(&ft, &mut utc_st) != 0
+            && SystemTimeToTzSpecificLocalTime(null(), &utc_st, &mut local_st) != 0
+    };
+    if !ok {
+        return format_utc_timestamp(unix_secs);
+    }
+    format!(
+        "{:02}.{:02}.{:04} {:02}:{:02}:{:02}",
+        local_st.wDay,
+        local_st.wMonth,
+        local_st.wYear,
+        local_st.wHour,
+        local_st.wMinute,
+        local_st.wSecond
+    )
+}
+
+fn date(v: &Value, local: bool) -> String {
+    match v.as_i64() {
+        Some(n) => format_timestamp(n, local),
+        None => "—".into(),
+    }
+}
+
+fn expiry(v: &Value, local: bool) -> String {
     if v.is_null() {
         "Бессрочно".into()
     } else {
-        date(v)
+        date(v, local)
     }
 }
+
+fn parse_display_date(s: &str) -> Option<(u32, u32, u32, u32, u32, u32)> {
+    let (d, t) = s.split_once(' ')?;
+    let mut dp = d.split('.');
+    let day = dp.next()?.parse::<u32>().ok()?;
+    let month = dp.next()?.parse::<u32>().ok()?;
+    let year = dp.next()?.parse::<u32>().ok()?;
+    if dp.next().is_some() {
+        return None;
+    }
+    let mut tp = t.split(':');
+    let hour = tp.next()?.parse::<u32>().ok()?;
+    let min = tp.next()?.parse::<u32>().ok()?;
+    let sec = tp.next()?.parse::<u32>().ok()?;
+    if tp.next().is_some() {
+        return None;
+    }
+    Some((year, month, day, hour, min, sec))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum DateSortKey {
+    Empty,
+    Timestamp((u32, u32, u32, u32, u32, u32)),
+    Forever,
+    Other,
+}
+
+fn date_sort_key(s: &str) -> DateSortKey {
+    if s == "—" || s.is_empty() {
+        DateSortKey::Empty
+    } else if s == "Бессрочно" {
+        DateSortKey::Forever
+    } else if let Some(ts) = parse_display_date(s) {
+        DateSortKey::Timestamp(ts)
+    } else {
+        DateSortKey::Other
+    }
+}
+
+pub(crate) fn sort_rows(tab: Tab, rows: &mut [Vec<String>], col: usize, asc: bool) {
+    let is_numeric = matches!((tab, col), (Tab::History, 5));
+    let is_date = matches!(
+        (tab, col),
+        (Tab::Blocked, 2) | (Tab::Deny, 1) | (Tab::History, 1 | 4)
+    );
+    rows.sort_by(|a, b| {
+        let ca = a.get(col).map(String::as_str).unwrap_or("");
+        let cb = b.get(col).map(String::as_str).unwrap_or("");
+        let ord = if is_numeric {
+            match (ca.parse::<u64>(), cb.parse::<u64>()) {
+                (Ok(na), Ok(nb)) => na.cmp(&nb),
+                (Ok(_), Err(_)) => Ordering::Less,
+                (Err(_), Ok(_)) => Ordering::Greater,
+                (Err(_), Err(_)) => ca.cmp(cb),
+            }
+        } else if is_date {
+            date_sort_key(ca)
+                .cmp(&date_sort_key(cb))
+                .then_with(|| ca.cmp(cb))
+        } else {
+            ca.to_lowercase()
+                .cmp(&cb.to_lowercase())
+                .then_with(|| ca.cmp(cb))
+        };
+        if asc { ord } else { ord.reverse() }
+    });
+}
+
+fn header_text(label: &str, col: usize, sort_col: Option<usize>, sort_asc: bool) -> String {
+    if sort_col == Some(col) {
+        format!("{label} {}", if sort_asc { "▲" } else { "▼" })
+    } else {
+        label.to_owned()
+    }
+}
+
+fn csv_escape(field: &str) -> String {
+    if field.contains([',', '"', '\r', '\n']) {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_owned()
+    }
+}
+
+pub(crate) fn format_csv(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut out = String::from("\u{FEFF}");
+    for (i, h) in headers.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&csv_escape(h));
+    }
+    out.push_str("\r\n");
+    for row in rows {
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push_str(&csv_escape(cell));
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+#[cfg(test)]
 fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
+    rows_with_tz(tab, s, filter, false)
+}
+
+fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<String>> {
     let mut out = vec![];
     let deny = &s.lists["deny"];
     match tab {
@@ -70,23 +253,56 @@ fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
                 Some("cleanup") => "Очистка",
                 _ => "—",
             };
-            for ip in s.blocked["desired"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-            {
-                let (source, until) = match deny.get(ip) {
-                    Some(t) => ("Чёрный список", expiry(t)),
-                    None => ("Автоматически", "—".into()),
-                };
-                out.push(vec![ip.into(), source.into(), until, mode.into()]);
+            if let Some(details) = s.blocked["details"].as_array() {
+                for item in details {
+                    let ip = item["ip"].as_str().unwrap_or("—");
+                    let proto = item["protocol"]
+                        .as_str()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(str::to_uppercase);
+                    let src_kind = item["source"].as_str();
+                    let source = match src_kind {
+                        Some("deny") => "Чёрный список".to_owned(),
+                        Some("central_deny") => SOURCE_CENTRAL.to_owned(),
+                        Some("auto") | None => match proto {
+                            Some(p) => format!("Автоматически ({p})"),
+                            None => "Автоматически".to_owned(),
+                        },
+                        Some(other) => other.to_owned(),
+                    };
+                    let until = if matches!(src_kind, Some("deny" | "central_deny")) {
+                        expiry(&item["until"], local)
+                    } else if item["until"].is_null() {
+                        "—".to_owned()
+                    } else {
+                        date(&item["until"], local)
+                    };
+                    out.push(vec![ip.into(), source, until, mode.into()]);
+                }
+            } else {
+                let central_deny = &s.lists["central_deny"];
+                for ip in s.blocked["desired"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    let (source, until) = match deny.get(ip) {
+                        Some(t) => ("Чёрный список", expiry(t, local)),
+                        None => match central_deny.get(ip) {
+                            Some(t) => (SOURCE_CENTRAL, expiry(t, local)),
+                            None => ("Автоматически", "—".into()),
+                        },
+                    };
+                    out.push(vec![ip.into(), source.into(), until, mode.into()]);
+                }
             }
         }
         Tab::Allow => {
             for (k, label) in [
                 ("allow", "Белый список"),
                 ("trusted_config", "Настройки TOML"),
+                ("central_allow", SOURCE_CENTRAL),
             ] {
                 for ip in s.lists[k]
                     .as_array()
@@ -101,7 +317,12 @@ fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
         Tab::Deny => {
             if let Some(map) = deny.as_object() {
                 for (ip, t) in map {
-                    out.push(vec![ip.clone(), expiry(t)])
+                    out.push(vec![ip.clone(), expiry(t, local), "Локальный".into()])
+                }
+            }
+            if let Some(map) = s.lists["central_deny"].as_object() {
+                for (ip, t) in map {
+                    out.push(vec![ip.clone(), expiry(t, local), SOURCE_CENTRAL.into()])
                 }
             }
         }
@@ -117,10 +338,10 @@ fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
                 };
                 out.push(vec![
                     entry["ip"].as_str().unwrap_or("—").into(),
-                    date(&entry["at"]),
+                    date(&entry["at"], local),
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
                     decision.into(),
-                    date(&entry["until"]),
+                    date(&entry["until"], local),
                     entry["record"].to_string(),
                 ])
             }
@@ -138,6 +359,10 @@ pub struct Table {
     scale: f32,
     tab: Option<Tab>,
     rows: Vec<Vec<String>>,
+    sort_col: Option<usize>,
+    sort_asc: bool,
+    use_local_time: bool,
+    headers_dirty: bool,
 }
 impl Table {
     pub fn new(parent: HWND, scale: f32) -> Self {
@@ -157,8 +382,7 @@ impl Table {
                     | WS_TABSTOP
                     | LVS_REPORT
                     | LVS_SINGLESEL
-                    | LVS_SHOWSELALWAYS
-                    | LVS_NOSORTHEADER,
+                    | LVS_SHOWSELALWAYS,
                 0,
                 0,
                 1,
@@ -190,8 +414,36 @@ impl Table {
                 scale,
                 tab: None,
                 rows: vec![],
+                sort_col: None,
+                sort_asc: true,
+                use_local_time: false,
+                headers_dirty: false,
             }
         }
+    }
+    pub fn set_local_time(&mut self, local: bool) {
+        if self.use_local_time != local {
+            self.use_local_time = local;
+            self.headers_dirty = true;
+        }
+    }
+    pub fn toggle_sort(&mut self, col: usize) {
+        let Some(tab) = self.tab else {
+            return;
+        };
+        if col >= columns(tab, self.use_local_time).len() {
+            return;
+        }
+        if self.sort_col == Some(col) {
+            self.sort_asc = !self.sort_asc;
+        } else {
+            self.sort_col = Some(col);
+            self.sort_asc = true;
+        }
+        self.headers_dirty = true;
+    }
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
     }
     pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
@@ -207,15 +459,46 @@ impl Table {
                 LVNI_SELECTED as isize,
             )
         };
+        if i < 0 {
+            return None;
+        }
         self.rows.get(i as usize)
     }
+    pub fn selected_ip(&self) -> Option<String> {
+        self.selected_row().and_then(|r| r.first().cloned())
+    }
     pub fn selected(&self) -> Option<String> {
-        self.selected_row().map(|r| r[0].clone())
+        self.selected_ip()
+    }
+    pub fn selected_source(&self) -> Option<&str> {
+        let row = self.selected_row()?;
+        match self.tab? {
+            Tab::Blocked | Tab::Allow => row.get(1).map(String::as_str),
+            Tab::Deny => row.get(2).map(String::as_str),
+            Tab::History => None,
+        }
+    }
+    pub fn export_csv(&self) -> String {
+        let tab = self.tab.unwrap_or(Tab::Blocked);
+        let headers: Vec<&str> = columns(tab, self.use_local_time)
+            .iter()
+            .map(|(label, _)| *label)
+            .collect();
+        format_csv(&headers, &self.rows)
     }
     pub fn update(&mut self, tab: Tab, snapshot: Option<&Snapshot>, filter: &str) {
-        let next = snapshot.map(|s| rows(tab, s, filter)).unwrap_or_default();
         let changed = self.tab != Some(tab);
-        if !changed && self.rows == next {
+        if changed {
+            self.sort_col = None;
+            self.sort_asc = true;
+        }
+        let mut next = snapshot
+            .map(|s| rows_with_tz(tab, s, filter, self.use_local_time))
+            .unwrap_or_default();
+        if let Some(col) = self.sort_col {
+            sort_rows(tab, &mut next, col, self.sort_asc);
+        }
+        if !changed && !self.headers_dirty && self.rows == next {
             return;
         }
         let restore = if changed {
@@ -223,23 +506,27 @@ impl Table {
         } else {
             self.selected_row().and_then(|old| {
                 next.iter().position(|r| {
-                    r == old || (matches!(tab, Tab::Blocked | Tab::Deny) && r[0] == old[0])
+                    r == old
+                        || (tab == Tab::Blocked && r[0] == old[0])
+                        || (tab == Tab::Deny && r[0] == old[0] && r.get(2) == old.get(2))
                 })
             })
         };
         let h = self.hwnd;
+        let cols = columns(tab, self.use_local_time);
         // SAFETY: synchronous ListView messages copy all text before buffers expire.
         unsafe {
             SendMessageW(h, WM_SETREDRAW, 0, 0);
             if changed {
                 SendMessageW(h, LVM_DELETEALLITEMS, 0, 0);
                 if let Some(old) = self.tab {
-                    for _ in columns(old) {
+                    for _ in columns(old, self.use_local_time) {
                         SendMessageW(h, LVM_DELETECOLUMN, 0, 0);
                     }
                 }
-                for (i, (label, width)) in columns(tab).iter().enumerate() {
-                    let mut text: Vec<u16> = label.encode_utf16().chain([0]).collect();
+                for (i, (label, width)) in cols.iter().enumerate() {
+                    let title = header_text(label, i, self.sort_col, self.sort_asc);
+                    let mut text: Vec<u16> = title.encode_utf16().chain([0]).collect();
                     let col = LVCOLUMNW {
                         mask: LVCF_TEXT | LVCF_WIDTH,
                         cx: (*width as f32 * self.scale).round() as i32,
@@ -249,7 +536,19 @@ impl Table {
                     SendMessageW(h, LVM_INSERTCOLUMNW, i, &col as *const _ as isize);
                 }
                 self.rows.clear();
+            } else if self.headers_dirty {
+                for (i, (label, _)) in cols.iter().enumerate() {
+                    let title = header_text(label, i, self.sort_col, self.sort_asc);
+                    let mut text: Vec<u16> = title.encode_utf16().chain([0]).collect();
+                    let col = LVCOLUMNW {
+                        mask: LVCF_TEXT,
+                        pszText: text.as_mut_ptr(),
+                        ..Default::default()
+                    };
+                    SendMessageW(h, LVM_SETCOLUMNW, i, &col as *const _ as isize);
+                }
             }
+            self.headers_dirty = false;
             for i in (next.len()..self.rows.len()).rev() {
                 SendMessageW(h, LVM_DELETEITEM, i, 0);
             }
@@ -295,6 +594,7 @@ impl Table {
 mod tests {
     use super::*;
     use serde_json::json;
+
     #[test]
     fn displays_effective_sources_and_filters() {
         let s = Snapshot {
@@ -307,5 +607,190 @@ mod tests {
         assert_eq!(rows(Tab::Deny, &s, "")[0][1], "Бессрочно");
         assert_eq!(rows(Tab::Allow, &s, "toml")[0][0], "192.0.2.5/32");
         assert_eq!(rows(Tab::History, &s, "rdp")[0][1], "01.01.1970 00:00:00");
+    }
+
+    #[test]
+    fn displays_blocked_details_with_protocol_and_expiry() {
+        let s = Snapshot {
+            status: json!({"mode": "enforce"}),
+            blocked: json!({
+                "desired": ["198.51.100.10", "203.0.113.5", "203.0.113.6"],
+                "details": [
+                    {"ip": "198.51.100.10", "source": "auto", "protocol": "rdp", "until": 3600},
+                    {"ip": "203.0.113.5", "source": "deny", "protocol": null, "until": null},
+                    {"ip": "203.0.113.6", "source": "deny", "protocol": null, "until": 7200}
+                ]
+            }),
+            lists: json!({"deny": {}, "allow": [], "trusted_config": []}),
+            history: json!([]),
+        };
+        let all = rows(Tab::Blocked, &s, "");
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            all[0],
+            vec![
+                "198.51.100.10",
+                "Автоматически (RDP)",
+                "01.01.1970 01:00:00",
+                "Применение"
+            ]
+        );
+        assert_eq!(
+            all[1],
+            vec!["203.0.113.5", "Чёрный список", "Бессрочно", "Применение"]
+        );
+        assert_eq!(
+            all[2],
+            vec![
+                "203.0.113.6",
+                "Чёрный список",
+                "01.01.1970 02:00:00",
+                "Применение"
+            ]
+        );
+        assert_eq!(rows(Tab::Blocked, &s, "rdp").len(), 1);
+    }
+
+    #[test]
+    fn exports_rfc4180_csv_with_bom() {
+        let headers = ["IP-адрес", "Источник", "Примечание"];
+        let data = vec![
+            vec![
+                "192.0.2.1".into(),
+                "Автоматически (RDP)".into(),
+                "plain".into(),
+            ],
+            vec![
+                "198.51.100.9".into(),
+                "Чёрный, \"ручной\"".into(),
+                "line1\nline2".into(),
+            ],
+        ];
+        let csv = format_csv(&headers, &data);
+        assert!(csv.starts_with('\u{FEFF}'));
+        assert_eq!(
+            csv,
+            "\u{FEFF}IP-адрес,Источник,Примечание\r\n192.0.2.1,Автоматически (RDP),plain\r\n198.51.100.9,\"Чёрный, \"\"ручной\"\"\",\"line1\nline2\"\r\n"
+        );
+    }
+
+    #[test]
+    fn sorts_numeric_chronological_and_text_columns() {
+        let mut hist = vec![
+            vec![
+                "192.0.2.2".into(),
+                "02.01.2025 10:00:00".into(),
+                "SSH".into(),
+                "Учтено".into(),
+                "—".into(),
+                "100".into(),
+            ],
+            vec![
+                "192.0.2.1".into(),
+                "01.12.2024 09:00:00".into(),
+                "RDP".into(),
+                "Порог достигнут".into(),
+                "01.12.2024 10:00:00".into(),
+                "9".into(),
+            ],
+            vec![
+                "192.0.2.3".into(),
+                "01.02.2025 08:00:00".into(),
+                "FTP".into(),
+                "Учтено".into(),
+                "Бессрочно".into(),
+                "20".into(),
+            ],
+        ];
+
+        // Numeric column (Запись): 9 < 20 < 100 (not lexicographical "100" < "20" < "9")
+        sort_rows(Tab::History, &mut hist, 5, true);
+        let records_asc: Vec<&str> = hist.iter().map(|r| r[5].as_str()).collect();
+        assert_eq!(records_asc, vec!["9", "20", "100"]);
+
+        sort_rows(Tab::History, &mut hist, 5, false);
+        let records_desc: Vec<&str> = hist.iter().map(|r| r[5].as_str()).collect();
+        assert_eq!(records_desc, vec!["100", "20", "9"]);
+
+        // Chronological date column (Дата): 01.12.2024 < 02.01.2025 < 01.02.2025
+        sort_rows(Tab::History, &mut hist, 1, true);
+        let dates_asc: Vec<&str> = hist.iter().map(|r| r[1].as_str()).collect();
+        assert_eq!(
+            dates_asc,
+            vec![
+                "01.12.2024 09:00:00",
+                "02.01.2025 10:00:00",
+                "01.02.2025 08:00:00"
+            ]
+        );
+
+        // Expiry column (До): "—" < timestamp < "Бессрочно"
+        sort_rows(Tab::History, &mut hist, 4, true);
+        let until_asc: Vec<&str> = hist.iter().map(|r| r[4].as_str()).collect();
+        assert_eq!(until_asc, vec!["—", "01.12.2024 10:00:00", "Бессрочно"]);
+
+        // Header sort indicator
+        assert_eq!(header_text("IP-адрес", 0, Some(0), true), "IP-адрес ▲");
+        assert_eq!(header_text("IP-адрес", 0, Some(0), false), "IP-адрес ▼");
+        assert_eq!(header_text("IP-адрес", 0, Some(1), true), "IP-адрес");
+    }
+
+    #[test]
+    fn formats_utc_and_local_timestamps_and_headers() {
+        assert_eq!(format_timestamp(0, false), "01.01.1970 00:00:00");
+        assert_eq!(format_timestamp(1_700_000_000, false), "14.11.2023 22:13:20");
+        let local = format_timestamp(1_700_000_000, true);
+        assert!(parse_display_date(&local).is_some(), "local={local}");
+        assert_eq!(columns(Tab::Blocked, false)[2].0, "До (UTC)");
+        assert_eq!(columns(Tab::Blocked, true)[2].0, "До (местн.)");
+        assert_eq!(columns(Tab::History, false)[1].0, "Дата (UTC)");
+        assert_eq!(columns(Tab::History, true)[1].0, "Дата (местн.)");
+    }
+
+    #[test]
+    fn displays_central_allow_deny_and_blocked_entries() {
+        let s = Snapshot {
+            status: json!({"mode": "enforce"}),
+            blocked: json!({
+                "desired": ["198.51.100.77"],
+                "details": [
+                    {"ip": "198.51.100.77", "source": "central_deny", "protocol": null, "until": null}
+                ]
+            }),
+            lists: json!({
+                "allow": ["192.0.2.1"],
+                "trusted_config": [],
+                "central_allow": ["10.10.0.0/16"],
+                "deny": {"203.0.113.1": null},
+                "central_deny": {"198.51.100.77": 3600}
+            }),
+            history: json!([]),
+        };
+        let blocked = rows(Tab::Blocked, &s, "");
+        assert_eq!(
+            blocked,
+            vec![vec![
+                "198.51.100.77",
+                SOURCE_CENTRAL,
+                "Бессрочно",
+                "Применение"
+            ]]
+        );
+        let allow = rows(Tab::Allow, &s, "");
+        assert_eq!(
+            allow,
+            vec![
+                vec!["192.0.2.1", "Белый список"],
+                vec!["10.10.0.0/16", SOURCE_CENTRAL],
+            ]
+        );
+        let deny = rows(Tab::Deny, &s, "");
+        assert_eq!(
+            deny,
+            vec![
+                vec!["203.0.113.1", "Бессрочно", "Локальный"],
+                vec!["198.51.100.77", "01.01.1970 01:00:00", SOURCE_CENTRAL],
+            ]
+        );
     }
 }

@@ -1,10 +1,4 @@
-#[cfg(not(windows))]
-pub fn request(_: &crate::request::Request) -> anyhow::Result<serde_json::Value> {
-    anyhow::bail!("IPC requires Windows")
-}
-#[cfg(windows)]
 pub use pipe::{Server, request};
-#[cfg(windows)]
 pub(crate) mod pipe {
     use crate::request::Request;
     use anyhow::{Context, Result, ensure};
@@ -156,17 +150,28 @@ pub(crate) mod pipe {
                 })
             }
         }
+        pub fn is_connected(&self) -> bool {
+            self.connected.is_some()
+        }
+        #[allow(dead_code)]
         pub fn pump(&mut self, handler: impl FnOnce(Request) -> Result<Value>) -> Result<()> {
+            let _ = self.pump_activity(handler)?;
+            Ok(())
+        }
+        pub fn pump_activity(
+            &mut self,
+            handler: impl FnOnce(Request) -> Result<Value>,
+        ) -> Result<bool> {
             let h = self.file.as_raw_handle();
             if self.connected.is_none() {
                 // SAFETY: pipe is nonblocking and not overlapped.
                 if unsafe { ConnectNamedPipe(h, null_mut()) } == 0 {
                     match Error::last_os_error().raw_os_error().map(|n| n as u32) {
-                        Some(ERROR_PIPE_LISTENING) => return Ok(()),
+                        Some(ERROR_PIPE_LISTENING) => return Ok(false),
                         Some(ERROR_PIPE_CONNECTED) => {}
                         Some(ERROR_NO_DATA) => {
                             self.disconnect();
-                            return Ok(());
+                            return Ok(true);
                         }
                         _ => return Err(Error::last_os_error().into()),
                     }
@@ -178,15 +183,15 @@ pub(crate) mod pipe {
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(5))
             {
                 self.disconnect();
-                return Ok(());
+                return Ok(true);
             }
             match available(&self.file) {
-                Ok(0) => {}
+                Ok(0) => Ok(false),
                 Ok(n) if !self.answered && n <= 4096 => {
                     let mut buf = vec![0; n];
                     if self.file.read_exact(&mut buf).is_err() {
                         self.disconnect();
-                        return Ok(());
+                        return Ok(true);
                     }
                     let response = match serde_json::from_slice(&buf)
                         .map_err(anyhow::Error::from)
@@ -201,12 +206,15 @@ pub(crate) mod pipe {
                     }
                     self.answered = true;
                     if self.file.write(&bytes).ok() != Some(bytes.len()) {
-                        self.disconnect()
+                        self.disconnect();
                     }
+                    Ok(true)
                 }
-                _ => self.disconnect(),
+                _ => {
+                    self.disconnect();
+                    Ok(true)
+                }
             }
-            Ok(())
         }
         fn disconnect(&mut self) {
             // SAFETY: the server owns the pipe for this entire connection.

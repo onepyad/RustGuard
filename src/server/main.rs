@@ -1,0 +1,457 @@
+#![forbid(unsafe_code)]
+
+mod api;
+mod crypto;
+mod db;
+mod http;
+
+use anyhow::Result;
+use clap::Parser;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rustguard-server",
+    version,
+    about = "RustGuard Central Management Server & Web UI"
+)]
+struct Cli {
+    /// Address and port to listen on (env: RUSTGUARD_LISTEN)
+    #[arg(long)]
+    listen: Option<String>,
+
+    /// Path to SQLite database file (env: RUSTGUARD_DB)
+    #[arg(long)]
+    db: Option<PathBuf>,
+
+    /// Initial admin username (env: RUSTGUARD_ADMIN_USER)
+    #[arg(long)]
+    admin_user: Option<String>,
+
+    /// Initial admin password (env: RUSTGUARD_ADMIN_PASS; auto-generated if unset on first boot)
+    #[arg(long)]
+    admin_pass: Option<String>,
+
+    /// Public base URL used in Windows onboarding one-liners (env: RUSTGUARD_PUBLIC_URL)
+    #[arg(long)]
+    public_url: Option<String>,
+}
+
+fn env_non_empty(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    let listen = cli
+        .listen
+        .or_else(|| env_non_empty("RUSTGUARD_LISTEN"))
+        .unwrap_or_else(|| "0.0.0.0:8080".to_string());
+    let db_path = cli
+        .db
+        .or_else(|| env_non_empty("RUSTGUARD_DB").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("rustguard-server.sqlite3"));
+    let admin_user = cli
+        .admin_user
+        .or_else(|| env_non_empty("RUSTGUARD_ADMIN_USER"))
+        .unwrap_or_else(|| "admin".to_string());
+    let admin_pass = cli
+        .admin_pass
+        .or_else(|| env_non_empty("RUSTGUARD_ADMIN_PASS"));
+    let public_url = cli
+        .public_url
+        .or_else(|| env_non_empty("RUSTGUARD_PUBLIC_URL"));
+
+    let db = db::ServerDb::open(&db_path)?;
+    if let Some(generated_pw) = db.ensure_admin_user(&admin_user, admin_pass.as_deref())? {
+        println!("============================================================");
+        println!("RustGuard Server — первоначальная настройка администратора");
+        println!("  Логин:  {admin_user}");
+        println!("  Пароль: {generated_pw}");
+        println!("Сохраните пароль: он выводится только при первом запуске.");
+        println!("============================================================");
+    }
+
+    let state = Arc::new(api::AppState::new(db, public_url));
+    let state_handler = Arc::clone(&state);
+    let handle = http::start_server(&listen, move |req| {
+        api::handle_request(&state_handler, req)
+    })?;
+
+    println!(
+        "rustguard-server v{} listening on http://{} (db: {})",
+        env!("CARGO_PKG_VERSION"),
+        handle.addr,
+        db_path.display()
+    );
+
+    handle.wait();
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+    use std::time::Duration;
+
+    struct RawResp {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: String,
+    }
+
+    impl RawResp {
+        fn json(&self) -> Value {
+            serde_json::from_str(&self.body)
+                .unwrap_or_else(|e| panic!("invalid JSON ({e}): {}", self.body))
+        }
+
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+
+        fn cookie_pair(&self, name: &str) -> Option<String> {
+            for (k, v) in &self.headers {
+                if k.eq_ignore_ascii_case("set-cookie")
+                    && let Some(first) = v.split(';').next()
+                    && let Some((cn, _)) = first.split_once('=')
+                    && cn.trim() == name
+                {
+                    return Some(first.trim().to_string());
+                }
+            }
+            None
+        }
+    }
+
+    fn send_http(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&str>,
+    ) -> RawResp {
+        let mut stream = TcpStream::connect(addr).expect("connect to test server");
+        stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+        let body_bytes = body.unwrap_or("").as_bytes();
+        let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{k}: {v}\r\n"));
+        }
+        if body.is_some() {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        stream.write_all(req.as_bytes()).unwrap();
+        if !body_bytes.is_empty() {
+            stream.write_all(body_bytes).unwrap();
+        }
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body_part) = text
+            .split_once("\r\n\r\n")
+            .expect("HTTP response should contain header/body separator");
+        let mut lines = head.split("\r\n");
+        let status_line = lines.next().expect("status line");
+        let status: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status");
+        let mut headers = Vec::new();
+        for l in lines {
+            if let Some((k, v)) = l.split_once(':') {
+                headers.push((k.trim().to_string(), v.trim().to_string()));
+            }
+        }
+        RawResp {
+            status,
+            headers,
+            body: body_part.to_string(),
+        }
+    }
+
+    #[test]
+    fn full_http_flow_auth_agents_sync_and_share_bans() -> Result<()> {
+        let db = db::ServerDb::open_in_memory()?;
+        db.create_user_fast("admin", "test-pass-123")?;
+        let state = Arc::new(api::AppState::new(
+            db,
+            Some("https://guard.example.local".into()),
+        ));
+        let st = Arc::clone(&state);
+        let server = http::start_server("127.0.0.1:0", move |req| api::handle_request(&st, req))?;
+        let addr = server.addr;
+
+        // 1. Health & UI check + security headers
+        let health = send_http(addr, "GET", "/health", &[], None);
+        assert_eq!(health.status, 200);
+        assert_eq!(health.json()["ok"], true);
+        assert_eq!(health.header("x-content-type-options"), Some("nosniff"));
+        assert_eq!(health.header("x-frame-options"), Some("DENY"));
+
+        let ui = send_http(addr, "GET", "/", &[], None);
+        assert_eq!(ui.status, 200);
+        assert!(ui.body.contains("RustGuard"));
+
+        // 2. Unauthorized rejection (401)
+        let unauth_admin = send_http(addr, "GET", "/api/v1/admin/overview", &[], None);
+        assert_eq!(unauth_admin.status, 401);
+
+        let unauth_sync = send_http(addr, "POST", "/api/v1/agent/sync", &[], Some("{}"));
+        assert_eq!(unauth_sync.status, 401);
+
+        let bad_bearer = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", "Bearer nonexistent-token")],
+            Some("{}"),
+        );
+        assert_eq!(bad_bearer.status, 401);
+
+        // 3. Login with wrong password -> 401; correct password -> 200 + session cookie
+        let bad_login = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &[],
+            Some(&json!({"username":"admin","password":"wrong"}).to_string()),
+        );
+        assert_eq!(bad_login.status, 401);
+
+        let login = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &[],
+            Some(&json!({"username":"admin","password":"test-pass-123"}).to_string()),
+        );
+        assert_eq!(login.status, 200);
+        let cookie = login
+            .cookie_pair("rg_session")
+            .expect("rg_session cookie must be set");
+        let auth_hdr = [("Cookie", cookie.as_str())];
+
+        let me = send_http(addr, "GET", "/api/v1/auth/me", &auth_hdr, None);
+        assert_eq!(me.status, 200);
+        assert_eq!(me.json()["authenticated"], true);
+        assert_eq!(me.json()["username"], "admin");
+
+        // 4. Create profile with share_bans = true
+        let prof_body = json!({
+            "name": "Production Fleet",
+            "mode": "enforce",
+            "poll_secs": 3,
+            "retention_secs": 604800,
+            "share_bans": true,
+            "protocols": [
+                { "index": 0, "enabled": true, "threshold": 4, "window": 300, "duration": 7200, "path": null, "pattern": null }
+            ]
+        })
+        .to_string();
+        let prof_resp = send_http(addr, "POST", "/api/v1/admin/profiles", &auth_hdr, Some(&prof_body));
+        assert_eq!(prof_resp.status, 201, "profile create: {}", prof_resp.body);
+        let prof_id = prof_resp.json()["profile"]["id"].as_i64().unwrap();
+
+        // 5. Add global Allow CIDR & Deny IP
+        let add_allow = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/lists",
+            &auth_hdr,
+            Some(&json!({"allow": true, "address": "192.0.2.0/24", "scope": "global", "comment": "Office"}).to_string()),
+        );
+        assert_eq!(add_allow.status, 201);
+
+        let add_deny = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/lists",
+            &auth_hdr,
+            Some(&json!({"allow": false, "address": "198.51.100.7", "seconds": 3600, "scope": "global", "comment": "Manual"}).to_string()),
+        );
+        assert_eq!(add_deny.status, 201);
+
+        // 6. Create Agent A and Agent B
+        let create_a = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/agents",
+            &auth_hdr,
+            Some(&json!({"name": "WIN-SRV-01", "group_name": "prod", "profile_id": prof_id}).to_string()),
+        );
+        assert_eq!(create_a.status, 201);
+        let create_a_json = create_a.json();
+        let token_a = create_a_json["token"].as_str().unwrap().to_string();
+        let agent_a_id = create_a_json["agent"]["id"].as_i64().unwrap();
+        assert!(
+            create_a_json["install_cmd_modern"]
+                .as_str()
+                .unwrap()
+                .contains("https://guard.example.local")
+        );
+        assert!(
+            create_a_json["install_cmd_modern"]
+                .as_str()
+                .unwrap()
+                .contains("onepyad/RustGuard")
+        );
+
+        let create_b = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/agents",
+            &auth_hdr,
+            Some(&json!({"name": "WIN-SRV-02", "group_name": "prod", "profile_id": prof_id}).to_string()),
+        );
+        assert_eq!(create_b.status, 201);
+        let token_b = create_b.json()["token"].as_str().unwrap().to_string();
+
+        // 7. Agent A syncs: pushes event + shared_bans (one allowed IP, one attacker IP)
+        let now = db::now_secs();
+        let bearer_a = format!("Bearer {token_a}");
+        let sync_a_body = json!({
+            "agent_name": "WIN-SRV-01",
+            "hostname": "WIN-SRV-01",
+            "os_version": "Windows 10.0.22631",
+            "agent_version": "0.1.0",
+            "mode": "enforce",
+            "desired_count": 2,
+            "uptime_secs": 3600,
+            "lists_revision": 0,
+            "policy_revision": 0,
+            "protocols": [{ "index": 0, "enabled": true }],
+            "recent_events": [
+                { "seq": 101, "at": now, "ip": "203.0.113.5", "protocol": "rdp", "decision": "block", "until": now + 3600 }
+            ],
+            "shared_bans": [
+                { "ip": "203.0.113.5", "protocol": "rdp", "until": now + 3600 },
+                { "ip": "192.0.2.88", "protocol": "rdp", "until": now + 3600 }
+            ]
+        })
+        .to_string();
+        let sync_a = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", &bearer_a)],
+            Some(&sync_a_body),
+        );
+        assert_eq!(sync_a.status, 200, "sync A: {}", sync_a.body);
+        let sa_json = sync_a.json();
+        assert_eq!(sa_json["ok"], true);
+        assert_eq!(sa_json["agent_id"], agent_a_id);
+        assert!(sa_json["lists"].is_object());
+        assert!(sa_json["policy"].is_object());
+        assert_eq!(sa_json["policy"]["mode"], "enforce");
+        let list_rev = sa_json["lists_revision"].as_u64().unwrap();
+        let policy_rev = sa_json["policy_revision"].as_u64().unwrap();
+
+        // 8. Agent A re-syncs with matching revisions -> lists & policy must be null
+        let sync_a2 = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", &bearer_a)],
+            Some(
+                &json!({
+                    "agent_name": "WIN-SRV-01",
+                    "lists_revision": list_rev,
+                    "policy_revision": policy_rev
+                })
+                .to_string(),
+            ),
+        );
+        assert_eq!(sync_a2.status, 200);
+        assert!(sync_a2.json()["lists"].is_null());
+        assert!(sync_a2.json()["policy"].is_null());
+
+        // 9. Agent B syncs -> receives Agent A's shared ban (203.0.113.5), manual ban (198.51.100.7),
+        //    and does NOT receive 192.0.2.88 (protected by Allow 192.0.2.0/24!)
+        let bearer_b = format!("Bearer {token_b}");
+        let sync_b = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", &bearer_b)],
+            Some(&json!({"agent_name": "WIN-SRV-02", "lists_revision": 0, "policy_revision": 0}).to_string()),
+        );
+        assert_eq!(sync_b.status, 200);
+        let sb_lists = &sync_b.json()["lists"];
+        assert!(sb_lists["deny"].get("203.0.113.5").is_some());
+        assert!(sb_lists["deny"].get("198.51.100.7").is_some());
+        assert!(sb_lists["deny"].get("192.0.2.88").is_none());
+
+        // 10. Overview & Events reflect the fleet and attack log
+        let overview = send_http(addr, "GET", "/api/v1/admin/overview", &auth_hdr, None);
+        assert_eq!(overview.status, 200);
+        assert_eq!(overview.json()["total_agents"], 2);
+        assert_eq!(overview.json()["online_agents"], 2);
+        assert_eq!(overview.json()["events_24h"], 1);
+
+        let events = send_http(
+            addr,
+            "GET",
+            "/api/v1/admin/events?limit=50&q=203.0.113.5",
+            &auth_hdr,
+            None,
+        );
+        assert_eq!(events.status, 200);
+        assert_eq!(events.json()["events"].as_array().unwrap().len(), 1);
+
+        // 11. Rotate Agent A token -> old token rejected, new token accepted
+        let rotate = send_http(
+            addr,
+            "POST",
+            &format!("/api/v1/admin/agents/{agent_a_id}/rotate-token"),
+            &auth_hdr,
+            Some("{}"),
+        );
+        assert_eq!(rotate.status, 200);
+        let new_token_a = rotate.json()["token"].as_str().unwrap().to_string();
+        assert_ne!(new_token_a, token_a);
+
+        let old_sync = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", &bearer_a)],
+            Some("{}"),
+        );
+        assert_eq!(old_sync.status, 401);
+
+        let new_bearer_a = format!("Bearer {new_token_a}");
+        let new_sync = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", &new_bearer_a)],
+            Some("{}"),
+        );
+        assert_eq!(new_sync.status, 200);
+
+        // 12. Logout invalidates session
+        let logout = send_http(addr, "POST", "/api/v1/auth/logout", &auth_hdr, Some("{}"));
+        assert_eq!(logout.status, 200);
+        let after_logout = send_http(addr, "GET", "/api/v1/admin/overview", &auth_hdr, None);
+        assert_eq!(after_logout.status, 401);
+
+        server.shutdown();
+        Ok(())
+    }
+}

@@ -1,10 +1,30 @@
 //! Durable per-protocol cursors and atomic failure journal.
 use crate::Protocol;
-use rusqlite::{Connection, Error, Result, TransactionBehavior, params, types::Type};
-use std::{net::IpAddr, path::Path};
+use rusqlite::{
+    Connection, Error, OptionalExtension, Result, Transaction, TransactionBehavior, params,
+    types::Type,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    net::IpAddr,
+    path::Path,
+};
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct CentralSyncState {
+    pub lists_revision: u64,
+    pub policy_revision: u64,
+    pub last_event_seq: u64,
+    pub last_sync_at: Option<u64>,
+    pub last_error: Option<String>,
+}
 
 pub struct Store(pub(crate) Connection);
 type Recovered = (u64, IpAddr, Protocol, Option<u64>);
+pub type ProtocolStat = (u64, u64, Option<u64>);
 
 // Persist stable names independently of enum order and Debug output.
 pub fn label(protocol: Protocol) -> &'static str {
@@ -57,6 +77,17 @@ impl Store {
              CREATE TABLE IF NOT EXISTS overrides(
                 protocol TEXT PRIMARY KEY, settings TEXT NOT NULL
              ) STRICT;
+             CREATE TABLE IF NOT EXISTS meta(
+                key TEXT PRIMARY KEY, value TEXT NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS central_lists (
+                allow INTEGER NOT NULL CHECK(allow IN (0,1)),
+                address TEXT NOT NULL,
+                expires INTEGER CHECK(expires IS NULL OR (expires > 0 AND allow=0)),
+                PRIMARY KEY(allow, address)
+             ) STRICT;
+             CREATE INDEX IF NOT EXISTS central_lists_expiry ON central_lists(expires)
+             WHERE expires IS NOT NULL;
              CREATE TABLE IF NOT EXISTS counter_reset(protocol TEXT PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
              CREATE TRIGGER IF NOT EXISTS forget_module_reset AFTER DELETE ON failures
              BEGIN DELETE FROM counter_reset WHERE protocol=OLD.protocol AND through_seq=OLD.seq; END;
@@ -70,11 +101,21 @@ impl Store {
         self.cursor_for(Protocol::Rdp)
     }
     pub fn cursor_for(&self, p: Protocol) -> Result<Option<u64>> {
-        self.0.query_row(
-            "SELECT (SELECT pos FROM sources WHERE protocol=?1)",
-            [label(p)],
-            |r| r.get(0),
-        )
+        self.source_cursor(label(p))
+    }
+    pub fn source_cursor(&self, key: &str) -> Result<Option<u64>> {
+        self.0
+            .query_row("SELECT (SELECT pos FROM sources WHERE protocol=?1)", [key], |r| {
+                r.get(0)
+            })
+    }
+    pub fn set_source_cursor(&self, key: &str, source: &str, pos: u64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO sources(protocol,source,pos) VALUES(?1,?2,?3)
+             ON CONFLICT(protocol) DO UPDATE SET source=excluded.source, pos=excluded.pos",
+            params![key, source, pos],
+        )?;
+        Ok(())
     }
     pub fn checkpoint_for(&self, p: Protocol, pos: u64) -> Result<()> {
         self.0.execute(
@@ -83,6 +124,166 @@ impl Store {
             params![label(p), pos],
         )?;
         Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn get_mode_override(&self) -> Result<Option<String>> {
+        self.0
+            .query_row(
+                "SELECT value FROM meta WHERE key='mode_override'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+    #[allow(dead_code)]
+    pub fn set_mode_override(&self, mode: Option<&str>) -> Result<()> {
+        match mode {
+            Some(m) => {
+                self.0.execute(
+                    "INSERT INTO meta(key,value) VALUES('mode_override',?1)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    [m],
+                )?;
+            }
+            None => {
+                self.0
+                    .execute("DELETE FROM meta WHERE key='mode_override'", [])?;
+            }
+        }
+        Ok(())
+    }
+    #[allow(dead_code)]
+    pub fn is_autodiscovery_done(&self) -> Result<bool> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='autodiscovery_done'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")))
+    }
+
+    #[allow(dead_code)]
+    pub fn mark_autodiscovery_done(&self) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('autodiscovery_done','1')
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_override(&self, p: Protocol) -> Result<()> {
+        self.0
+            .execute("DELETE FROM overrides WHERE protocol=?1", [label(p)])?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_general_overrides(&self) -> Result<(Option<u64>, Option<u64>)> {
+        let read_u64 = |key: &str| -> Result<Option<u64>> {
+            match self
+                .0
+                .query_row("SELECT value FROM meta WHERE key=?1", [key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .optional()?
+            {
+                Some(raw) => raw
+                    .parse::<u64>()
+                    .map(Some)
+                    .map_err(|e| Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))),
+                None => Ok(None),
+            }
+        };
+        Ok((read_u64("poll_secs")?, read_u64("retention_secs")?))
+    }
+
+    #[allow(dead_code)]
+    pub fn set_general_overrides(&self, poll_secs: u64, retention_secs: u64) -> Result<()> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('poll_secs',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [poll_secs.to_string()],
+        )?;
+        tx.execute(
+            "INSERT INTO meta(key,value) VALUES('retention_secs',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [retention_secs.to_string()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn history_count(&self) -> Result<u64> {
+        self.0
+            .query_row("SELECT COUNT(*) FROM failures", [], |r| r.get(0))
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_history(&self) -> Result<usize> {
+        let tx = Transaction::new_unchecked(&self.0, TransactionBehavior::Immediate)?;
+        let deleted = tx.execute("DELETE FROM failures", [])?;
+        tx.execute("DELETE FROM reset_log", [])?;
+        tx.execute("DELETE FROM counter_reset", [])?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    #[allow(dead_code)]
+    pub fn query_history(
+        &self,
+        limit: u32,
+        offset: u32,
+        protocol: Option<&str>,
+        decision: Option<&str>,
+    ) -> Result<Vec<Value>> {
+        let mut stmt = self.0.prepare(
+            "SELECT record, at, ip, protocol, decision, until_at
+             FROM failures
+             WHERE (?1 IS NULL OR protocol = ?1)
+               AND (?2 IS NULL OR decision = ?2)
+             ORDER BY seq DESC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+        let rows = stmt.query_map(params![protocol, decision, limit, offset], |r| {
+            Ok(json!({
+                "record": r.get::<_, u64>(0)?,
+                "at": r.get::<_, u64>(1)?,
+                "ip": r.get::<_, String>(2)?,
+                "protocol": r.get::<_, String>(3)?,
+                "decision": r.get::<_, String>(4)?,
+                "until": r.get::<_, Option<u64>>(5)?,
+            }))
+        })?;
+        rows.collect()
+    }
+    pub fn protocol_stats(&self) -> Result<BTreeMap<Protocol, ProtocolStat>> {
+        let mut stmt = self.0.prepare(
+            "SELECT protocol, COUNT(*), SUM(CASE WHEN decision='would_block' THEN 1 ELSE 0 END), MAX(at)
+             FROM failures GROUP BY protocol",
+        )?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, u64>(1)?,
+                r.get::<_, u64>(2)?,
+                r.get::<_, Option<u64>>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (name, seen, blocks, last_at) = row?;
+            if let Some(p) = Protocol::ALL.into_iter().find(|&p| label(p) == name) {
+                out.insert(p, (seen, blocks, last_at));
+            }
+        }
+        Ok(out)
     }
     #[cfg(test)]
     pub fn checkpoint(&self, record: u64) -> Result<()> {
@@ -96,6 +297,20 @@ impl Store {
     /// False for a replay of the acknowledged prefix, even after pruning.
     pub fn record(
         &mut self,
+        record: u64,
+        at: u64,
+        ip: IpAddr,
+        protocol: Protocol,
+        decision: crate::Decision,
+    ) -> Result<bool> {
+        self.record_stream(label(protocol), record, at, ip, protocol, decision)
+    }
+
+    /// Records a failure under an explicit cursor stream key (e.g. `"rdp_nla"`)
+    /// while attributing the journal entry to `protocol`.
+    pub fn record_stream(
+        &mut self,
+        stream_key: &str,
         record: u64,
         at: u64,
         ip: IpAddr,
@@ -117,7 +332,7 @@ impl Store {
             "INSERT INTO sources(protocol,pos) VALUES(?1,?2)
              ON CONFLICT(protocol) DO UPDATE SET pos=excluded.pos
              WHERE sources.pos IS NULL OR sources.pos<excluded.pos",
-            params![label(protocol), record],
+            params![stream_key, record],
         )?;
         if changed == 0 {
             return Ok(false);
@@ -165,6 +380,191 @@ impl Store {
         self.0
             .execute("DELETE FROM failures WHERE at < ?1", [before])?;
         Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_central_override(&self) -> Result<Option<crate::config::CentralConfig>> {
+        match self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='central_config'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(raw) => serde_json::from_str(&raw)
+                .map(Some)
+                .map_err(|e| Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))),
+            None => Ok(None),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_central_override(&self, cfg: &crate::config::CentralConfig) -> Result<()> {
+        let raw = serde_json::to_string(cfg)
+            .map_err(|e| Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('central_config',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [raw],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn get_central_sync_state(&self) -> Result<CentralSyncState> {
+        match self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='central_state'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            Some(raw) => serde_json::from_str(&raw)
+                .map_err(|e| Error::FromSqlConversionFailure(0, Type::Text, Box::new(e))),
+            None => Ok(CentralSyncState::default()),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_central_sync_state(&self, state: &CentralSyncState) -> Result<()> {
+        let raw = serde_json::to_string(state)
+            .map_err(|e| Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('central_state',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [raw],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn replace_central_lists(
+        &mut self,
+        allow: &[String],
+        deny: &BTreeMap<String, Option<u64>>,
+    ) -> Result<()> {
+        let mut valid_allow = BTreeSet::new();
+        for entry in allow {
+            let net: guard_core::Network = entry
+                .parse()
+                .map_err(|e: &str| Error::ToSqlConversionFailure(e.into()))?;
+            valid_allow.insert(net.to_string());
+        }
+
+        let mut valid_deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        for (addr, &expires) in deny {
+            if expires == Some(0) {
+                return Err(Error::ToSqlConversionFailure(
+                    format!("invalid central deny expiry 0 for {addr}").into(),
+                ));
+            }
+            let raw_ip: IpAddr = addr.parse().map_err(|e| {
+                Error::ToSqlConversionFailure(format!("invalid central deny ip {addr}: {e}").into())
+            })?;
+            let ip = guard_core::normalize(raw_ip);
+            if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                return Err(Error::ToSqlConversionFailure(
+                    format!("refusing restricted central deny address: {ip}").into(),
+                ));
+            }
+            let key = ip.to_string();
+            valid_deny
+                .entry(key)
+                .and_modify(|prev| {
+                    *prev = match (*prev, expires) {
+                        (None, _) | (_, None) => None,
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                    };
+                })
+                .or_insert(expires);
+        }
+
+        let tx = self
+            .0
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM central_lists", [])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO central_lists(allow, address, expires) VALUES(?1, ?2, ?3)",
+            )?;
+            for net in &valid_allow {
+                stmt.execute(params![1i32, net, Option::<u64>::None])?;
+            }
+            for (ip, &expires) in &valid_deny {
+                stmt.execute(params![0i32, ip, expires])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
+    pub fn central_lists(&self, now: u64) -> Result<crate::lists::Lists> {
+        self.0
+            .execute("DELETE FROM central_lists WHERE expires <= ?1", [now])?;
+        let mut stmt = self.0.prepare(
+            "SELECT allow, address, expires FROM central_lists ORDER BY allow, address",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut lists = crate::lists::Lists::default();
+        while let Some(row) = rows.next()? {
+            let value: String = row.get(1)?;
+            if row.get::<_, bool>(0)? {
+                let net: guard_core::Network = value
+                    .parse()
+                    .map_err(|e: &str| Error::FromSqlConversionFailure(1, Type::Text, e.into()))?;
+                lists.allow.push(net);
+            } else {
+                let raw_ip: IpAddr = value
+                    .parse()
+                    .map_err(|e| Error::FromSqlConversionFailure(1, Type::Text, Box::new(e)))?;
+                let ip = guard_core::normalize(raw_ip);
+                if ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() {
+                    return Err(Error::FromSqlConversionFailure(
+                        1,
+                        Type::Text,
+                        format!("invalid central deny address: {ip}").into(),
+                    ));
+                }
+                lists.deny.insert(ip, row.get(2)?);
+            }
+        }
+        Ok(lists)
+    }
+
+    #[allow(dead_code)]
+    pub fn events_since_seq(&self, after_seq: u64, limit: u32) -> Result<Vec<(u64, Value)>> {
+        let mut stmt = self.0.prepare(
+            "SELECT seq, at, ip, protocol, decision, until_at
+             FROM failures
+             WHERE seq > ?1
+             ORDER BY seq ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![after_seq, limit], |r| {
+            let seq: u64 = r.get(0)?;
+            let at: u64 = r.get(1)?;
+            let ip: String = r.get(2)?;
+            let protocol: String = r.get(3)?;
+            let decision: String = r.get(4)?;
+            let until: Option<u64> = r.get(5)?;
+            Ok((
+                seq,
+                json!({
+                    "seq": seq,
+                    "at": at,
+                    "ip": ip,
+                    "protocol": protocol,
+                    "decision": decision,
+                    "until": until,
+                }),
+            ))
+        })?;
+        rows.collect()
     }
 }
 
@@ -220,6 +620,319 @@ mod tests {
             expected.push((42, ip, p));
         }
         assert_eq!(db.history(0)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn meta_secondary_cursors_stats_and_clear_override() -> Result<()> {
+        let mut db = Store::open(Path::new(":memory:"))?;
+        assert_eq!(db.get_mode_override()?, None);
+        db.set_mode_override(Some("enforce"))?;
+        assert_eq!(db.get_mode_override()?.as_deref(), Some("enforce"));
+        db.set_mode_override(Some("observe"))?;
+        assert_eq!(db.get_mode_override()?.as_deref(), Some("observe"));
+        db.set_mode_override(None)?;
+        assert_eq!(db.get_mode_override()?, None);
+
+        // Secondary stream cursor ("rdp_nla") must not collide with primary ("rdp").
+        let ip: IpAddr = "192.0.2.55".parse().unwrap();
+        db.set_source_cursor("rdp", "event", 500_000)?;
+        db.set_source_cursor("rdp_nla", "event:rdp_nla", 100)?;
+        assert_eq!(db.source_cursor("rdp")?, Some(500_000));
+        assert_eq!(db.source_cursor("rdp_nla")?, Some(100));
+
+        assert!(db.record_stream(
+            "rdp_nla",
+            101,
+            1000,
+            ip,
+            Protocol::Rdp,
+            crate::Decision::Counted(1)
+        )?);
+        assert!(!db.record_stream(
+            "rdp_nla",
+            101,
+            1001,
+            ip,
+            Protocol::Rdp,
+            crate::Decision::Counted(2)
+        )?);
+        assert!(db.record_stream(
+            "rdp_nla",
+            102,
+            1005,
+            ip,
+            Protocol::Rdp,
+            crate::Decision::BlockUntil(4605)
+        )?);
+        assert_eq!(db.source_cursor("rdp")?, Some(500_000));
+        assert_eq!(db.source_cursor("rdp_nla")?, Some(102));
+
+        let stats = db.protocol_stats()?;
+        assert_eq!(stats.get(&Protocol::Rdp), Some(&(2, 1, Some(1005))));
+        assert_eq!(stats.get(&Protocol::OpenSsh), None);
+
+        db.0.execute(
+            "INSERT INTO overrides(protocol,settings) VALUES('rdp','{}')",
+            [],
+        )?;
+        db.clear_override(Protocol::Rdp)?;
+        let count: i64 = db.0.query_row(
+            "SELECT COUNT(*) FROM overrides WHERE protocol='rdp'",
+            [],
+            |r| r.get(0),
+        )?;
+        assert_eq!(count, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn general_overrides_history_query_and_clear() -> anyhow::Result<()> {
+        let mut db = Store::open(Path::new(":memory:"))?;
+        db.init_lists()?;
+
+        // General overrides round-trip
+        assert_eq!(db.get_general_overrides()?, (None, None));
+        db.set_general_overrides(5, 86_400)?;
+        assert_eq!(db.get_general_overrides()?, (Some(5), Some(86_400)));
+        db.set_general_overrides(15, 172_800)?;
+        assert_eq!(db.get_general_overrides()?, (Some(15), Some(172_800)));
+
+        // Seed overrides, address_lists, sources, reset_log, counter_reset, and failures
+        db.0.execute(
+            "INSERT INTO overrides(protocol,settings) VALUES('rdp','{\"enabled\":true}')",
+            [],
+        )?;
+        db.change(true, true, "10.0.0.0/8", None)?;
+        let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+        let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+        assert!(db.record(1, 100, ip1, Protocol::Rdp, crate::Decision::Counted(1))?);
+        assert!(db.record(
+            2,
+            101,
+            ip1,
+            Protocol::Rdp,
+            crate::Decision::BlockUntil(3701)
+        )?);
+        assert!(db.record(10, 102, ip2, Protocol::OpenSsh, crate::Decision::Counted(1))?);
+        assert!(db.record(
+            11,
+            103,
+            ip2,
+            Protocol::OpenSsh,
+            crate::Decision::AlreadyBlocked
+        )?);
+        db.0.execute(
+            "INSERT INTO reset_log(ip,through_seq) VALUES(?1, 999)",
+            [ip1.to_string()],
+        )?;
+        db.0.execute(
+            "INSERT INTO counter_reset(protocol,through_seq) VALUES('rdp', 999)",
+            [],
+        )?;
+
+        assert_eq!(db.history_count()?, 4);
+
+        // Unfiltered pagination (newest first: seq 4, 3, 2, 1)
+        let page1 = db.query_history(2, 0, None, None)?;
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0]["record"], 11);
+        assert_eq!(page1[0]["protocol"], "openssh");
+        assert_eq!(page1[0]["decision"], "already_blocked");
+        assert!(page1[0]["until"].is_null());
+        assert_eq!(page1[1]["record"], 10);
+
+        let page2 = db.query_history(2, 2, None, None)?;
+        assert_eq!(page2.len(), 2);
+        assert_eq!(page2[0]["record"], 2);
+        assert_eq!(page2[0]["decision"], "would_block");
+        assert_eq!(page2[0]["until"], 3701);
+        assert_eq!(page2[1]["record"], 1);
+
+        // Filter by protocol
+        let rdp_only = db.query_history(10, 0, Some("rdp"), None)?;
+        assert_eq!(rdp_only.len(), 2);
+        assert!(rdp_only.iter().all(|r| r["protocol"] == "rdp"));
+
+        // Filter by decision
+        let counted_only = db.query_history(10, 0, None, Some("counted"))?;
+        assert_eq!(counted_only.len(), 2);
+        assert!(counted_only.iter().all(|r| r["decision"] == "counted"));
+
+        // Filter by protocol + decision
+        let exact = db.query_history(10, 0, Some("rdp"), Some("would_block"))?;
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0]["record"], 2);
+        assert_eq!(exact[0]["at"], 101);
+        assert_eq!(exact[0]["ip"], ip1.to_string());
+        assert_eq!(exact[0]["until"], 3701);
+
+        // clear_history wipes failures, reset_log, counter_reset but preserves sources, overrides, address_lists, meta
+        let deleted = db.clear_history()?;
+        assert_eq!(deleted, 4);
+        assert_eq!(db.history_count()?, 0);
+        assert!(db.query_history(10, 0, None, None)?.is_empty());
+
+        let reset_cnt: i64 = db
+            .0
+            .query_row("SELECT COUNT(*) FROM reset_log", [], |r| r.get(0))?;
+        let counter_cnt: i64 =
+            db.0.query_row("SELECT COUNT(*) FROM counter_reset", [], |r| r.get(0))?;
+        assert_eq!(reset_cnt, 0);
+        assert_eq!(counter_cnt, 0);
+
+        // Preserved tables
+        assert_eq!(db.cursor_for(Protocol::Rdp)?, Some(2));
+        assert_eq!(db.cursor_for(Protocol::OpenSsh)?, Some(11));
+        assert_eq!(db.get_general_overrides()?, (Some(15), Some(172_800)));
+        let override_cnt: i64 =
+            db.0.query_row("SELECT COUNT(*) FROM overrides", [], |r| r.get(0))?;
+        assert_eq!(override_cnt, 1);
+        assert_eq!(db.lists(200)?.allow.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn central_overrides_sync_state_lists_cache_and_events_since_seq() -> Result<()> {
+        let mut db = Store::open(Path::new(":memory:"))?;
+
+        // Central config override round-trip
+        assert_eq!(db.get_central_override()?, None);
+        let cfg = crate::config::CentralConfig {
+            enabled: true,
+            url: "https://central.example.local:8443".into(),
+            token: "test-token".into(),
+            agent_name: Some("win-srv-01".into()),
+            sync_secs: 60,
+            pull_settings: true,
+            pull_lists: true,
+            push_events: true,
+            share_bans: true,
+        };
+        db.set_central_override(&cfg)?;
+        assert_eq!(db.get_central_override()?, Some(cfg));
+
+        // Central sync state default & round-trip
+        assert_eq!(db.get_central_sync_state()?, CentralSyncState::default());
+        let state = CentralSyncState {
+            lists_revision: 7,
+            policy_revision: 3,
+            last_event_seq: 42,
+            last_sync_at: Some(1_767_323_000),
+            last_error: Some("temporary timeout".into()),
+        };
+        db.set_central_sync_state(&state)?;
+        assert_eq!(db.get_central_sync_state()?, state);
+
+        // Replace central lists: canonicalizes networks/IPs, merges duplicates, prunes expired
+        let allow = vec!["192.0.2.9/24".into(), "::ffff:192.0.2.1/120".into()];
+        let mut deny = BTreeMap::new();
+        deny.insert("::ffff:198.51.100.3".into(), Some(150));
+        deny.insert("198.51.100.3".into(), Some(200));
+        deny.insert("2001:db8::9".into(), None);
+        db.replace_central_lists(&allow, &deny)?;
+
+        let cached = db.central_lists(199)?;
+        assert_eq!(cached.allow, vec!["192.0.2.0/24".parse().unwrap()]);
+        assert_eq!(cached.deny.len(), 2);
+        assert_eq!(
+            cached.deny.get(&"198.51.100.3".parse().unwrap()),
+            Some(&Some(200))
+        );
+        assert_eq!(
+            cached.deny.get(&"2001:db8::9".parse().unwrap()),
+            Some(&None)
+        );
+
+        // Expiry at now=200 prunes the temporary deny entry while keeping permanent entry
+        let after_expiry = db.central_lists(200)?;
+        assert_eq!(after_expiry.allow.len(), 1);
+        assert_eq!(after_expiry.deny.len(), 1);
+        assert!(after_expiry.deny.contains_key(&"2001:db8::9".parse().unwrap()));
+
+        // Malformed inputs must fail without corrupting existing cached central_lists
+        for bad_ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "0.0.0.0",
+            "::",
+            "224.0.0.1",
+            "ff02::1",
+            "192.0.2.0/24",
+            "not-an-ip",
+        ] {
+            let mut bad_deny = BTreeMap::new();
+            bad_deny.insert(bad_ip.into(), None);
+            assert!(
+                db.replace_central_lists(&[], &bad_deny).is_err(),
+                "expected reject for deny={bad_ip}"
+            );
+        }
+        let mut zero_exp = BTreeMap::new();
+        zero_exp.insert("198.51.100.4".into(), Some(0));
+        assert!(db.replace_central_lists(&[], &zero_exp).is_err());
+        assert!(
+            db.replace_central_lists(&["::1/129".into()], &BTreeMap::new())
+                .is_err()
+        );
+        // Existing cache must still be intact after all rejected updates
+        let still_intact = db.central_lists(200)?;
+        assert_eq!(still_intact.allow.len(), 1);
+        assert_eq!(still_intact.deny.len(), 1);
+
+        // events_since_seq ascending pagination
+        let ip1: IpAddr = "203.0.113.1".parse().unwrap();
+        let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+        assert!(db.record(10, 500, ip1, Protocol::Rdp, crate::Decision::Counted(1))?);
+        assert!(db.record(
+            11,
+            501,
+            ip1,
+            Protocol::Rdp,
+            crate::Decision::BlockUntil(4101)
+        )?);
+        assert!(db.record(
+            20,
+            502,
+            ip2,
+            Protocol::Smtp,
+            crate::Decision::Counted(1)
+        )?);
+
+        let batch1 = db.events_since_seq(0, 2)?;
+        assert_eq!(batch1.len(), 2);
+        assert_eq!(batch1[0].0, 1);
+        assert_eq!(batch1[0].1["seq"], 1);
+        assert_eq!(batch1[0].1["at"], 500);
+        assert_eq!(batch1[0].1["ip"], "203.0.113.1");
+        assert_eq!(batch1[0].1["protocol"], "rdp");
+        assert_eq!(batch1[0].1["decision"], "counted");
+        assert!(batch1[0].1["until"].is_null());
+
+        assert_eq!(batch1[1].0, 2);
+        assert_eq!(batch1[1].1["decision"], "would_block");
+        assert_eq!(batch1[1].1["until"], 4101);
+
+        let batch2 = db.events_since_seq(batch1[1].0, 10)?;
+        assert_eq!(batch2.len(), 1);
+        assert_eq!(batch2[0].0, 3);
+        assert_eq!(batch2[0].1["protocol"], "smtp");
+        assert_eq!(batch2[0].1["ip"], "203.0.113.2");
+
+        assert!(db.events_since_seq(3, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn autodiscovery_flag_persists_in_meta() -> Result<()> {
+        let db = Store::open(Path::new(":memory:"))?;
+        assert!(!db.is_autodiscovery_done()?);
+        db.mark_autodiscovery_done()?;
+        assert!(db.is_autodiscovery_done()?);
+        // Idempotent second call
+        db.mark_autodiscovery_done()?;
+        assert!(db.is_autodiscovery_done()?);
         Ok(())
     }
 }

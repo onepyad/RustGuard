@@ -1,0 +1,1804 @@
+use crate::crypto;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use guard_core::{Network, Protocol, Rule, normalize};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const ONLINE_WINDOW_SECS: u64 = 120;
+pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
+pub const MAX_EVENTS_STORED: i64 = 50_000;
+pub const MAX_SYNC_BATCH: usize = 500;
+
+pub fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyProtocol {
+    pub index: usize,
+    pub enabled: bool,
+    pub threshold: u32,
+    pub window: u64,
+    pub duration: u64,
+    pub path: Option<String>,
+    pub pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PolicyProfileView {
+    pub id: i64,
+    pub name: String,
+    pub mode: String,
+    pub poll_secs: u64,
+    pub retention_secs: u64,
+    pub share_bans: bool,
+    pub protocols: Vec<PolicyProtocol>,
+    pub revision: u64,
+    pub updated_at: u64,
+    pub agent_count: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProfileInput {
+    pub name: String,
+    pub mode: String,
+    pub poll_secs: u64,
+    pub retention_secs: u64,
+    #[serde(default)]
+    pub share_bans: bool,
+    pub protocols: Vec<PolicyProtocol>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentView {
+    pub id: i64,
+    pub name: String,
+    pub hostname: String,
+    pub os_version: String,
+    pub agent_version: String,
+    pub group_name: String,
+    pub profile_id: Option<i64>,
+    pub profile_name: Option<String>,
+    pub mode: String,
+    pub desired_count: u64,
+    pub uptime_secs: u64,
+    pub protocols: serde_json::Value,
+    pub last_seen_at: Option<u64>,
+    pub online: bool,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentAuthRow {
+    pub id: i64,
+    pub name: String,
+    pub group_name: String,
+    pub profile_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GlobalListItem {
+    pub id: i64,
+    pub allow: bool,
+    pub address: String,
+    pub scope: String,
+    pub expires: Option<u64>,
+    pub source: String,
+    pub comment: String,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub agent_id: i64,
+    pub agent_name: String,
+    pub at: u64,
+    pub ip: String,
+    pub protocol: String,
+    pub decision: String,
+    pub until_at: Option<u64>,
+}
+
+#[derive(Debug, Default)]
+pub struct EventQuery {
+    pub limit: usize,
+    pub q: Option<String>,
+    pub agent_id: Option<i64>,
+    pub protocol: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TopIpStat {
+    pub ip: String,
+    pub count: i64,
+    pub last_seen: u64,
+    pub last_protocol: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct OverviewStats {
+    pub total_agents: i64,
+    pub online_agents: i64,
+    pub offline_agents: i64,
+    pub active_bans_fleet: i64,
+    pub global_allow_count: i64,
+    pub global_deny_count: i64,
+    pub events_24h: i64,
+    pub total_events: i64,
+    pub lists_revision: u64,
+    pub top_ips: Vec<TopIpStat>,
+    pub recent_events: Vec<EventRow>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SessionUser {
+    pub username: String,
+}
+
+// --- Shared Agent Sync Contract structs ---
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentSyncEvent {
+    #[serde(default)]
+    pub seq: Option<i64>,
+    pub at: u64,
+    pub ip: String,
+    pub protocol: String,
+    pub decision: String,
+    #[serde(default)]
+    pub until: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentSharedBan {
+    pub ip: String,
+    #[serde(default)]
+    pub protocol: String,
+    pub until: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AgentSyncRequest {
+    #[serde(default)]
+    pub agent_name: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub os_version: String,
+    #[serde(default)]
+    pub agent_version: String,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub desired_count: u64,
+    #[serde(default)]
+    pub uptime_secs: u64,
+    #[serde(default)]
+    pub lists_revision: u64,
+    #[serde(default)]
+    pub policy_revision: u64,
+    #[serde(default)]
+    pub protocols: serde_json::Value,
+    #[serde(default)]
+    pub recent_events: Vec<AgentSyncEvent>,
+    #[serde(default)]
+    pub shared_bans: Vec<AgentSharedBan>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentListsPayload {
+    pub allow: Vec<String>,
+    pub deny: BTreeMap<String, Option<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentPolicyPayload {
+    pub mode: String,
+    pub poll_secs: u64,
+    pub retention_secs: u64,
+    pub protocols: Vec<PolicyProtocol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentSyncResponse {
+    pub ok: bool,
+    pub server_time: u64,
+    pub agent_id: i64,
+    pub lists_revision: u64,
+    pub lists: Option<AgentListsPayload>,
+    pub policy_revision: u64,
+    pub policy: Option<AgentPolicyPayload>,
+}
+
+pub struct ServerDb {
+    conn: Connection,
+}
+
+impl ServerDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("create database dir {}", parent.display()))?;
+        }
+        let conn = Connection::open(path)
+            .with_context(|| format!("open SQLite database {}", path.display()))?;
+        Self::init(conn)
+    }
+
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = FULL;
+             PRAGMA foreign_keys = ON;
+             PRAGMA busy_timeout = 5000;",
+        )?;
+
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS sessions (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                expires_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+
+            CREATE TABLE IF NOT EXISTS policy_profiles (
+                id INTEGER PRIMARY KEY,
+                name TEXT UNIQUE NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'observe',
+                poll_secs INTEGER NOT NULL DEFAULT 2,
+                retention_secs INTEGER NOT NULL DEFAULT 604800,
+                share_bans INTEGER NOT NULL DEFAULT 0 CHECK(share_bans IN (0,1)),
+                protocols_json TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 1,
+                updated_at INTEGER NOT NULL
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS agents (
+                id INTEGER PRIMARY KEY,
+                name TEXT NOT NULL,
+                hostname TEXT NOT NULL DEFAULT '',
+                os_version TEXT NOT NULL DEFAULT '',
+                agent_version TEXT NOT NULL DEFAULT '',
+                token_hash TEXT UNIQUE NOT NULL,
+                group_name TEXT NOT NULL DEFAULT 'default',
+                profile_id INTEGER REFERENCES policy_profiles(id) ON DELETE SET NULL,
+                mode TEXT NOT NULL DEFAULT 'observe',
+                desired_count INTEGER NOT NULL DEFAULT 0,
+                uptime_secs INTEGER NOT NULL DEFAULT 0,
+                status_json TEXT NOT NULL DEFAULT '[]',
+                last_seen_at INTEGER,
+                created_at INTEGER NOT NULL
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS global_lists (
+                id INTEGER PRIMARY KEY,
+                allow INTEGER NOT NULL CHECK(allow IN (0,1)),
+                address TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'global',
+                expires INTEGER,
+                source TEXT NOT NULL DEFAULT 'manual',
+                comment TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                UNIQUE(allow, address, scope)
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_global_lists_expires
+                ON global_lists(expires) WHERE expires IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY,
+                agent_id INTEGER NOT NULL REFERENCES agents(id) ON DELETE CASCADE,
+                agent_name TEXT NOT NULL,
+                at INTEGER NOT NULL,
+                ip TEXT NOT NULL,
+                protocol TEXT NOT NULL,
+                decision TEXT NOT NULL,
+                until_at INTEGER,
+                agent_seq INTEGER
+            ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_events_at ON events(at DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_agent ON events(agent_id, at DESC);
+            CREATE INDEX IF NOT EXISTS idx_events_ip ON events(ip);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_events_agent_seq
+                ON events(agent_id, agent_seq) WHERE agent_seq IS NOT NULL;",
+        )?;
+
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('lists_revision', '1')",
+            [],
+        )?;
+
+        let db = Self { conn };
+        db.seed_default_profile(now_secs())?;
+        Ok(db)
+    }
+
+    fn seed_default_profile(&self, now: u64) -> Result<()> {
+        let count: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM policy_profiles", [], |r| r.get(0))?;
+        if count > 0 {
+            return Ok(());
+        }
+        let protocols = default_protocols();
+        let json = serde_json::to_string(&protocols)?;
+        self.conn.execute(
+            "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at)
+             VALUES(?1, 'observe', 2, 604800, 0, ?2, 1, ?3)",
+            params!["Windows Default", json, now as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Ensure an admin account exists. Returns `Some(generated_password)` ONLY when
+    /// a random password was auto-generated on first boot.
+    pub fn ensure_admin_user(
+        &self,
+        username: &str,
+        provided_password: Option<&str>,
+    ) -> Result<Option<String>> {
+        let uname = username.trim();
+        ensure!(!uname.is_empty(), "admin username must not be empty");
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM users WHERE username = ?1",
+                [uname],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.is_some() {
+            return Ok(None);
+        }
+        let (password, generated) = match provided_password.map(str::trim).filter(|s| !s.is_empty())
+        {
+            Some(p) => (p.to_string(), None),
+            None => {
+                let gen_pw = crypto::random_password(16);
+                (gen_pw.clone(), Some(gen_pw))
+            }
+        };
+        let hash = crypto::hash_password(&password);
+        self.conn.execute(
+            "INSERT INTO users(username, password_hash, created_at) VALUES(?1, ?2, ?3)",
+            params![uname, hash, now_secs() as i64],
+        )?;
+        Ok(generated)
+    }
+
+    #[cfg(test)]
+    pub fn create_user_fast(&self, username: &str, password: &str) -> Result<()> {
+        let hash = crypto::hash_password_with_iters(password, 1_000);
+        self.conn.execute(
+            "INSERT INTO users(username, password_hash, created_at) VALUES(?1, ?2, ?3)",
+            params![username, hash, now_secs() as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn login(&self, username: &str, password: &str, now: u64) -> Result<Option<String>> {
+        self.conn.execute(
+            "DELETE FROM sessions WHERE expires_at <= ?1",
+            [now as i64],
+        )?;
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, password_hash FROM users WHERE username = ?1",
+                [username.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((user_id, hash)) = row else {
+            return Ok(None);
+        };
+        if !crypto::verify_password(password, &hash) {
+            return Ok(None);
+        }
+        let token = crypto::random_hex(32);
+        let token_hash = crypto::hash_token(&token);
+        let expires_at = now.saturating_add(SESSION_TTL_SECS) as i64;
+        self.conn.execute(
+            "INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(?1, ?2, ?3)",
+            params![token_hash, user_id, expires_at],
+        )?;
+        Ok(Some(token))
+    }
+
+    pub fn validate_session(&self, token: &str, now: u64) -> Result<Option<SessionUser>> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let token_hash = crypto::hash_token(token);
+        let row: Option<(String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT u.username, s.expires_at
+                 FROM sessions s
+                 JOIN users u ON u.id = s.user_id
+                 WHERE s.token_hash = ?1",
+                [&token_hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((username, expires_at)) = row else {
+            return Ok(None);
+        };
+        if expires_at <= now as i64 {
+            self.conn
+                .execute("DELETE FROM sessions WHERE token_hash = ?1", [&token_hash])?;
+            return Ok(None);
+        }
+        Ok(Some(SessionUser { username }))
+    }
+
+    pub fn delete_session(&self, token: &str) -> Result<()> {
+        if token.is_empty() {
+            return Ok(());
+        }
+        let token_hash = crypto::hash_token(token);
+        self.conn
+            .execute("DELETE FROM sessions WHERE token_hash = ?1", [token_hash])?;
+        Ok(())
+    }
+
+    // --- Lists Revision Helpers ---
+
+    pub fn lists_revision(&self) -> Result<u64> {
+        let val: String = self.conn.query_row(
+            "SELECT value FROM meta WHERE key = 'lists_revision'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(val.parse().unwrap_or(1))
+    }
+
+    fn bump_lists_revision(&self) -> Result<u64> {
+        let next = self.lists_revision()?.saturating_add(1);
+        self.conn.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
+            [next.to_string()],
+        )?;
+        Ok(next)
+    }
+
+    pub fn purge_expired_lists(&self, now: u64) -> Result<u64> {
+        let deleted = self.conn.execute(
+            "DELETE FROM global_lists WHERE expires IS NOT NULL AND expires <= ?1",
+            [now as i64],
+        )?;
+        if deleted > 0 {
+            self.bump_lists_revision()
+        } else {
+            self.lists_revision()
+        }
+    }
+
+    // --- Agents ---
+
+    pub fn find_agent_by_token(&self, token: &str) -> Result<Option<AgentAuthRow>> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let token_hash = crypto::hash_token(token);
+        self.conn
+            .query_row(
+                "SELECT id, name, group_name, profile_id FROM agents WHERE token_hash = ?1",
+                [token_hash],
+                |r| {
+                    Ok(AgentAuthRow {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        group_name: r.get(2)?,
+                        profile_id: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_agents(&self, now: u64) -> Result<Vec<AgentView>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT a.id, a.name, a.hostname, a.os_version, a.agent_version,
+                    a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
+                    a.uptime_secs, a.status_json, a.last_seen_at, a.created_at
+             FROM agents a
+             LEFT JOIN policy_profiles p ON p.id = a.profile_id
+             ORDER BY a.id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| map_agent_row(r, now))?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_agent(&self, id: i64, now: u64) -> Result<Option<AgentView>> {
+        self.conn
+            .query_row(
+                "SELECT a.id, a.name, a.hostname, a.os_version, a.agent_version,
+                        a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
+                        a.uptime_secs, a.status_json, a.last_seen_at, a.created_at
+                 FROM agents a
+                 LEFT JOIN policy_profiles p ON p.id = a.profile_id
+                 WHERE a.id = ?1",
+                [id],
+                |r| map_agent_row(r, now),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn create_agent(
+        &self,
+        name: &str,
+        group_name: &str,
+        profile_id: Option<i64>,
+        now: u64,
+    ) -> Result<(AgentView, String)> {
+        let clean_name = validate_agent_name(name)?;
+        let clean_group = validate_group_name(group_name)?;
+        if let Some(pid) = profile_id {
+            ensure!(
+                self.profile_exists(pid)?,
+                "policy profile {pid} does not exist"
+            );
+        }
+        let token = crypto::random_hex(32);
+        let token_hash = crypto::hash_token(&token);
+        self.conn.execute(
+            "INSERT INTO agents(name, token_hash, group_name, profile_id, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5)",
+            params![clean_name, token_hash, clean_group, profile_id, now as i64],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        let view = self
+            .get_agent(id, now)?
+            .ok_or_else(|| anyhow!("failed to load newly created agent"))?;
+        Ok((view, token))
+    }
+
+    pub fn update_agent(
+        &self,
+        id: i64,
+        name: &str,
+        group_name: &str,
+        profile_id: Option<i64>,
+        now: u64,
+    ) -> Result<Option<AgentView>> {
+        let clean_name = validate_agent_name(name)?;
+        let clean_group = validate_group_name(group_name)?;
+        if let Some(pid) = profile_id {
+            ensure!(
+                self.profile_exists(pid)?,
+                "policy profile {pid} does not exist"
+            );
+        }
+        let changed = self.conn.execute(
+            "UPDATE agents SET name = ?1, group_name = ?2, profile_id = ?3 WHERE id = ?4",
+            params![clean_name, clean_group, profile_id, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_agent(id, now)
+    }
+
+    pub fn rotate_agent_token(&self, id: i64, now: u64) -> Result<Option<(AgentView, String)>> {
+        let token = crypto::random_hex(32);
+        let token_hash = crypto::hash_token(&token);
+        let changed = self.conn.execute(
+            "UPDATE agents SET token_hash = ?1 WHERE id = ?2",
+            params![token_hash, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let view = self
+            .get_agent(id, now)?
+            .ok_or_else(|| anyhow!("agent disappeared after token rotation"))?;
+        Ok(Some((view, token)))
+    }
+
+    pub fn delete_agent(&self, id: i64) -> Result<bool> {
+        let changed = self.conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    // --- Agent Sync ---
+
+    pub fn process_agent_sync(
+        &self,
+        agent: &AgentAuthRow,
+        req: &AgentSyncRequest,
+        now: u64,
+    ) -> Result<AgentSyncResponse> {
+        let tx = self.conn.unchecked_transaction()?;
+
+        let hostname = truncate(&req.hostname, 128);
+        let os_version = truncate(&req.os_version, 128);
+        let agent_version = truncate(&req.agent_version, 64);
+        let mode = match req.mode.trim().to_ascii_lowercase().as_str() {
+            "observe" | "enforce" | "cleanup" => req.mode.trim().to_ascii_lowercase(),
+            _ => "observe".to_string(),
+        };
+        let status_json = if req.protocols.is_array() {
+            serde_json::to_string(&req.protocols).unwrap_or_else(|_| "[]".to_string())
+        } else {
+            "[]".to_string()
+        };
+
+        tx.execute(
+            "UPDATE agents
+             SET hostname = ?1, os_version = ?2, agent_version = ?3,
+                 mode = ?4, desired_count = ?5, uptime_secs = ?6,
+                 status_json = ?7, last_seen_at = ?8
+             WHERE id = ?9",
+            params![
+                hostname,
+                os_version,
+                agent_version,
+                mode,
+                req.desired_count as i64,
+                req.uptime_secs as i64,
+                status_json,
+                now as i64,
+                agent.id
+            ],
+        )?;
+
+        // Insert recent events (deduplicated per agent_seq when provided)
+        if !req.recent_events.is_empty() {
+            let mut stmt = tx.prepare(
+                "INSERT OR IGNORE INTO events(agent_id, agent_name, at, ip, protocol, decision, until_at, agent_seq)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let display_name = if agent.name.is_empty() {
+                truncate(&req.agent_name, 80)
+            } else {
+                agent.name.clone()
+            };
+            for ev in req.recent_events.iter().take(MAX_SYNC_BATCH) {
+                let ip = truncate(ev.ip.trim(), 64);
+                if ip.is_empty() {
+                    continue;
+                }
+                let proto = truncate(ev.protocol.trim(), 32);
+                let decision = truncate(ev.decision.trim(), 32);
+                let until_at = ev.until.map(|u| u as i64);
+                stmt.execute(params![
+                    agent.id,
+                    &display_name,
+                    ev.at as i64,
+                    ip,
+                    proto,
+                    decision,
+                    until_at,
+                    ev.seq
+                ])?;
+            }
+            drop(stmt);
+
+            tx.execute(
+                "DELETE FROM events WHERE id <= (
+                    SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?1
+                )",
+                [MAX_EVENTS_STORED],
+            )?;
+        }
+
+        // Purge expired lists first
+        let mut list_changed = tx.execute(
+            "DELETE FROM global_lists WHERE expires IS NOT NULL AND expires <= ?1",
+            [now as i64],
+        )? > 0;
+
+        // Fetch assigned policy profile if any
+        let profile = match agent.profile_id {
+            Some(pid) => load_profile_in_tx(&tx, pid)?,
+            None => None,
+        };
+
+        // Import shared bans if assigned profile enables share_bans
+        if let Some(ref prof) = profile
+            && prof.share_bans
+            && !req.shared_bans.is_empty()
+        {
+            // Collect effective allow networks (global + agent group) so we never share-ban an allowed IP
+            let allow_nets = load_allow_networks_in_tx(&tx, &agent.group_name)?;
+            let source = format!("shared:{}", truncate(&agent.name, 48));
+
+            for ban in req.shared_bans.iter().take(MAX_SYNC_BATCH) {
+                if ban.until <= now {
+                    continue;
+                }
+                let Ok(canonical_ip) = validate_deny_address(&ban.ip) else {
+                    continue;
+                };
+                let Ok(parsed_ip) = canonical_ip.parse::<IpAddr>() else {
+                    continue;
+                };
+                if allow_nets.iter().any(|net| net.contains(parsed_ip)) {
+                    continue;
+                }
+
+                let existing: Option<Option<i64>> = tx
+                    .query_row(
+                        "SELECT expires FROM global_lists
+                         WHERE allow = 0 AND address = ?1 AND scope = 'global'",
+                        [&canonical_ip],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+
+                match existing {
+                    // Already permanently banned -> keep permanent
+                    Some(None) => {}
+                    // Already temporarily banned -> only extend if new deadline is later
+                    Some(Some(old_exp)) => {
+                        if (ban.until as i64) > old_exp {
+                            tx.execute(
+                                "UPDATE global_lists SET expires = ?1, source = ?2
+                                 WHERE allow = 0 AND address = ?3 AND scope = 'global'",
+                                params![ban.until as i64, &source, &canonical_ip],
+                            )?;
+                            list_changed = true;
+                        }
+                    }
+                    // Not yet in global deny -> insert
+                    None => {
+                        let proto_label = if ban.protocol.trim().is_empty() {
+                            "auto".to_string()
+                        } else {
+                            truncate(ban.protocol.trim(), 32)
+                        };
+                        let comment = format!("Автобан ({proto_label})");
+                        tx.execute(
+                            "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
+                             VALUES(0, ?1, 'global', ?2, ?3, ?4, ?5)",
+                            params![&canonical_ip, ban.until as i64, &source, comment, now as i64],
+                        )?;
+                        list_changed = true;
+                    }
+                }
+            }
+        }
+
+        let mut lists_revision: u64 = tx
+            .query_row(
+                "SELECT value FROM meta WHERE key = 'lists_revision'",
+                [],
+                |r| r.get::<_, String>(0),
+            )?
+            .parse()
+            .unwrap_or(1);
+
+        if list_changed {
+            lists_revision = lists_revision.saturating_add(1);
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
+                [lists_revision.to_string()],
+            )?;
+        }
+
+        let lists = if req.lists_revision != lists_revision {
+            Some(load_effective_lists_in_tx(&tx, &agent.group_name)?)
+        } else {
+            None
+        };
+
+        let (policy_revision, policy) = match profile {
+            Some(p) => {
+                let payload = if req.policy_revision != p.revision {
+                    Some(AgentPolicyPayload {
+                        mode: p.mode,
+                        poll_secs: p.poll_secs,
+                        retention_secs: p.retention_secs,
+                        protocols: p.protocols,
+                    })
+                } else {
+                    None
+                };
+                (p.revision, payload)
+            }
+            None => (0, None),
+        };
+
+        tx.commit()?;
+
+        Ok(AgentSyncResponse {
+            ok: true,
+            server_time: now,
+            agent_id: agent.id,
+            lists_revision,
+            lists,
+            policy_revision,
+            policy,
+        })
+    }
+
+    // --- Centralized Lists ---
+
+    pub fn list_global_lists(&self, now: u64) -> Result<(u64, Vec<GlobalListItem>)> {
+        let rev = self.purge_expired_lists(now)?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, allow, address, scope, expires, source, comment, created_at
+             FROM global_lists
+             ORDER BY allow ASC, created_at DESC, id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(GlobalListItem {
+                id: r.get(0)?,
+                allow: r.get::<_, i64>(1)? != 0,
+                address: r.get(2)?,
+                scope: r.get(3)?,
+                expires: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                source: r.get(5)?,
+                comment: r.get(6)?,
+                created_at: r.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        let mut items = Vec::new();
+        for item in rows {
+            items.push(item?);
+        }
+        Ok((rev, items))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_global_list(
+        &self,
+        allow: bool,
+        address: &str,
+        seconds: Option<u64>,
+        scope: &str,
+        source: &str,
+        comment: &str,
+        now: u64,
+    ) -> Result<(GlobalListItem, u64)> {
+        ensure!(
+            !(allow && seconds.is_some()),
+            "allow list entries do not support expiration"
+        );
+        let canonical = if allow {
+            validate_allow_address(address)?
+        } else {
+            validate_deny_address(address)?
+        };
+        let clean_scope = validate_scope(scope)?;
+        let clean_source = truncate(source.trim(), 64);
+        let clean_comment = truncate(comment.trim(), 256);
+        let expires = match seconds {
+            Some(0) => bail!("duration seconds must be positive"),
+            Some(secs) => Some(now.checked_add(secs).ok_or_else(|| anyhow!("expiry overflow"))?),
+            None => None,
+        };
+
+        self.conn.execute(
+            "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(allow, address, scope) DO UPDATE SET
+               expires = excluded.expires,
+               source = excluded.source,
+               comment = excluded.comment,
+               created_at = excluded.created_at",
+            params![
+                if allow { 1i64 } else { 0i64 },
+                &canonical,
+                &clean_scope,
+                expires.map(|v| v as i64),
+                &clean_source,
+                &clean_comment,
+                now as i64
+            ],
+        )?;
+
+        let rev = self.bump_lists_revision()?;
+        let item = self.conn.query_row(
+            "SELECT id, allow, address, scope, expires, source, comment, created_at
+             FROM global_lists
+             WHERE allow = ?1 AND address = ?2 AND scope = ?3",
+            params![if allow { 1i64 } else { 0i64 }, &canonical, &clean_scope],
+            |r| {
+                Ok(GlobalListItem {
+                    id: r.get(0)?,
+                    allow: r.get::<_, i64>(1)? != 0,
+                    address: r.get(2)?,
+                    scope: r.get(3)?,
+                    expires: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                    source: r.get(5)?,
+                    comment: r.get(6)?,
+                    created_at: r.get::<_, i64>(7)? as u64,
+                })
+            },
+        )?;
+        Ok((item, rev))
+    }
+
+    pub fn delete_global_list(&self, id: i64) -> Result<Option<u64>> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM global_lists WHERE id = ?1", [id])?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.bump_lists_revision()?))
+    }
+
+    // --- Policy Profiles ---
+
+    fn profile_exists(&self, id: i64) -> Result<bool> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM policy_profiles WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    pub fn list_profiles(&self) -> Result<Vec<PolicyProfileView>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
+                    p.share_bans, p.protocols_json, p.revision, p.updated_at,
+                    (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count
+             FROM policy_profiles p
+             ORDER BY p.id ASC",
+        )?;
+        let rows = stmt.query_map([], map_profile_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_profile(&self, id: i64) -> Result<Option<PolicyProfileView>> {
+        self.conn
+            .query_row(
+                "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
+                        p.share_bans, p.protocols_json, p.revision, p.updated_at,
+                        (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count
+                 FROM policy_profiles p
+                 WHERE p.id = ?1",
+                [id],
+                map_profile_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn create_profile(&self, input: &ProfileInput, now: u64) -> Result<PolicyProfileView> {
+        let validated = validate_profile_input(input)?;
+        let json = serde_json::to_string(&validated.protocols)?;
+        self.conn.execute(
+            "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            params![
+                validated.name,
+                validated.mode,
+                validated.poll_secs as i64,
+                validated.retention_secs as i64,
+                if validated.share_bans { 1i64 } else { 0i64 },
+                json,
+                now as i64
+            ],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_profile(id)?
+            .ok_or_else(|| anyhow!("failed to load newly created profile"))
+    }
+
+    pub fn update_profile(
+        &self,
+        id: i64,
+        input: &ProfileInput,
+        now: u64,
+    ) -> Result<Option<PolicyProfileView>> {
+        let validated = validate_profile_input(input)?;
+        let json = serde_json::to_string(&validated.protocols)?;
+        let changed = self.conn.execute(
+            "UPDATE policy_profiles
+             SET name = ?1, mode = ?2, poll_secs = ?3, retention_secs = ?4,
+                 share_bans = ?5, protocols_json = ?6, revision = revision + 1, updated_at = ?7
+             WHERE id = ?8",
+            params![
+                validated.name,
+                validated.mode,
+                validated.poll_secs as i64,
+                validated.retention_secs as i64,
+                if validated.share_bans { 1i64 } else { 0i64 },
+                json,
+                now as i64,
+                id
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_profile(id)
+    }
+
+    pub fn delete_profile(&self, id: i64) -> Result<bool> {
+        let changed = self
+            .conn
+            .execute("DELETE FROM policy_profiles WHERE id = ?1", [id])?;
+        Ok(changed > 0)
+    }
+
+    // --- Events & Overview ---
+
+    pub fn query_events(&self, filter: &EventQuery) -> Result<Vec<EventRow>> {
+        let limit = filter.limit.clamp(1, 500) as i64;
+        let q_like = filter
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!("%{}%", s.to_ascii_lowercase()));
+        let proto_filter = filter
+            .protocol
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_ascii_lowercase);
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, agent_id, agent_name, at, ip, protocol, decision, until_at
+             FROM events
+             WHERE (?1 IS NULL OR agent_id = ?1)
+               AND (?2 IS NULL OR LOWER(protocol) = ?2)
+               AND (?3 IS NULL OR LOWER(ip) LIKE ?3 OR LOWER(agent_name) LIKE ?3 OR LOWER(protocol) LIKE ?3 OR LOWER(decision) LIKE ?3)
+             ORDER BY at DESC, id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(
+            params![filter.agent_id, proto_filter, q_like, limit],
+            map_event_row,
+        )?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn overview(&self, now: u64) -> Result<OverviewStats> {
+        let lists_revision = self.purge_expired_lists(now)?;
+        let online_cutoff = now.saturating_sub(ONLINE_WINDOW_SECS) as i64;
+        let day_cutoff = now.saturating_sub(24 * 3600) as i64;
+
+        let total_agents: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
+        let online_agents: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM agents WHERE last_seen_at IS NOT NULL AND last_seen_at >= ?1",
+            [online_cutoff],
+            |r| r.get(0),
+        )?;
+        let active_bans_fleet: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(desired_count), 0) FROM agents WHERE last_seen_at IS NOT NULL AND last_seen_at >= ?1",
+            [online_cutoff],
+            |r| r.get(0),
+        )?;
+        let global_allow_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM global_lists WHERE allow = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let global_deny_count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM global_lists WHERE allow = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let events_24h: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE at >= ?1",
+            [day_cutoff],
+            |r| r.get(0),
+        )?;
+        let total_events: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+
+        let mut top_stmt = self.conn.prepare(
+            "SELECT ip, COUNT(*) AS cnt, MAX(at) AS last_at,
+                    (SELECT e2.protocol FROM events e2 WHERE e2.ip = e1.ip ORDER BY e2.at DESC, e2.id DESC LIMIT 1)
+             FROM events e1
+             WHERE at >= ?1
+             GROUP BY ip
+             ORDER BY cnt DESC, last_at DESC
+             LIMIT 10",
+        )?;
+        let top_rows = top_stmt.query_map([day_cutoff], |r| {
+            Ok(TopIpStat {
+                ip: r.get(0)?,
+                count: r.get(1)?,
+                last_seen: r.get::<_, i64>(2)? as u64,
+                last_protocol: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+            })
+        })?;
+        let mut top_ips = Vec::new();
+        for item in top_rows {
+            top_ips.push(item?);
+        }
+
+        let recent_events = self.query_events(&EventQuery {
+            limit: 15,
+            ..Default::default()
+        })?;
+
+        Ok(OverviewStats {
+            total_agents,
+            online_agents,
+            offline_agents: (total_agents - online_agents).max(0),
+            active_bans_fleet,
+            global_allow_count,
+            global_deny_count,
+            events_24h,
+            total_events,
+            lists_revision,
+            top_ips,
+            recent_events,
+        })
+    }
+}
+
+// --- Internal Row Mappers & Tx Helpers ---
+
+fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView> {
+    let status_raw: String = r.get(11)?;
+    let protocols = serde_json::from_str(&status_raw).unwrap_or_else(|_| serde_json::json!([]));
+    let last_seen_at: Option<u64> = r.get::<_, Option<i64>>(12)?.map(|v| v as u64);
+    let online = last_seen_at.is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_WINDOW_SECS);
+    Ok(AgentView {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        hostname: r.get(2)?,
+        os_version: r.get(3)?,
+        agent_version: r.get(4)?,
+        group_name: r.get(5)?,
+        profile_id: r.get(6)?,
+        profile_name: r.get(7)?,
+        mode: r.get(8)?,
+        desired_count: r.get::<_, i64>(9)?.max(0) as u64,
+        uptime_secs: r.get::<_, i64>(10)?.max(0) as u64,
+        protocols,
+        last_seen_at,
+        online,
+        created_at: r.get::<_, i64>(13)? as u64,
+    })
+}
+
+fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyProfileView> {
+    let raw_proto: String = r.get(6)?;
+    let protocols = serde_json::from_str(&raw_proto).unwrap_or_else(|_| default_protocols());
+    Ok(PolicyProfileView {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        mode: r.get(2)?,
+        poll_secs: r.get::<_, i64>(3)?.max(1) as u64,
+        retention_secs: r.get::<_, i64>(4)?.max(1) as u64,
+        share_bans: r.get::<_, i64>(5)? != 0,
+        protocols,
+        revision: r.get::<_, i64>(7)?.max(1) as u64,
+        updated_at: r.get::<_, i64>(8)? as u64,
+        agent_count: r.get(9)?,
+    })
+}
+
+fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    Ok(EventRow {
+        id: r.get(0)?,
+        agent_id: r.get(1)?,
+        agent_name: r.get(2)?,
+        at: r.get::<_, i64>(3)? as u64,
+        ip: r.get(4)?,
+        protocol: r.get(5)?,
+        decision: r.get(6)?,
+        until_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
+    })
+}
+
+fn load_profile_in_tx(tx: &Connection, id: i64) -> Result<Option<PolicyProfileView>> {
+    tx.query_row(
+        "SELECT id, name, mode, poll_secs, retention_secs,
+                share_bans, protocols_json, revision, updated_at, 0
+         FROM policy_profiles WHERE id = ?1",
+        [id],
+        map_profile_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn load_allow_networks_in_tx(tx: &Connection, group_name: &str) -> Result<Vec<Network>> {
+    let mut stmt = tx.prepare(
+        "SELECT address FROM global_lists
+         WHERE allow = 1 AND (scope = 'global' OR scope = ?1)",
+    )?;
+    let rows = stmt.query_map([group_name], |r| r.get::<_, String>(0))?;
+    let mut nets = Vec::new();
+    for addr in rows.flatten() {
+        if let Ok(net) = addr.parse::<Network>() {
+            nets.push(net);
+        }
+    }
+    Ok(nets)
+}
+
+fn load_effective_lists_in_tx(tx: &Connection, group_name: &str) -> Result<AgentListsPayload> {
+    let mut stmt = tx.prepare(
+        "SELECT allow, address, expires
+         FROM global_lists
+         WHERE scope = 'global' OR scope = ?1
+         ORDER BY allow DESC, address ASC",
+    )?;
+    let mut allow_set = BTreeSet::new();
+    let mut deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut rows = stmt.query([group_name])?;
+    while let Some(row) = rows.next()? {
+        let is_allow = row.get::<_, i64>(0)? != 0;
+        let addr: String = row.get(1)?;
+        let exp: Option<u64> = row.get::<_, Option<i64>>(2)?.map(|v| v as u64);
+        if is_allow {
+            allow_set.insert(addr);
+        } else {
+            deny.entry(addr)
+                .and_modify(|existing| match (*existing, exp) {
+                    (None, _) | (_, None) => *existing = None,
+                    (Some(a), Some(b)) => *existing = Some(a.max(b)),
+                })
+                .or_insert(exp);
+        }
+    }
+    Ok(AgentListsPayload {
+        allow: allow_set.into_iter().collect(),
+        deny,
+    })
+}
+
+// --- Validation Helpers ---
+
+pub fn validate_allow_address(value: &str) -> Result<String> {
+    let net = value
+        .trim()
+        .parse::<Network>()
+        .map_err(|e| anyhow!("invalid allow CIDR/IP '{}': {e}", value.trim()))?;
+    Ok(net.to_string())
+}
+
+pub fn validate_deny_address(value: &str) -> Result<String> {
+    let parsed: IpAddr = value
+        .trim()
+        .parse()
+        .map_err(|_| anyhow!("invalid deny IP address '{}'", value.trim()))?;
+    let ip = normalize(parsed);
+    ensure!(
+        !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
+        "forbidden deny address (loopback/unspecified/multicast): {ip}"
+    );
+    Ok(ip.to_string())
+}
+
+pub fn validate_scope(scope: &str) -> Result<String> {
+    let s = scope.trim();
+    if s.is_empty() {
+        return Ok("global".to_string());
+    }
+    ensure!(s.len() <= 64, "scope too long (max 64 chars)");
+    ensure!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+        "scope may only contain ASCII letters, digits, '-', '_', '.'"
+    );
+    Ok(s.to_string())
+}
+
+fn validate_agent_name(name: &str) -> Result<String> {
+    let s = name.trim();
+    ensure!(!s.is_empty() && s.len() <= 80, "agent name must be 1..=80 chars");
+    Ok(s.to_string())
+}
+
+fn validate_group_name(group: &str) -> Result<String> {
+    let s = group.trim();
+    if s.is_empty() {
+        return Ok("default".to_string());
+    }
+    ensure!(s.len() <= 64, "group name too long (max 64 chars)");
+    ensure!(
+        s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
+        "group name may only contain ASCII letters, digits, '-', '_', '.'"
+    );
+    Ok(s.to_string())
+}
+
+struct ValidatedProfile {
+    name: String,
+    mode: String,
+    poll_secs: u64,
+    retention_secs: u64,
+    share_bans: bool,
+    protocols: Vec<PolicyProtocol>,
+}
+
+fn validate_profile_input(input: &ProfileInput) -> Result<ValidatedProfile> {
+    let name = input.name.trim();
+    ensure!(
+        !name.is_empty() && name.len() <= 80,
+        "profile name must be 1..=80 chars"
+    );
+    let mode = match input.mode.trim().to_ascii_lowercase().as_str() {
+        "observe" => "observe".to_string(),
+        "enforce" => "enforce".to_string(),
+        "cleanup" => "cleanup".to_string(),
+        other => bail!("invalid firewall mode '{other}': expected observe, enforce, or cleanup"),
+    };
+    ensure!(
+        (1..=60).contains(&input.poll_secs),
+        "poll_secs must be between 1 and 60"
+    );
+
+    let mut by_index: BTreeMap<usize, PolicyProtocol> = default_protocols()
+        .into_iter()
+        .map(|p| (p.index, p))
+        .collect();
+    let mut seen = BTreeSet::new();
+    for raw in &input.protocols {
+        ensure!(
+            raw.index < Protocol::ALL.len(),
+            "protocol index {} out of range (0..{})",
+            raw.index,
+            Protocol::ALL.len()
+        );
+        ensure!(
+            seen.insert(raw.index),
+            "duplicate protocol index {}",
+            raw.index
+        );
+        let mut clean = raw.clone();
+        clean.path = clean
+            .path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        clean.pattern = clean
+            .pattern
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        validate_protocol(&clean)?;
+        by_index.insert(clean.index, clean);
+    }
+
+    let mut max_window = 0u64;
+    let mut max_ban = 0u64;
+    for p in by_index.values() {
+        if p.enabled {
+            max_window = max_window.max(p.window);
+            max_ban = max_ban.max(p.duration);
+        }
+    }
+    let min_retention = max_window
+        .checked_add(max_ban)
+        .ok_or_else(|| anyhow!("window + duration overflow"))?;
+    ensure!(
+        input.retention_secs > 0
+            && input.retention_secs <= i64::MAX as u64
+            && input.retention_secs >= min_retention,
+        "retention_secs ({}) must be >= max(window) + max(duration) ({min_retention})",
+        input.retention_secs
+    );
+
+    Ok(ValidatedProfile {
+        name: name.to_string(),
+        mode,
+        poll_secs: input.poll_secs,
+        retention_secs: input.retention_secs,
+        share_bans: input.share_bans,
+        protocols: by_index.into_values().collect(),
+    })
+}
+
+fn validate_protocol(p: &PolicyProtocol) -> Result<()> {
+    let proto = Protocol::ALL[p.index];
+    Rule::new(p.threshold, p.window, p.duration)
+        .map_err(|e| anyhow!("{proto:?}: {e}"))?;
+
+    if let Some(ref path) = p.path {
+        ensure!(
+            !path.contains('\0') && path.len() <= 1024 && !path.starts_with(r"\\") && !path.starts_with("//"),
+            "{proto:?}: invalid log file path"
+        );
+    }
+    if let Some(ref pattern) = p.pattern {
+        ensure!(
+            pattern.len() <= 1024 && p.path.is_some(),
+            "{proto:?}: pattern requires a log path and at most 1024 bytes"
+        );
+        let re = regex::RegexBuilder::new(pattern)
+            .size_limit(1024 * 1024)
+            .build()
+            .map_err(|e| anyhow!("{proto:?}: invalid regex: {e}"))?;
+        ensure!(
+            re.capture_names().flatten().any(|n| n == "ip"),
+            "{proto:?}: regex must contain a named (?P<ip>...) capture group"
+        );
+    }
+    if p.enabled {
+        use Protocol::*;
+        if p.path.is_none() && !matches!(proto, Rdp | MsSql | MySql | OpenSsh | MsVpn) {
+            bail!("{proto:?}: log file path is required when enabled");
+        }
+        if (proto == WebForms || (matches!(proto, Rdp | MsVpn) && p.path.is_some()))
+            && p.pattern.is_none()
+        {
+            bail!("{proto:?}: regex with (?P<ip>...) is required");
+        }
+    }
+    Ok(())
+}
+
+pub fn default_protocols() -> Vec<PolicyProtocol> {
+    Protocol::ALL
+        .iter()
+        .enumerate()
+        .map(|(index, proto)| {
+            use Protocol::*;
+            let (enabled, path, pattern) = match proto {
+                Rdp => (true, None, None),
+                Ftp => (
+                    false,
+                    Some(r"C:\inetpub\logs\LogFiles\FTPSVC1\u_ex{yyMMdd}.log".into()),
+                    None,
+                ),
+                Http => (
+                    false,
+                    Some(r"C:\inetpub\logs\LogFiles\W3SVC1\u_ex{yyMMdd}.log".into()),
+                    None,
+                ),
+                Imap => (false, Some(r"C:\Logs\dovecot.log".into()), None),
+                Pop3 => (false, Some(r"C:\Logs\dovecot.log".into()), None),
+                Smtp => (false, Some(r"C:\Logs\postfix.log".into()), None),
+                MySql => (false, None, None),
+                MsSql => (false, None, None),
+                Sip => (false, Some(r"C:\Logs\asterisk-security.log".into()), None),
+                OpenSsh => (false, None, None),
+                WebForms => (
+                    false,
+                    Some(r"C:\Logs\application-auth.log".into()),
+                    Some(r"^FAIL (?P<ip>\S+)$".into()),
+                ),
+                RdWebAccess => (
+                    false,
+                    Some(r"C:\inetpub\logs\LogFiles\W3SVC2\u_ex{yyMMdd}.log".into()),
+                    None,
+                ),
+                MsVpn => (false, None, None),
+            };
+            PolicyProtocol {
+                index,
+                enabled,
+                threshold: 3,
+                window: 300,
+                duration: 3600,
+                path,
+                pattern,
+            }
+        })
+        .collect()
+}
+
+fn truncate(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seeds_default_profile_and_validates_lists() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let profiles = db.list_profiles()?;
+        assert_eq!(profiles.len(), 1);
+        assert_eq!(profiles[0].name, "Windows Default");
+        assert_eq!(profiles[0].protocols.len(), 13);
+        assert!(profiles[0].protocols[0].enabled);
+
+        let now = 1_700_000_000;
+        let (allow_item, rev1) =
+            db.add_global_list(true, "192.0.2.44/24", None, "global", "manual", "office", now)?;
+        assert_eq!(allow_item.address, "192.0.2.0/24");
+        assert!(rev1 > 1);
+
+        let (deny_item, rev2) = db.add_global_list(
+            false,
+            "::ffff:198.51.100.7",
+            Some(3600),
+            "global",
+            "manual",
+            "brute",
+            now,
+        )?;
+        assert_eq!(deny_item.address, "198.51.100.7");
+        assert_eq!(deny_item.expires, Some(now + 3600));
+        assert!(rev2 > rev1);
+
+        // Forbidden deny addresses must be rejected
+        assert!(
+            db.add_global_list(false, "127.0.0.1", None, "global", "manual", "", now)
+                .is_err()
+        );
+        assert!(
+            db.add_global_list(false, "::1", None, "global", "manual", "", now)
+                .is_err()
+        );
+        assert!(
+            db.add_global_list(false, "0.0.0.0", None, "global", "manual", "", now)
+                .is_err()
+        );
+        assert!(
+            db.add_global_list(false, "224.0.0.1", None, "global", "manual", "", now)
+                .is_err()
+        );
+        // Allow entry with expiry must be rejected
+        assert!(
+            db.add_global_list(true, "10.0.0.0/8", Some(60), "global", "manual", "", now)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shared_bans_respect_allow_list_and_propagate() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000;
+
+        // Create profile with share_bans = true
+        let prof = db.create_profile(
+            &ProfileInput {
+                name: "Fleet Enforce".into(),
+                mode: "enforce".into(),
+                poll_secs: 2,
+                retention_secs: 604800,
+                share_bans: true,
+                protocols: default_protocols(),
+            },
+            now,
+        )?;
+
+        // Allow 203.0.113.0/24
+        db.add_global_list(true, "203.0.113.0/24", None, "global", "manual", "trusted", now)?;
+
+        let (agent_a, token_a) = db.create_agent("SRV-A", "prod", Some(prof.id), now)?;
+        let (_agent_b, token_b) = db.create_agent("SRV-B", "prod", Some(prof.id), now)?;
+
+        let auth_a = db.find_agent_by_token(&token_a)?.unwrap();
+        let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
+
+        let resp_a = db.process_agent_sync(
+            &auth_a,
+            &AgentSyncRequest {
+                agent_name: agent_a.name,
+                hostname: "SRV-A".into(),
+                os_version: "Windows Server 2022".into(),
+                agent_version: "0.1.0".into(),
+                mode: "enforce".into(),
+                desired_count: 1,
+                uptime_secs: 120,
+                lists_revision: 0,
+                policy_revision: 0,
+                protocols: serde_json::json!([]),
+                recent_events: vec![AgentSyncEvent {
+                    seq: Some(1),
+                    at: now,
+                    ip: "198.51.100.99".into(),
+                    protocol: "rdp".into(),
+                    decision: "block".into(),
+                    until: Some(now + 3600),
+                }],
+                shared_bans: vec![
+                    // Should be ignored because covered by allow 203.0.113.0/24
+                    AgentSharedBan {
+                        ip: "203.0.113.55".into(),
+                        protocol: "rdp".into(),
+                        until: now + 3600,
+                    },
+                    // Should be imported globally
+                    AgentSharedBan {
+                        ip: "198.51.100.99".into(),
+                        protocol: "rdp".into(),
+                        until: now + 3600,
+                    },
+                ],
+            },
+            now,
+        )?;
+        assert!(resp_a.ok);
+        assert!(resp_a.policy.is_some());
+
+        // Agent B syncs with lists_revision=0 and receives 198.51.100.99 (and NOT 203.0.113.55)
+        let resp_b = db.process_agent_sync(
+            &auth_b,
+            &AgentSyncRequest {
+                agent_name: "SRV-B".into(),
+                hostname: "SRV-B".into(),
+                os_version: "Windows Server 2022".into(),
+                agent_version: "0.1.0".into(),
+                mode: "enforce".into(),
+                desired_count: 0,
+                uptime_secs: 50,
+                lists_revision: 0,
+                policy_revision: prof.revision,
+                protocols: serde_json::json!([]),
+                recent_events: vec![],
+                shared_bans: vec![],
+            },
+            now + 5,
+        )?;
+        assert!(resp_b.policy.is_none()); // revision matched!
+        let lists = resp_b.lists.expect("lists should be returned");
+        assert!(lists.allow.contains(&"203.0.113.0/24".to_string()));
+        assert_eq!(lists.deny.get("198.51.100.99"), Some(&Some(now + 3600)));
+        assert!(!lists.deny.contains_key("203.0.113.55"));
+        Ok(())
+    }
+
+    #[test]
+    fn group_scoped_lists_and_expiry_bump_revision() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000;
+
+        db.add_global_list(false, "198.51.100.10", Some(60), "global", "manual", "", now)?;
+        db.add_global_list(false, "198.51.100.20", None, "dmz", "manual", "", now)?;
+        db.add_global_list(true, "10.10.0.0/16", None, "corp", "manual", "", now)?;
+
+        let (_, tok_dmz) = db.create_agent("DMZ-1", "dmz", None, now)?;
+        let (_, tok_corp) = db.create_agent("CORP-1", "corp", None, now)?;
+        let auth_dmz = db.find_agent_by_token(&tok_dmz)?.unwrap();
+        let auth_corp = db.find_agent_by_token(&tok_corp)?.unwrap();
+
+        let sync_dmz = db.process_agent_sync(
+            &auth_dmz,
+            &AgentSyncRequest {
+                agent_name: "DMZ-1".into(),
+                hostname: String::new(),
+                os_version: String::new(),
+                agent_version: String::new(),
+                mode: "observe".into(),
+                desired_count: 0,
+                uptime_secs: 1,
+                lists_revision: 0,
+                policy_revision: 0,
+                protocols: serde_json::json!([]),
+                recent_events: vec![],
+                shared_bans: vec![],
+            },
+            now + 10,
+        )?;
+        let dmz_lists = sync_dmz.lists.unwrap();
+        assert!(dmz_lists.deny.contains_key("198.51.100.10"));
+        assert!(dmz_lists.deny.contains_key("198.51.100.20"));
+        assert!(!dmz_lists.allow.contains(&"10.10.0.0/16".to_string()));
+
+        // After 60 seconds, 198.51.100.10 expires and lists_revision bumps automatically
+        let sync_corp = db.process_agent_sync(
+            &auth_corp,
+            &AgentSyncRequest {
+                agent_name: "CORP-1".into(),
+                hostname: String::new(),
+                os_version: String::new(),
+                agent_version: String::new(),
+                mode: "observe".into(),
+                desired_count: 0,
+                uptime_secs: 1,
+                lists_revision: sync_dmz.lists_revision,
+                policy_revision: 0,
+                protocols: serde_json::json!([]),
+                recent_events: vec![],
+                shared_bans: vec![],
+            },
+            now + 61,
+        )?;
+        assert!(sync_corp.lists_revision > sync_dmz.lists_revision);
+        let corp_lists = sync_corp.lists.expect("expired entry must trigger new lists");
+        assert!(!corp_lists.deny.contains_key("198.51.100.10"));
+        assert!(!corp_lists.deny.contains_key("198.51.100.20"));
+        assert!(corp_lists.allow.contains(&"10.10.0.0/16".to_string()));
+        Ok(())
+    }
+
+    #[test]
+    fn profile_validation_and_revision_bump() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000;
+
+        // Invalid mode
+        assert!(
+            db.create_profile(
+                &ProfileInput {
+                    name: "Bad Mode".into(),
+                    mode: "block_all".into(),
+                    poll_secs: 2,
+                    retention_secs: 604800,
+                    share_bans: false,
+                    protocols: default_protocols(),
+                },
+                now,
+            )
+            .is_err()
+        );
+
+        // Retention too short (< window 300 + duration 3600 = 3900)
+        assert!(
+            db.create_profile(
+                &ProfileInput {
+                    name: "Short Retention".into(),
+                    mode: "observe".into(),
+                    poll_secs: 2,
+                    retention_secs: 3899,
+                    share_bans: false,
+                    protocols: default_protocols(),
+                },
+                now,
+            )
+            .is_err()
+        );
+
+        // Update default profile bumps revision
+        let default_prof = &db.list_profiles()?[0];
+        let updated = db
+            .update_profile(
+                default_prof.id,
+                &ProfileInput {
+                    name: default_prof.name.clone(),
+                    mode: "enforce".into(),
+                    poll_secs: 5,
+                    retention_secs: 86400,
+                    share_bans: true,
+                    protocols: default_protocols(),
+                },
+                now + 10,
+            )?
+            .unwrap();
+        assert_eq!(updated.revision, default_prof.revision + 1);
+        assert_eq!(updated.mode, "enforce");
+        assert!(updated.share_bans);
+        Ok(())
+    }
+}

@@ -1,8 +1,9 @@
-use super::sidebar::LABELS;
+use super::{client, dpi, sidebar::LABELS};
 use crate::request::Request;
 use serde_json::Value;
 use std::{
     cell::RefCell,
+    net::IpAddr,
     path::Path,
     ptr::{null, null_mut},
 };
@@ -11,16 +12,103 @@ use windows_sys::{
         Foundation::*,
         Graphics::Gdi::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Controls::Dialogs::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+        UI::{
+            Controls::{Dialogs::*, EM_SETCUEBANNER},
+            WindowsAndMessaging::*,
+        },
     },
     core::w,
 };
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum SettingsAction {
+    Save(Request),
+    Reset(usize),
+}
+
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
+
 fn events(index: usize) -> bool {
     matches!(index, 0 | 6 | 7 | 9 | 12)
+}
+
+pub(crate) fn telemetry_summary(index: usize, module: &Value) -> String {
+    let seen = module["events_seen"].as_u64().unwrap_or(0);
+    let blocks = module["blocks_triggered"].as_u64().unwrap_or(0);
+    let source = if module["overridden"].as_bool().unwrap_or(false) {
+        "переопределено (БД)"
+    } else {
+        "по умолчанию (TOML)"
+    };
+    let mut line = format!("Событий: {seen}   |   Блокировок: {blocks}   |   Профиль: {source}");
+    if index == 0 {
+        let nla = if module["nla_active"].as_bool().unwrap_or(false) {
+            "активен"
+        } else {
+            "поддерживается"
+        };
+        line.push_str(&format!(
+            "\nEvent Log: Security 4625 + RdpCoreTS/Operational 140 (NLA — {nla})"
+        ));
+    }
+    line
+}
+
+pub(crate) fn test_pattern_locally(pattern: &str, sample: &str) -> Result<Option<String>, String> {
+    let expr = pattern.trim();
+    if expr.is_empty() {
+        return Err(
+            "Для встроенного парсера нужна связь со службой GuardObserver (или задайте своё выражение)."
+                .into(),
+        );
+    }
+    let re = regex::Regex::new(expr).map_err(|e| format!("Ошибка регулярного выражения: {e}"))?;
+    if !re.capture_names().any(|name| name == Some("ip")) {
+        return Err("Добавьте именованную группу (?P<ip>…) для адреса.".into());
+    }
+    let line = sample.trim();
+    if line.is_empty() {
+        return Err("Введите строку журнала для локальной проверки выражения.".into());
+    }
+    let Some(caps) = re.captures(line) else {
+        return Ok(None);
+    };
+    let raw = caps
+        .name("ip")
+        .map(|m| m.as_str().trim())
+        .unwrap_or_default();
+    if raw.parse::<IpAddr>().is_err() {
+        return Err(format!("Группа ip совпала с «{raw}», но это не IP-адрес."));
+    }
+    Ok(Some(raw.to_owned()))
+}
+
+pub(crate) fn format_ipc_test_result(v: &Value) -> String {
+    let mut parts = Vec::new();
+    match v["matched_ip"].as_str() {
+        Some(ip) => parts.push(format!("Совпадение: извлечён IP {ip}")),
+        None if v["sample_used"].as_str().is_some() => {
+            parts.push("Совпадение не найдено (IP не извлечён)".into())
+        }
+        None if v["file_readable"].as_bool() == Some(true) => {
+            parts.push("Файл пуст — введите строку журнала для проверки.".into())
+        }
+        None if v["file_readable"].is_null() => {
+            parts.push("Введите строку журнала или путь к файлу для проверки.".into())
+        }
+        None => {}
+    }
+    if let Some(readable) = v["file_readable"].as_bool() {
+        if readable {
+            parts.push("Файл журнала доступен для чтения.".into());
+        } else {
+            let err = v["file_error"].as_str().unwrap_or("нет доступа");
+            parts.push(format!("Файл недоступен: {err}"));
+        }
+    }
+    parts.join("   |   ")
 }
 
 struct Form {
@@ -95,7 +183,7 @@ impl Form {
 struct Context<'a> {
     index: usize,
     module: &'a Value,
-    result: RefCell<Option<Request>>,
+    result: RefCell<Option<SettingsAction>>,
     font: HFONT,
 }
 
@@ -110,12 +198,12 @@ fn text(h: HWND, id: i32) -> String {
 
 fn init(h: HWND, c: &Context<'_>) {
     unsafe {
-        let px = |n: i32| (n * GetDpiForWindow(h) as i32 + 48) / 96;
+        let px = |n: i32| (n * dpi::window_dpi(h) as i32 + 48) / 96;
         let mut rect = RECT {
             left: 0,
             top: 0,
-            right: px(580),
-            bottom: px(452),
+            right: px(600),
+            bottom: px(522),
         };
         AdjustWindowRectEx(
             &mut rect,
@@ -141,10 +229,11 @@ fn init(h: HWND, c: &Context<'_>) {
             wide(&format!("RustGuard — {}", LABELS[c.index])).as_ptr(),
         );
         let control = |id: i32, label: &str, x, y, width, height, style: u32| {
-            let edit = matches!(id, 11..=15);
+            let edit = matches!(id, 11..=15 | 17);
+            let is_static = id == 0 || id == 20;
             let class = if edit {
                 w!("EDIT")
-            } else if id == 0 {
+            } else if is_static {
                 w!("STATIC")
             } else {
                 w!("BUTTON")
@@ -153,7 +242,7 @@ fn init(h: HWND, c: &Context<'_>) {
                 if edit { WS_EX_CLIENTEDGE } else { 0 },
                 class,
                 wide(label).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style | if id == 0 { 0 } else { WS_TABSTOP },
+                WS_CHILD | WS_VISIBLE | style | if is_static { 0 } else { WS_TABSTOP },
                 px(x),
                 px(y),
                 px(width),
@@ -164,15 +253,16 @@ fn init(h: HWND, c: &Context<'_>) {
                 null(),
             );
             SendMessageW(child, WM_SETFONT, c.font as usize, 1);
+            child
         };
         let m = c.module;
         control(
             10,
             &format!("Включить мониторинг {}", LABELS[c.index]),
             20,
-            14,
-            540,
-            26,
+            12,
+            560,
+            24,
             BS_AUTOCHECKBOX as u32,
         );
         SendDlgItemMessageW(
@@ -182,6 +272,8 @@ fn init(h: HWND, c: &Context<'_>) {
             m["enabled"].as_bool().unwrap_or(false) as usize,
             0,
         );
+        control(0, &telemetry_summary(c.index, m), 20, 40, 560, 36, 0);
+
         for (i, (caption, key, default)) in [
             ("Порог ошибок", "threshold", 3),
             ("Окно, с", "window", 300),
@@ -190,40 +282,42 @@ fn init(h: HWND, c: &Context<'_>) {
         .iter()
         .enumerate()
         {
-            let x = 20 + i as i32 * 184;
-            control(0, caption, x, 54, 170, 22, 0);
+            let x = 20 + i as i32 * 192;
+            control(0, caption, x, 82, 176, 20, 0);
             control(
                 11 + i as i32,
                 &m[*key].as_u64().unwrap_or(*default).to_string(),
                 x,
-                78,
-                168,
-                28,
+                104,
+                176,
+                26,
                 (ES_NUMBER | ES_AUTOHSCROLL) as u32,
             );
         }
-        control(0, "Источник событий", 20, 123, 540, 21, 0);
+        control(0, "Источник событий", 20, 142, 560, 20, 0);
         control(
             14,
             m["path"].as_str().unwrap_or(""),
             20,
-            146,
-            438,
-            28,
+            164,
+            456,
+            26,
             ES_AUTOHSCROLL as u32,
         );
-        control(16, "Обзор…", 466, 145, 94, 30, 0);
+        control(16, "Обзор…", 484, 163, 96, 28, 0);
         control(
             0,
-            if events(c.index) {
+            if c.index == 0 {
+                "Оставьте путь пустым для журнала Windows (Security 4625 + RdpCoreTS/Operational 140)."
+            } else if events(c.index) {
                 "Оставьте путь пустым для журнала событий Windows."
             } else {
                 "Локальный журнал. В имени IIS можно указать {yyMMdd}."
             },
             20,
-            179,
-            540,
-            24,
+            195,
+            560,
+            22,
             0,
         );
         control(
@@ -234,50 +328,105 @@ fn init(h: HWND, c: &Context<'_>) {
                 "Своё выражение для поиска отказов (необязательно)"
             },
             20,
-            216,
-            540,
-            22,
+            224,
+            560,
+            20,
             0,
         );
         control(
             15,
             m["pattern"].as_str().unwrap_or(""),
             20,
-            241,
-            540,
-            28,
+            246,
+            560,
+            26,
             ES_AUTOHSCROLL as u32,
         );
         control(
             0,
             "Группа (?P<ip>…) должна выделять IP-адрес источника.",
             20,
-            275,
-            540,
-            26,
+            276,
+            560,
+            20,
+            0,
+        );
+        control(
+            0,
+            "Тест строки (проверка шаблона или встроенного парсера)",
+            20,
+            304,
+            560,
+            20,
+            0,
+        );
+        let sample_edit = control(17, "", 20, 326, 456, 26, ES_AUTOHSCROLL as u32);
+        SendMessageW(
+            sample_edit,
+            EM_SETCUEBANNER,
+            0,
+            wide("Вставьте пример строки из журнала для проверки…").as_ptr() as isize,
+        );
+        control(18, "Проверить", 484, 325, 96, 28, 0);
+        control(
+            20,
+            "Нажмите «Проверить», чтобы проверить извлечение IP-адреса.",
+            20,
+            358,
+            560,
+            40,
             0,
         );
         control(
             0,
             m["error"]
                 .as_str()
+                .or_else(|| m["note"].as_str())
                 .unwrap_or("Настройки применяются к службе после сохранения."),
             20,
-            317,
-            540,
-            75,
+            406,
+            560,
+            56,
             0,
         );
+        control(19, "Сбросить", 20, 474, 120, 30, 0);
         control(
             IDOK,
             "Сохранить",
-            314,
-            404,
+            332,
+            474,
             120,
-            31,
+            30,
             BS_DEFPUSHBUTTON as u32,
         );
-        control(IDCANCEL, "Отмена", 442, 404, 118, 31, 0);
+        control(IDCANCEL, "Отмена", 460, 474, 120, 30, 0);
+    }
+}
+
+fn run_pattern_test(h: HWND, c: &Context<'_>) {
+    let path_raw = text(h, 14);
+    let pattern_raw = text(h, 15);
+    let sample_raw = text(h, 17);
+    let path = (!path_raw.trim().is_empty()).then(|| path_raw.trim().to_owned());
+    let pattern = (!pattern_raw.trim().is_empty()).then(|| pattern_raw.clone());
+    let sample = (!sample_raw.trim().is_empty()).then(|| sample_raw.clone());
+
+    let req = Request::TestPattern {
+        index: c.index,
+        path,
+        pattern,
+        sample,
+    };
+    let output = match client::call_sync(&req) {
+        Ok(v) => format_ipc_test_result(&v),
+        Err(_) => match test_pattern_locally(&pattern_raw, &sample_raw) {
+            Ok(Some(ip)) => format!("Локальная проверка: совпадение, извлечён IP {ip}"),
+            Ok(None) => "Локальная проверка: совпадение не найдено".into(),
+            Err(err) => err,
+        },
+    };
+    unsafe {
+        SetDlgItemTextW(h, 20, wide(&output).as_ptr());
     }
 }
 
@@ -319,7 +468,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 };
                 match f.validate() {
                     Ok(q) => {
-                        c.result.replace(Some(q));
+                        c.result.replace(Some(SettingsAction::Save(q)));
                         EndDialog(h, 1);
                     }
                     Err(err) => {
@@ -346,13 +495,40 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     SetDlgItemTextW(h, 14, buf.as_ptr());
                 }
             }
+            18 => {
+                let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Context<'_>;
+                if !ptr.is_null() {
+                    run_pattern_test(h, &*ptr);
+                }
+            }
+            19 => {
+                let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Context<'_>;
+                if ptr.is_null() {
+                    return 0;
+                }
+                let c = &*ptr;
+                let msg = format!(
+                    "Сбросить настройки протокола «{}» к значениям по умолчанию из TOML?",
+                    LABELS[c.index]
+                );
+                if MessageBoxW(
+                    h,
+                    wide(&msg).as_ptr(),
+                    w!("Сброс настроек"),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
+                ) == IDYES
+                {
+                    c.result.replace(Some(SettingsAction::Reset(c.index)));
+                    EndDialog(h, 1);
+                }
+            }
             _ => return 0,
         }
         1
     }
 }
 
-pub fn edit(parent: HWND, index: usize, module: &Value) -> Option<Request> {
+pub fn edit(parent: HWND, index: usize, module: &Value) -> Option<SettingsAction> {
     LABELS.get(index)?;
     // The DWORD-aligned template has an empty menu, default class and empty
     // title. All controls are created synchronously in WM_INITDIALOG.
@@ -360,7 +536,7 @@ pub fn edit(parent: HWND, index: usize, module: &Value) -> Option<Request> {
     template[0] = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32;
     unsafe {
         let font = CreateFontW(
-            -(((15 * GetDpiForWindow(parent) + 48) / 96) as i32),
+            -(((14 * dpi::window_dpi(parent) + 48) / 96) as i32),
             0,
             0,
             0,
@@ -400,9 +576,12 @@ pub fn edit(parent: HWND, index: usize, module: &Value) -> Option<Request> {
         ctx.result.into_inner()
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
     fn form(index: usize) -> Form {
         Form {
             index,
@@ -415,15 +594,17 @@ mod tests {
             revision: 42,
         }
     }
+
     #[test]
     fn defaults_for_each_source() {
         for i in 0..13 {
             assert_eq!(form(i).validate().is_ok(), [0, 6, 7, 9, 12].contains(&i));
         }
     }
+
     #[test]
     fn native_editors_are_populated() {
-        let config = serde_json::json!({"enabled":true,"threshold":19,"window":47,"duration":570,"path":"sample.log","revision":2});
+        let config = json!({"enabled":true,"threshold":19,"window":47,"duration":570,"path":"sample.log","revision":2});
         // Modeless hidden instances use the same initialization as the modal editor.
         unsafe {
             for index in 0..LABELS.len() {
@@ -448,10 +629,14 @@ mod tests {
                 assert_eq!(text(h, 13), "570");
                 assert_eq!(text(h, 14), "sample.log");
                 assert_eq!(SendDlgItemMessageW(h, 10, BM_GETCHECK, 0, 0), 1);
+                assert!(!GetDlgItem(h, 17).is_null());
+                assert!(!GetDlgItem(h, 18).is_null());
+                assert!(!GetDlgItem(h, 19).is_null());
                 DestroyWindow(h);
             }
         }
     }
+
     #[test]
     fn custom_rule() {
         let mut f = form(10);
@@ -464,5 +649,69 @@ mod tests {
             f.validate(),
             Ok(Request::Configure { revision: 42, .. })
         ));
+    }
+
+    #[test]
+    fn telemetry_summary_mentions_rdp_nla_and_override() {
+        let m = json!({
+            "events_seen": 120,
+            "blocks_triggered": 4,
+            "overridden": true,
+            "nla_active": true
+        });
+        let rdp = telemetry_summary(0, &m);
+        assert!(rdp.contains("120"));
+        assert!(rdp.contains("4"));
+        assert!(rdp.contains("переопределено"));
+        assert!(rdp.contains("Security 4625"));
+        assert!(rdp.contains("140 (NLA"));
+
+        let ssh = telemetry_summary(9, &json!({"events_seen": 1, "blocks_triggered": 0}));
+        assert!(ssh.contains("по умолчанию"));
+        assert!(!ssh.contains("4625"));
+    }
+
+    #[test]
+    fn local_pattern_test_extracts_ip_and_rejects_errors() {
+        assert_eq!(
+            test_pattern_locally(r"from (?P<ip>\S+) port", "Failed password from 203.0.113.9 port 22"),
+            Ok(Some("203.0.113.9".into()))
+        );
+        assert_eq!(
+            test_pattern_locally(r"from (?P<ip>\S+) port", "unrelated log line"),
+            Ok(None)
+        );
+        assert!(test_pattern_locally(r"from (\S+)", "from 1.2.3.4").is_err());
+        assert!(test_pattern_locally(r"from (?P<ip>\S+)", "from not-an-ip").is_err());
+        assert!(test_pattern_locally(r"[unclosed", "line").is_err());
+    }
+
+    #[test]
+    fn formats_ipc_test_response() {
+        let out = format_ipc_test_result(&json!({
+            "matched_ip": "198.51.100.7",
+            "sample_used": "FAIL 198.51.100.7",
+            "file_readable": true,
+            "file_error": null
+        }));
+        assert!(out.contains("198.51.100.7"));
+        assert!(out.contains("доступен"));
+
+        let unreadable = format_ipc_test_result(&json!({
+            "matched_ip": null,
+            "sample_used": null,
+            "file_readable": false,
+            "file_error": "Cannot open local log"
+        }));
+        assert!(unreadable.contains("Файл недоступен"));
+        assert!(!unreadable.contains("Совпадение не найдено"));
+
+        let no_match = format_ipc_test_result(&json!({
+            "matched_ip": null,
+            "sample_used": "normal info line",
+            "file_readable": null,
+            "file_error": null
+        }));
+        assert!(no_match.contains("Совпадение не найдено"));
     }
 }

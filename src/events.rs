@@ -11,12 +11,93 @@ pub struct Event {
     pub ip: Option<IpAddr>,
 }
 
+const RDP_NLA_CHANNEL: &str = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational";
+const RDP_NLA_PROVIDER: &str = "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS";
+#[cfg(windows)]
+const RDP_NLA_SELECTOR: &str = "EventID=140";
+#[cfg(windows)]
+const ERROR_EVT_CHANNEL_NOT_FOUND: i32 = 15007;
+
+/// Returns `true` when an Event Log error indicates `ERROR_EVT_CHANNEL_NOT_FOUND`
+/// (Win32 error 15007), e.g. `RdpCoreTS/Operational` on Windows 7 / Server 2008 R2.
+pub fn is_channel_not_found(err: &str) -> bool {
+    err.contains("os error 15007") || err.contains("ERROR_EVT_CHANNEL_NOT_FOUND")
+}
+
+fn parse_ip_or_socket(raw: &str) -> Option<IpAddr> {
+    let s = raw.trim();
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = s.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip());
+    }
+    if let Some(inner) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        return inner.parse::<IpAddr>().ok();
+    }
+    None
+}
+
 pub fn parse(xml: &str) -> Result<Event, String> {
     parse_inner(Protocol::Rdp, xml, false)
 }
 
 pub fn parse_module(p: Protocol, xml: &str) -> Result<Event, String> {
     parse_inner(p, xml, true)
+}
+
+/// Parses an event from `Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational`
+/// (EventID 140), which records failed RDP NLA connections with `<Data Name="IPString">`.
+pub fn parse_rdp_nla(xml: &str) -> Result<Event, String> {
+    let doc = roxmltree::Document::parse(xml).map_err(|e| e.to_string())?;
+    let root = doc.root_element();
+    let system = root
+        .children()
+        .find(|n| n.has_tag_name("System"))
+        .ok_or("missing System")?;
+    let value = |name: &str| {
+        system
+            .children()
+            .find(|n| n.has_tag_name(name))
+            .and_then(|n| n.text())
+            .map(str::trim)
+    };
+    let timestamp = system
+        .children()
+        .find(|n| n.has_tag_name("TimeCreated"))
+        .and_then(|n| n.attribute("SystemTime"))
+        .ok_or("missing SystemTime")?;
+    let at = time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .map_err(|e| e.to_string())?
+        .unix_timestamp()
+        .try_into()
+        .map_err(|_| "negative timestamp")?;
+    let record = value("EventRecordID")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|id| *id > 0)
+        .ok_or("invalid EventRecordID")?;
+    let provider = system
+        .children()
+        .find(|n| n.has_tag_name("Provider"))
+        .and_then(|n| n.attribute("Name"))
+        .unwrap_or("");
+    let id = value("EventID").unwrap_or("");
+    let channel = value("Channel");
+    let data = root.children().find(|n| n.has_tag_name("EventData"));
+    let field = |name: &str| {
+        data.and_then(|d| {
+            d.children()
+                .find(|n| n.has_tag_name("Data") && n.attribute("Name") == Some(name))
+        })
+        .and_then(|n| n.text())
+        .map(str::trim)
+    };
+    let ip = if channel == Some(RDP_NLA_CHANNEL) && provider == RDP_NLA_PROVIDER && id == "140" {
+        field("IPString").and_then(parse_ip_or_socket)
+    } else {
+        None
+    };
+    Ok(Event { record, at, ip })
 }
 
 fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
@@ -109,11 +190,17 @@ fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
 }
 
 #[cfg(windows)]
-pub use win::{poll, poll_module};
+pub use win::{poll, poll_module, poll_rdp_nla};
+#[cfg(windows)]
+#[allow(unused_imports)]
+pub use win::probe_all_channels;
 
 #[cfg(windows)]
 mod win {
-    use super::{Event, Protocol, parse_module, source};
+    use super::{
+        ERROR_EVT_CHANNEL_NOT_FOUND, Event, Protocol, RDP_NLA_CHANNEL, RDP_NLA_SELECTOR,
+        parse_module, parse_rdp_nla, source,
+    };
     use std::io::Error;
     use windows_sys::Win32::{
         Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS},
@@ -175,6 +262,65 @@ mod win {
         limit: usize,
     ) -> Result<Vec<Event>, String> {
         let (channel, selector) = source(p)?;
+        poll_channel(channel, selector, after, limit, |xml| parse_module(p, xml))
+    }
+
+    /// Polls `Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational` EventID 140
+    /// for RDP NLA failed authentication attempts.
+    pub fn poll_rdp_nla(after: Option<u64>, limit: usize) -> Result<Vec<Event>, String> {
+        poll_channel(
+            RDP_NLA_CHANNEL,
+            RDP_NLA_SELECTOR,
+            after,
+            limit,
+            parse_rdp_nla,
+        )
+    }
+
+    /// Probes all supported Windows Event Log channels for readability.
+    #[allow(dead_code)]
+    pub fn probe_all_channels() -> Vec<(String, Result<(), String>)> {
+        let probe_module = |p: Protocol| {
+            poll_module(p, None, 1).and_then(|v| {
+                let pos = v.first().map_or(0, |e| e.record);
+                poll_module(p, Some(pos), 1).map(|_| ())
+            })
+        };
+        let probe_nla = || {
+            poll_rdp_nla(None, 1).and_then(|v| {
+                let pos = v.first().map_or(0, |e| e.record);
+                poll_rdp_nla(Some(pos), 1).map(|_| ())
+            })
+        };
+        vec![
+            ("RDP (Security 4625)".into(), probe_module(Protocol::Rdp)),
+            ("RDP NLA (RdpCoreTS/Operational 140)".into(), probe_nla()),
+            (
+                "OpenSSH (OpenSSH/Operational 4)".into(),
+                probe_module(Protocol::OpenSsh),
+            ),
+            (
+                "MS-SQL (Application 18456)".into(),
+                probe_module(Protocol::MsSql),
+            ),
+            ("MySQL (Application)".into(), probe_module(Protocol::MySql)),
+            (
+                "MS VPN (System 20271)".into(),
+                probe_module(Protocol::MsVpn),
+            ),
+        ]
+    }
+
+    fn poll_channel<F>(
+        channel: &str,
+        selector: &str,
+        after: Option<u64>,
+        limit: usize,
+        parser: F,
+    ) -> Result<Vec<Event>, String>
+    where
+        F: Fn(&str) -> Result<Event, String>,
+    {
         let path: Vec<u16> = channel.encode_utf16().chain([0]).collect();
         if limit == 0 {
             return Ok(Vec::new());
@@ -202,7 +348,13 @@ mod win {
             )
         };
         if raw == 0 {
-            return Err(format!("{channel} EvtQuery: {}", Error::last_os_error()));
+            let err = Error::last_os_error();
+            if err.raw_os_error() == Some(ERROR_EVT_CHANNEL_NOT_FOUND) {
+                return Err(format!(
+                    "{channel} EvtQuery: ERROR_EVT_CHANNEL_NOT_FOUND ({err})"
+                ));
+            }
+            return Err(format!("{channel} EvtQuery: {err}"));
         }
         let handle = Handle(raw);
         let mut output = Vec::new();
@@ -220,7 +372,7 @@ mod win {
             if returned != 1 || record == 0 {
                 return Err("EvtNext returned no handle".into());
             }
-            output.push(parse_module(p, &render(&Handle(record))?)?);
+            output.push(parser(&render(&Handle(record))?)?);
         }
         Ok(output)
     }
@@ -264,6 +416,68 @@ mod tests {
             );
         }
         assert!(parse("<Event/>").is_err());
+    }
+
+    #[test]
+    fn rdp_nla_ip_formats_and_filters() {
+        let make = |channel: &str, provider: &str, id: &str, ip_str: &str| {
+            format!(
+                "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'>\
+                 <System>\
+                   <Provider Name='{provider}'/>\
+                   <EventID>{id}</EventID>\
+                   <TimeCreated SystemTime='2025-06-01T12:00:00.0000000Z'/>\
+                   <EventRecordID>42</EventRecordID>\
+                   <Channel>{channel}</Channel>\
+                 </System>\
+                 <EventData>\
+                   <Data Name='IPString'>{ip_str}</Data>\
+                 </EventData>\
+                 </Event>"
+            )
+        };
+
+        for (raw, expected) in [
+            ("192.0.2.5", "192.0.2.5"),
+            ("192.0.2.5:54321", "192.0.2.5"),
+            ("2001:db8::1", "2001:db8::1"),
+            ("[2001:db8::1]:54321", "2001:db8::1"),
+            ("[2001:db8::1]", "2001:db8::1"),
+            ("  198.51.100.7:12345  ", "198.51.100.7"),
+        ] {
+            let ev = parse_rdp_nla(&make(RDP_NLA_CHANNEL, RDP_NLA_PROVIDER, "140", raw)).unwrap();
+            assert_eq!(ev.record, 42);
+            assert_eq!(ev.at, 1748779200);
+            assert_eq!(ev.ip, Some(expected.parse().unwrap()), "input={raw}");
+        }
+
+        // Wrong EventID, wrong channel, wrong provider, or invalid IPString -> ip: None
+        for bad in [
+            make(RDP_NLA_CHANNEL, RDP_NLA_PROVIDER, "141", "192.0.2.5"),
+            make("Security", RDP_NLA_PROVIDER, "140", "192.0.2.5"),
+            make(RDP_NLA_CHANNEL, "Other-Provider", "140", "192.0.2.5"),
+            make(RDP_NLA_CHANNEL, RDP_NLA_PROVIDER, "140", "-"),
+            make(RDP_NLA_CHANNEL, RDP_NLA_PROVIDER, "140", "not-an-ip:123"),
+        ] {
+            let ev = parse_rdp_nla(&bad).unwrap();
+            assert_eq!(ev.record, 42);
+            assert_eq!(ev.ip, None);
+        }
+
+        assert!(parse_rdp_nla("<Event/>").is_err());
+    }
+
+    #[test]
+    fn detects_missing_channel_error() {
+        assert!(is_channel_not_found(
+            "Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational EvtQuery: The specified channel could not be found. (os error 15007)"
+        ));
+        assert!(is_channel_not_found(
+            "RdpCoreTS/Operational EvtQuery: ERROR_EVT_CHANNEL_NOT_FOUND (os error 15007)"
+        ));
+        assert!(!is_channel_not_found(
+            "Security EvtQuery: Access is denied. (os error 5)"
+        ));
     }
 }
 
@@ -324,6 +538,38 @@ pub fn log_failure(p: Protocol, line: &str) -> Option<IpAddr> {
     }
 }
 
+pub fn log_success(p: Protocol, line: &str) -> Option<IpAddr> {
+    static SSH_OK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"Accepted (?:password|publickey|keyboard-interactive(?:/pam)?|gssapi-with-mic) for .+ from ([0-9a-fA-F:.]+) port [0-9]+").unwrap()
+    });
+    static FTP_OK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:\(\[?(?P<legacy>[0-9a-f:.]+)\]?\)>|\[FTP Session \d+ \[?(?P<current>[0-9a-f:.]+)\]?(?: [^\]]*)?\])\s*(?:[<>-]+\s*)?230 (?:Logged on|Login successful)\b").unwrap()
+    });
+    static DOVECOT_OK: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|\s)(?P<service>imap|pop3)-login: Login: user=[^,\r\n]*,[^\r\n]*?rip=(?P<ip>[a-f0-9:.]+)(?:,|\s|$)").unwrap()
+    });
+    match p {
+        Protocol::OpenSsh => SSH_OK.captures(line)?[1].parse().ok(),
+        Protocol::Ftp => {
+            let caps = FTP_OK.captures(line)?;
+            caps.name("legacy")
+                .or_else(|| caps.name("current"))?
+                .as_str()
+                .parse()
+                .ok()
+        }
+        Protocol::Imap | Protocol::Pop3 => {
+            let caps = DOVECOT_OK.captures(line)?;
+            let wanted = if p == Protocol::Imap { "imap" } else { "pop3" };
+            if !caps["service"].eq_ignore_ascii_case(wanted) {
+                return None;
+            }
+            caps["ip"].parse().ok()
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod sources {
     use super::*;
@@ -356,6 +602,88 @@ mod sources {
                 None
             );
         }
+    }
+
+    #[test]
+    fn text_successes() {
+        let ipv4: IpAddr = "192.0.2.1".parse().unwrap();
+        let ipv6: IpAddr = "2001:db8::1".parse().unwrap();
+        for (p, line, expected) in [
+            (
+                OpenSsh,
+                "sshd: Accepted password for alice from 192.0.2.1 port 51234 ssh2",
+                ipv4,
+            ),
+            (
+                OpenSsh,
+                "sshd[42]: Accepted publickey for root from 2001:db8::1 port 44321 ssh2: ED25519",
+                ipv6,
+            ),
+            (
+                OpenSsh,
+                "sshd: Accepted keyboard-interactive/pam for bob from 192.0.2.1 port 1234 ssh2",
+                ipv4,
+            ),
+            (
+                OpenSsh,
+                "sshd: Accepted gssapi-with-mic for bob from 192.0.2.1 port 1234 ssh2",
+                ipv4,
+            ),
+            (Ftp, "(000001) - u (192.0.2.1)> 230 Logged on", ipv4),
+            (
+                Ftp,
+                "[FTP Session 8 2001:db8::1 u] 230 Login successful.",
+                ipv6,
+            ),
+            (
+                Imap,
+                "dovecot: imap-login: Login: user=<alice>, method=PLAIN, rip=192.0.2.1, lip=::1",
+                ipv4,
+            ),
+            (
+                Pop3,
+                "dovecot: pop3-login: Login: user=<bob>, method=PLAIN, rip=2001:db8::1, lip=::1",
+                ipv6,
+            ),
+        ] {
+            assert_eq!(log_success(p, line), Some(expected), "line={line}");
+        }
+        // Failures and wrong protocols must not match log_success
+        assert_eq!(
+            log_success(
+                OpenSsh,
+                "sshd: Failed password for root from 192.0.2.1 port 2222 ssh2"
+            ),
+            None
+        );
+        assert_eq!(
+            log_success(
+                Ftp,
+                "[FTP Session 8 192.0.2.1 u] 530 Login or password incorrect."
+            ),
+            None
+        );
+        assert_eq!(
+            log_success(
+                Imap,
+                "dovecot: pop3-login: Login: user=<bob>, rip=192.0.2.1, lip=::1"
+            ),
+            None
+        );
+        assert_eq!(
+            log_success(
+                Pop3,
+                "dovecot: imap-login: Login: user=<alice>, rip=192.0.2.1, lip=::1"
+            ),
+            None
+        );
+        assert_eq!(
+            log_success(
+                Rdp,
+                "sshd: Accepted password for alice from 192.0.2.1 port 51234 ssh2"
+            ),
+            None
+        );
     }
 
     #[test]

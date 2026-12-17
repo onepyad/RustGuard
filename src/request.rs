@@ -4,6 +4,9 @@ use std::net::IpAddr;
 #[serde(deny_unknown_fields)]
 pub enum Request {
     Status,
+    Snapshot {
+        history_limit: u32,
+    },
     Configure {
         index: usize,
         enabled: bool,
@@ -14,11 +17,30 @@ pub enum Request {
         pattern: Option<String>,
         revision: u64,
     },
+    ResetProtocol {
+        index: usize,
+    },
+    SetMode {
+        mode: String,
+    },
+    TestPattern {
+        index: usize,
+        path: Option<String>,
+        pattern: Option<String>,
+        sample: Option<String>,
+    },
+    FirewallAudit,
     Lists,
     Blocked,
     Sync,
     History {
         limit: u32,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        protocol: Option<String>,
+        #[serde(default)]
+        decision: Option<String>,
     },
     Change {
         allow: bool,
@@ -26,7 +48,33 @@ pub enum Request {
         value: String,
         seconds: Option<u64>,
     },
+    ImportList {
+        allow: bool,
+        entries: Vec<String>,
+        seconds: Option<u64>,
+    },
     Unblock {
         ip: IpAddr,
+    },
+    UnblockAll,
+    ClearHistory,
+    UpdateGeneral {
+        poll_secs: u64,
+        retention_secs: u64,
+    },
+    ConfigureCentral {
+        enabled: bool,
+        url: String,
+        token: Option<String>,
+        agent_name: Option<String>,
+        sync_secs: u64,
+        pull_settings: bool,
+        pull_lists: bool,
+        push_events: bool,
+        share_bans: bool,
+    },
+    CentralSyncNow,
+    DiscoverServices {
+        apply: bool,
     },
 }

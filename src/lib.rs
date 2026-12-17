@@ -25,6 +25,13 @@ pub enum Error {
     TimeOverflow,
 }
 
+/// Details of an active automatic ban tracked by the engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BanInfo {
+    pub until: u64,
+    pub protocol: Option<Protocol>,
+}
+
 type Key = (IpAddr, Protocol);
 
 #[derive(Debug)]
@@ -36,6 +43,7 @@ pub struct Engine {
     // Schedule just the oldest pending expiration per source and module.
     next: BTreeSet<(u64, Key)>,
     blocked: BTreeSet<IpAddr>,
+    ban_info: BTreeMap<IpAddr, BanInfo>,
     releases: BTreeSet<(u64, IpAddr)>,
 }
 
@@ -48,17 +56,24 @@ impl Engine {
             attempts: BTreeMap::new(),
             next: BTreeSet::new(),
             blocked: BTreeSet::new(),
+            ban_info: BTreeMap::new(),
             releases: BTreeSet::new(),
         }
     }
 
     /// Replay a previously decided ban without applying a new threshold or extending it.
     pub fn restore_ban(&mut self, ip: IpAddr, until: u64) {
+        self.restore_ban_with_protocol(ip, until, None);
+    }
+
+    /// Replay a previously decided ban along with the protocol that triggered it.
+    pub fn restore_ban_with_protocol(&mut self, ip: IpAddr, until: u64, protocol: Option<Protocol>) {
         let ip = normalize(ip);
         self.clear(ip);
         if until > self.now && !self.trusted.iter().any(|net| net.contains(ip)) {
             self.releases.insert((until, ip));
             self.blocked.insert(ip);
+            self.ban_info.insert(ip, BanInfo { until, protocol });
         }
     }
 
@@ -81,6 +96,7 @@ impl Engine {
     pub fn clear(&mut self, ip: IpAddr) {
         let ip = normalize(ip);
         if self.blocked.remove(&ip) {
+            self.ban_info.remove(&ip);
             self.releases.retain(|&(_, addr)| addr != ip);
         }
         for module in Protocol::ALL {
@@ -93,9 +109,44 @@ impl Engine {
         }
     }
 
+    /// Clear pending failed-attempt counters for one IP and protocol (e.g., on verified successful logon).
+    /// Does not lift an active ban.
+    pub fn reset_attempts(&mut self, ip: IpAddr, protocol: Protocol) {
+        let ip = normalize(ip);
+        let k = (ip, protocol);
+        if let Some(q) = self.attempts.remove(&k)
+            && let Some(&t) = q.front()
+        {
+            self.next.remove(&(t, k));
+        }
+    }
+
+    /// Clear all active automatic bans and pending failed-attempt counters.
+    pub fn clear_all(&mut self) {
+        self.blocked.clear();
+        self.ban_info.clear();
+        self.releases.clear();
+        self.attempts.clear();
+        self.next.clear();
+    }
+
     /// Desired state only. The caller decides whether to enforce it.
     pub fn blocked(&self) -> &BTreeSet<IpAddr> {
         &self.blocked
+    }
+
+    /// Detailed metadata (expiration timestamp and triggering protocol) for active automatic bans.
+    pub fn ban_details(&self) -> &BTreeMap<IpAddr, BanInfo> {
+        &self.ban_info
+    }
+
+    /// Number of currently tracked failed attempts across all IPs for a protocol.
+    pub fn active_attempts(&self, protocol: Protocol) -> usize {
+        self.attempts
+            .iter()
+            .filter(|((_, p), _)| *p == protocol)
+            .map(|(_, q)| q.len())
+            .sum()
     }
 
     /// Call periodically even when no events arrive. All intervals are half-open.
@@ -125,6 +176,7 @@ impl Engine {
             }
             self.releases.pop_first();
             self.blocked.remove(&ip);
+            self.ban_info.remove(&ip);
         }
         Ok(())
     }
@@ -173,6 +225,13 @@ impl Engine {
         }
         let until = now + rule.ban_secs();
         self.blocked.insert(ip);
+        self.ban_info.insert(
+            ip,
+            BanInfo {
+                until,
+                protocol: Some(protocol),
+            },
+        );
         self.releases.insert((until, ip));
         Ok(Decision::BlockUntil(until))
     }

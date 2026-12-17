@@ -93,3 +93,15 @@ enabled = false
 threshold = 3
 window_secs = 300
 ban_secs = 3600
+
+# Optional central management server synchronization.
+# [central]
+# enabled = false
+# url = "https://central.example.local:8443"
+# token = ""
+# agent_name = "win-server-01"
+# sync_secs = 30
+# pull_settings = true
+# pull_lists = true
+# push_events = true
+# share_bans = false

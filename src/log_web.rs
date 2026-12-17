@@ -9,10 +9,16 @@ pub struct Parser {
 }
 
 fn host(raw: &str) -> Option<IpAddr> {
-    raw.trim_start_matches('[')
-        .trim_end_matches(']')
-        .parse()
-        .ok()
+    let s = raw.trim();
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if let Ok(sock) = s.parse::<std::net::SocketAddr>() {
+        return Some(sock.ip());
+    }
+    s.strip_prefix('[')
+        .and_then(|v| v.strip_suffix(']'))
+        .and_then(|inner| inner.parse().ok())
 }
 
 fn rdweb(uri: &str) -> bool {
@@ -42,7 +48,7 @@ impl Parser {
         if pattern.is_some()
             || !matches!(
                 protocol,
-                Protocol::Http | Protocol::Ftp | Protocol::RdWebAccess
+                Protocol::Http | Protocol::Ftp | Protocol::RdWebAccess | Protocol::Smtp
             )
         {
             return failure(protocol, line, pattern);
@@ -58,6 +64,7 @@ impl Parser {
         let status = get("sc-status")?;
         match protocol {
             Protocol::Ftp if status == "530" && get("cs-method")?.eq_ignore_ascii_case("PASS") => {}
+            Protocol::Smtp if status == "535" => {}
             Protocol::Http | Protocol::RdWebAccess if status == "401" => {
                 if protocol == Protocol::RdWebAccess && !rdweb(get("cs-uri-stem")?) {
                     return None;
@@ -84,6 +91,21 @@ pub fn failure(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Optio
     static POSTFIX: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:^|\s)postfix/(?:[a-z0-9_-]+/)?smtpd\[\d+\]: warning: [^\s\[]*\[(?P<ip>[0-9a-f:.]+)\](?::\d+)?: SASL \S+ authentication failed(?:\b|$)").unwrap()
     });
+    static HMAIL_SMTP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"SMTPD"\s+[^\r\n]*?"(?P<ip>\[?[0-9a-f:.]+\]?)"\s+"SENT:\s*535\b[^\r\n"]*?(?:Authentication failed|Authentication unsuccessful|Invalid user)"#).unwrap()
+    });
+    static HMAIL_IMAP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"IMAPD"\s+[^\r\n]*?"(?P<ip>\[?[0-9a-f:.]+\]?)"\s+"SENT:\s*\S+\s+NO\s+(?:Invalid user name or password|LOGIN failed|Authentication failed)"#).unwrap()
+    });
+    static HMAIL_POP3: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)"POP3D"\s+[^\r\n]*?"(?P<ip>\[?[0-9a-f:.]+\]?)"\s+"SENT:\s*-ERR\s+(?:Invalid user name or password|Authentication failed|Logon failure)"#).unwrap()
+    });
+    static EXCHANGE_SMTP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i),(?:\[[0-9a-f:.]+\]|[0-9a-f:.]+):\d+,(?P<ip>\[[0-9a-f:.]+\](?::\d+)?|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|[0-9a-f:]*::[0-9a-f:.]*|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}),>,535\s+(?:5\.7\.3\s+Authentication unsuccessful|Invalid Username or Password)\b").unwrap()
+    });
+    static WIN_SMTP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[\s,\t])(?P<ip>\[[0-9a-f:.]+\](?::\d+)?|\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?|[0-9a-f:]*::[0-9a-f:.]*|(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4})[\s,\t][^\r\n]*?\b535\s+(?:5\.7\.3\s+Authentication unsuccessful|Invalid Username or Password)\b").unwrap()
+    });
     static FTP: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"(?i)(?:\((?P<legacy>[0-9a-f:.]+)\)>|\[FTP Session \d+ (?P<current>[0-9a-f:.]+)(?: [^\]]*)?\])\s*(?:[<>-]+\s*)?530 (?:Login (?:or password incorrect|incorrect|authentication failed)|Authentication failed|Not logged in|User cannot log in)\b").unwrap()
     });
@@ -100,19 +122,29 @@ pub fn failure(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Optio
             }
             caps
         }
-        Protocol::Imap | Protocol::Pop3 => {
-            let caps = DOVECOT.captures(line)?;
-            let wanted = if protocol == Protocol::Imap {
-                "imap"
+        Protocol::Imap => {
+            if let Some(caps) = DOVECOT.captures(line)
+                && caps["service"].eq_ignore_ascii_case("imap")
+            {
+                caps
             } else {
-                "pop3"
-            };
-            if !caps["service"].eq_ignore_ascii_case(wanted) {
-                return None;
+                HMAIL_IMAP.captures(line)?
             }
-            caps
         }
-        Protocol::Smtp => POSTFIX.captures(line)?,
+        Protocol::Pop3 => {
+            if let Some(caps) = DOVECOT.captures(line)
+                && caps["service"].eq_ignore_ascii_case("pop3")
+            {
+                caps
+            } else {
+                HMAIL_POP3.captures(line)?
+            }
+        }
+        Protocol::Smtp => POSTFIX
+            .captures(line)
+            .or_else(|| HMAIL_SMTP.captures(line))
+            .or_else(|| EXCHANGE_SMTP.captures(line))
+            .or_else(|| WIN_SMTP.captures(line))?,
         Protocol::Ftp => {
             if let Some(c) = FTP.captures(line) {
                 return host(c.name("legacy").or_else(|| c.name("current"))?.as_str());
@@ -122,6 +154,123 @@ pub fn failure(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Optio
         _ => return None,
     };
     host(&captures["ip"])
+}
+
+fn parse_month(m: &str) -> Option<time::Month> {
+    use time::Month::*;
+    match m.to_ascii_lowercase().as_str() {
+        "jan" => Some(January),
+        "feb" => Some(February),
+        "mar" => Some(March),
+        "apr" => Some(April),
+        "may" => Some(May),
+        "jun" => Some(June),
+        "jul" => Some(July),
+        "aug" => Some(August),
+        "sep" => Some(September),
+        "oct" => Some(October),
+        "nov" => Some(November),
+        "dec" => Some(December),
+        _ => None,
+    }
+}
+
+/// Safely extracts a Unix timestamp (seconds) from common log line formats:
+/// - RFC3339 / ISO8601 (`2026-01-02T03:04:05Z`, `2026-01-02T03:04:05+02:00`)
+/// - Apache / Nginx (`[02/Jan/2026:03:04:05 +0000]`)
+/// - IIS W3C / UTC datetime (`2026-01-02 03:04:05`)
+pub fn parse_timestamp(line: &str) -> Option<u64> {
+    static RFC3339: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[\s\[(\x22',])(?P<ts>\d{4}-\d{2}-\d{2}[Tt]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:\d{2}))",
+        )
+        .unwrap()
+    });
+    static APACHE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"\[(?P<d>\d{2})/(?P<mon>[A-Za-z]{3})/(?P<y>\d{4}):(?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2}) (?P<sign>[+-])(?P<oh>\d{2})(?P<om>\d{2})\]",
+        )
+        .unwrap()
+    });
+    static W3C: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?:^|[\s\[\x22])(?P<y>\d{4})-(?P<mon>\d{2})-(?P<d>\d{2}) (?P<h>\d{2}):(?P<m>\d{2}):(?P<s>\d{2})(?:\.\d+)?(?:[Zz]|(?P<sign>[+-])(?P<oh>\d{2}):?(?P<om>\d{2}))?(?:$|[\s\],;\x22])",
+        )
+        .unwrap()
+    });
+
+    if let Some(caps) = RFC3339.captures(line)
+        && let Ok(dt) = time::OffsetDateTime::parse(
+            &caps["ts"],
+            &time::format_description::well_known::Rfc3339,
+        )
+        && let Ok(ts) = u64::try_from(dt.unix_timestamp())
+    {
+        return Some(ts);
+    }
+
+    if let Some(caps) = APACHE.captures(line) {
+        let year: i32 = caps["y"].parse().ok()?;
+        let month = parse_month(&caps["mon"])?;
+        let day: u8 = caps["d"].parse().ok()?;
+        let hour: u8 = caps["h"].parse().ok()?;
+        let min: u8 = caps["m"].parse().ok()?;
+        let sec: u8 = caps["s"].parse().ok()?;
+        let sign: i8 = if &caps["sign"] == "-" { -1 } else { 1 };
+        let oh: i8 = caps["oh"].parse().ok()?;
+        let om: i8 = caps["om"].parse().ok()?;
+        let date = time::Date::from_calendar_date(year, month, day).ok()?;
+        let t = time::Time::from_hms(hour, min, sec).ok()?;
+        let offset = time::UtcOffset::from_hms(sign * oh, sign * om, 0).ok()?;
+        let ts = time::PrimitiveDateTime::new(date, t)
+            .assume_offset(offset)
+            .unix_timestamp();
+        return u64::try_from(ts).ok();
+    }
+
+    if let Some(caps) = W3C.captures(line) {
+        let year: i32 = caps["y"].parse().ok()?;
+        let month = time::Month::try_from(caps["mon"].parse::<u8>().ok()?).ok()?;
+        let day: u8 = caps["d"].parse().ok()?;
+        let hour: u8 = caps["h"].parse().ok()?;
+        let min: u8 = caps["m"].parse().ok()?;
+        let sec: u8 = caps["s"].parse().ok()?;
+        let date = time::Date::from_calendar_date(year, month, day).ok()?;
+        let t = time::Time::from_hms(hour, min, sec).ok()?;
+        let offset = match (caps.name("sign"), caps.name("oh"), caps.name("om")) {
+            (Some(s), Some(oh), Some(om)) => {
+                let sign: i8 = if s.as_str() == "-" { -1 } else { 1 };
+                let oh: i8 = oh.as_str().parse().ok()?;
+                let om: i8 = om.as_str().parse().ok()?;
+                time::UtcOffset::from_hms(sign * oh, sign * om, 0).ok()?
+            }
+            _ => time::UtcOffset::UTC,
+        };
+        let ts = time::PrimitiveDateTime::new(date, t)
+            .assume_offset(offset)
+            .unix_timestamp();
+        return u64::try_from(ts).ok();
+    }
+
+    None
+}
+
+/// Interactive pattern/sample test helper combining `Parser` and `events::log_failure`.
+#[allow(dead_code)]
+pub fn test_line(protocol: Protocol, line: &str, pattern: Option<&Regex>) -> Option<IpAddr> {
+    let mut parser = Parser::default();
+    for raw in line.lines() {
+        if let Some(ip) = parser.parse(protocol, raw, pattern).or_else(|| {
+            if pattern.is_none() {
+                crate::events::log_failure(protocol, raw)
+            } else {
+                None
+            }
+        }) {
+            return Some(ip);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -171,6 +320,87 @@ mod tests {
         assert!(failure(Smtp, line, None).is_some());
         assert!(failure(Smtp, &line.replace("failed", "ok"), None).is_none());
     }
+
+    #[test]
+    fn windows_mail_servers_hmailserver_and_exchange_iis_smtp() {
+        let ipv4: IpAddr = "192.0.2.5".parse().unwrap();
+        let ipv6: IpAddr = "2001:db8::5".parse().unwrap();
+
+        // hMailServer SMTP / IMAP / POP3
+        let hmail_smtp = r#""SMTPD"	3456	12	"2026-01-02 03:04:05.123"	"192.0.2.5"	"SENT: 535 Authentication failed. Restarting authentication process.""#;
+        let hmail_smtp_v6 = r#""SMTPD" 3456 12 "2026-01-02 03:04:05.123" "2001:db8::5" "SENT: 535 Authentication failed""#;
+        let hmail_imap = r#""IMAPD"	3456	14	"2026-01-02 03:04:05.123"	"192.0.2.5"	"SENT: A001 NO Invalid user name or password.""#;
+        let hmail_pop3 = r#""POP3D"	3456	15	"2026-01-02 03:04:05.123"	"192.0.2.5"	"SENT: -ERR Invalid user name or password.""#;
+
+        assert_eq!(failure(Smtp, hmail_smtp, None), Some(ipv4));
+        assert_eq!(failure(Smtp, hmail_smtp_v6, None), Some(ipv6));
+        assert_eq!(failure(Imap, hmail_imap, None), Some(ipv4));
+        assert_eq!(failure(Pop3, hmail_pop3, None), Some(ipv4));
+        assert_eq!(parse_timestamp(hmail_smtp), Some(1_767_323_045));
+
+        // Cross-protocol isolation and non-error hMailServer lines
+        assert_eq!(failure(Imap, hmail_smtp, None), None);
+        assert_eq!(failure(Pop3, hmail_imap, None), None);
+        assert_eq!(failure(Smtp, hmail_pop3, None), None);
+        assert_eq!(
+            failure(
+                Smtp,
+                r#""SMTPD" 3456 12 "2026-01-02 03:04:05.123" "192.0.2.5" "SENT: 235 authenticated.""#,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            failure(
+                Imap,
+                r#""IMAPD" 3456 14 "2026-01-02 03:04:05.123" "192.0.2.5" "SENT: A001 OK LOGIN completed""#,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            failure(
+                Pop3,
+                r#""POP3D" 3456 15 "2026-01-02 03:04:05.123" "192.0.2.5" "SENT: +OK mailbox locked""#,
+                None
+            ),
+            None
+        );
+
+        // Exchange Receive Connector CSV (must capture remote client IP, NOT local server IP)
+        let exchange_v4 = "2026-01-02T03:04:05.123Z,EXCH01\\Default Frontend EXCH01,08DC1234,12,10.0.0.10:25,192.0.2.5:54321,>,535 5.7.3 Authentication unsuccessful,";
+        let exchange_v6 = "2026-01-02T03:04:05.123Z,EXCH01\\Default Frontend EXCH01,08DC1234,12,[::1]:25,[2001:db8::5]:54321,>,535 5.7.3 Authentication unsuccessful,";
+        assert_eq!(failure(Smtp, exchange_v4, None), Some(ipv4));
+        assert_eq!(failure(Smtp, exchange_v6, None), Some(ipv6));
+        assert_eq!(
+            failure(
+                Smtp,
+                &exchange_v4.replace("535 5.7.3 Authentication unsuccessful", "235 2.7.0 Authentication successful"),
+                None
+            ),
+            None
+        );
+
+        // MailEnable / IIS SMTP plain activity lines
+        let mailenable = "01/02/26 03:04:05\tSMTP-IN\tA1B2C3\t192.0.2.5\tAUTH\tAUTH LOGIN\t535 Invalid Username or Password\t34\t12";
+        let iis_smtp_plain = "2026-01-02 03:04:05 192.0.2.5 - SMTPSVC1 WIN-MAIL 10.0.0.10 25 AUTH - 535 5.7.3 Authentication unsuccessful";
+        let iis_smtp_v6 = "2026-01-02 03:04:05 2001:db8::5 - SMTPSVC1 WIN-MAIL ::1 25 AUTH - 535 5.7.3 Authentication unsuccessful";
+        assert_eq!(failure(Smtp, mailenable, None), Some(ipv4));
+        assert_eq!(failure(Smtp, iis_smtp_plain, None), Some(ipv4));
+        assert_eq!(failure(Smtp, iis_smtp_v6, None), Some(ipv6));
+
+        // IIS SMTP W3C header format
+        let mut p = Parser::default();
+        p.parse(Smtp, "#Fields: date time c-ip cs-method sc-status", None);
+        assert_eq!(
+            p.parse(Smtp, "2026-01-02 03:04:05 192.0.2.5 AUTH 535", None),
+            Some(ipv4)
+        );
+        assert_eq!(
+            p.parse(Smtp, "2026-01-02 03:04:05 192.0.2.5 AUTH 235", None),
+            None
+        );
+    }
     #[test]
     fn ftp_logs() {
         for line in [
@@ -191,5 +421,77 @@ mod tests {
         assert!(failure(WebForms, "FAIL 192.0.2.4", Some(&re)).is_some());
         assert!(failure(WebForms, "OK 192.0.2.4", Some(&re)).is_none());
         assert!(failure(WebForms, l, None).is_none());
+    }
+
+    #[test]
+    fn parse_timestamps() {
+        // 2026-01-02T03:04:05Z == 1767323045
+        let expected = 1_767_323_045;
+        assert_eq!(
+            parse_timestamp("2026-01-02T03:04:05Z sshd: Failed password from 192.0.2.1"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_timestamp("2026-01-02T05:04:05.123+02:00 auth failed"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_timestamp("2026-01-02 03:04:05 192.0.2.1 GET /RDWeb/Pages/login.aspx - 443 - 401 1"),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_timestamp(
+                r#"192.0.2.1 - u [02/Jan/2026:03:04:05 +0000] "GET / HTTP/1.1" 401 0"#
+            ),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_timestamp(
+                r#"192.0.2.1 - u [02/Jan/2026:05:04:05 +0200] "GET / HTTP/1.1" 401 0"#
+            ),
+            Some(expected)
+        );
+        assert_eq!(
+            parse_timestamp(
+                r#"192.0.2.1 - u [01/Jan/2026:22:04:05 -0500] "GET / HTTP/1.1" 401 0"#
+            ),
+            Some(expected)
+        );
+        assert_eq!(parse_timestamp("2026-02-30 03:04:05 invalid date"), None);
+        assert_eq!(parse_timestamp("FAIL 192.0.2.1"), None);
+    }
+
+    #[test]
+    fn test_line_helper() {
+        assert_eq!(
+            test_line(
+                OpenSsh,
+                "sshd: Failed password for root from 192.0.2.9 port 2222 ssh2",
+                None
+            ),
+            Some("192.0.2.9".parse().unwrap())
+        );
+        assert_eq!(
+            test_line(
+                Http,
+                r#"203.0.113.5 - u [02/Jan/2026:03:04:05 +0000] "GET /admin HTTP/1.1" 401 0"#,
+                None
+            ),
+            Some("203.0.113.5".parse().unwrap())
+        );
+        assert_eq!(
+            test_line(
+                Http,
+                "#Fields: sc-status c-ip cs-uri-stem sc-substatus\n401 198.51.100.3 /login 1",
+                None
+            ),
+            Some("198.51.100.3".parse().unwrap())
+        );
+        let re = Regex::new(r"^DENY ip=(?P<ip>\S+)$").unwrap();
+        assert_eq!(
+            test_line(WebForms, "DENY ip=192.0.2.44", Some(&re)),
+            Some("192.0.2.44".parse().unwrap())
+        );
+        assert_eq!(test_line(WebForms, "ALLOW ip=192.0.2.44", Some(&re)), None);
     }
 }

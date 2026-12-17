@@ -1,0 +1,101 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Agent & GUI (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build, audit PE imports, and package RustGuard-win-x64.zip
+        shell: pwsh
+        run: ./scripts/build-bundle.ps1 -OutputDir dist
+
+      - name: Upload Windows release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustGuard-win-x64
+          path: dist/RustGuard-win-x64.zip
+          if-no-files-found: error
+
+  build-linux-server:
+    name: Build Linux Central Server (x64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rustguard-server (--locked --release)
+        run: cargo build --locked --release --bin rustguard-server
+
+      - name: Package rustguard-server-linux-x64.tar.gz
+        run: |
+          mkdir -p dist/stage-linux/deploy
+          cp target/release/rustguard-server dist/stage-linux/rustguard-server
+          chmod +x dist/stage-linux/rustguard-server
+          cp -r server/deploy/* dist/stage-linux/deploy/
+          tar -czf dist/rustguard-server-linux-x64.tar.gz -C dist/stage-linux .
+
+      - name: Upload Linux server archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustguard-server-linux-x64
+          path: dist/rustguard-server-linux-x64.tar.gz
+          if-no-files-found: error
+
+  release:
+    name: Generate SHA256SUMS & Publish Release
+    needs:
+      - build-windows
+      - build-linux-server
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Windows bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: RustGuard-win-x64
+          path: release-assets
+
+      - name: Download Linux server bundle
+        uses: actions/download-artifact@v4
+        with:
+          name: rustguard-server-linux-x64
+          path: release-assets
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          cd release-assets
+          sha256sum RustGuard-win-x64.zip rustguard-server-linux-x64.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/RustGuard-win-x64.zip
+            release-assets/rustguard-server-linux-x64.tar.gz
+            release-assets/SHA256SUMS.txt

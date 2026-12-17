@@ -1,0 +1,27 @@
+services:
+  rustguard-server:
+    build:
+      context: ../..
+      dockerfile: server/deploy/Dockerfile
+    container_name: rustguard-server
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      RUSTGUARD_LISTEN: "0.0.0.0:8080"
+      RUSTGUARD_DB: "/var/lib/rustguard/server.sqlite3"
+      RUSTGUARD_ADMIN_USER: "${RUSTGUARD_ADMIN_USER:-admin}"
+      # Leave empty on first start to auto-generate a random password in container logs,
+      # or pass via shell/.env file (never hardcode secrets in compose files).
+      RUSTGUARD_ADMIN_PASS: "${RUSTGUARD_ADMIN_PASS:-}"
+      RUSTGUARD_PUBLIC_URL: "${RUSTGUARD_PUBLIC_URL:-}"
+    volumes:
+      - rustguard_data:/var/lib/rustguard
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+
+volumes:
+  rustguard_data:

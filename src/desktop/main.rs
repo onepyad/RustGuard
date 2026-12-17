@@ -1,27 +1,20 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
-#[cfg(windows)]
+
+mod central_dlg;
 mod client;
-#[cfg(windows)]
+mod dpi;
+mod general_dlg;
 #[allow(dead_code, unused_imports)]
 #[path = "../ipc.rs"]
 mod ipc;
-#[cfg(windows)]
 #[path = "../request.rs"]
 mod request;
-#[cfg(windows)]
+mod service_dlg;
 mod settings;
-#[cfg(windows)]
 mod sidebar;
-#[cfg(windows)]
 mod table;
-#[cfg(windows)]
 mod window;
 
-#[cfg(windows)]
 fn main() {
     window::run();
-}
-#[cfg(not(windows))]
-fn main() {
-    eprintln!("RustGuard Desktop requires Windows");
 }

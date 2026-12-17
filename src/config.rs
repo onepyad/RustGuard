@@ -1,6 +1,9 @@
 use crate::{Network, Policy, Protocol, Rule};
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -11,15 +14,135 @@ pub enum Mode {
     Cleanup,
 }
 
+#[allow(dead_code)]
+pub fn default_toml() -> &'static str {
+    include_str!("../guard.example.toml")
+}
+
+#[allow(dead_code)]
+pub fn parse_mode(s: &str) -> Result<Mode, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "observe" => Ok(Mode::Observe),
+        "enforce" => Ok(Mode::Enforce),
+        "cleanup" => Ok(Mode::Cleanup),
+        other => Err(format!(
+            "invalid mode '{other}': expected observe, enforce, or cleanup"
+        )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(default)]
+pub struct CentralConfig {
+    pub enabled: bool,
+    pub url: String,
+    pub token: String,
+    pub agent_name: Option<String>,
+    pub sync_secs: u64,
+    pub pull_settings: bool,
+    pub pull_lists: bool,
+    pub push_events: bool,
+    pub share_bans: bool,
+}
+
+impl Default for CentralConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: String::new(),
+            token: String::new(),
+            agent_name: None,
+            sync_secs: 30,
+            pull_settings: true,
+            pull_lists: true,
+            push_events: true,
+            share_bans: false,
+        }
+    }
+}
+
+impl CentralConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(5..=3600).contains(&self.sync_secs) {
+            return Err("central.sync_secs must be in 5..=3600".into());
+        }
+        if let Some(name) = &self.agent_name
+            && (name.len() > 128 || name.bytes().any(|b| b < 0x20 || b == 0x7f))
+        {
+            return Err("central.agent_name must be at most 128 printable bytes".into());
+        }
+        if self.enabled {
+            let url = self.url.trim();
+            if url.len() > 512 {
+                return Err("central.url must be at most 512 bytes".into());
+            }
+            if url.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+                return Err("central.url must not contain whitespace or control characters".into());
+            }
+            let rest = url
+                .strip_prefix("https://")
+                .or_else(|| url.strip_prefix("http://"))
+                .ok_or_else(|| "central.url must start with http:// or https://".to_string())?;
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if authority.is_empty() || authority.contains('@') {
+                return Err("central.url must contain a valid host".into());
+            }
+            let (host, port_opt) = if let Some(bracketed) = authority.strip_prefix('[') {
+                let (h, after) = bracketed
+                    .split_once(']')
+                    .ok_or_else(|| "central.url has unclosed IPv6 bracket".to_string())?;
+                let port_opt = if after.is_empty() {
+                    None
+                } else if let Some(p) = after.strip_prefix(':') {
+                    Some(p)
+                } else {
+                    return Err("central.url has invalid authority".into());
+                };
+                (h, port_opt)
+            } else if let Some((h, p)) = authority.split_once(':') {
+                (h, Some(p))
+            } else {
+                (authority, None)
+            };
+            if host.is_empty() {
+                return Err("central.url must contain a non-empty host".into());
+            }
+            if let Some(p) = port_opt
+                && p.parse::<u16>().is_err_and(|_| true)
+            {
+                return Err("central.url has invalid port".into());
+            }
+            if let Some(p) = port_opt
+                && p.parse::<u16>() == Ok(0)
+            {
+                return Err("central.url port must be non-zero".into());
+            }
+            if self.token.trim().is_empty()
+                || self.token.len() > 512
+                || self.token.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return Err(
+                    "central.token must be non-empty, printable, and at most 512 bytes".into(),
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub firewall: Mode,
     pub policy: Policy,
     pub modules: BTreeMap<Protocol, Settings>,
+    pub defaults: BTreeMap<Protocol, Settings>,
+    pub overridden: BTreeSet<Protocol>,
     pub trusted: Vec<Network>,
     pub poll_secs: u64,
     pub retention_secs: u64,
     pub database: PathBuf,
+    #[allow(dead_code)]
+    pub central: CentralConfig,
 }
 
 #[derive(Deserialize)]
@@ -32,6 +155,8 @@ struct FileConfig {
     retention_secs: u64,
     #[serde(default)]
     trusted: Vec<String>,
+    #[serde(default)]
+    central: CentralConfig,
     protocols: BTreeMap<String, Module>,
 }
 
@@ -143,9 +268,32 @@ impl Config {
         {
             return Err("retention_secs must cover the largest window plus ban duration".into());
         }
+        self.central.validate()?;
         self.policy = policy;
         Ok(())
     }
+
+    #[allow(dead_code)]
+    pub fn apply_general_overrides(
+        &mut self,
+        poll_secs: Option<u64>,
+        retention_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let mut candidate = self.clone();
+        if let Some(p) = poll_secs {
+            if !(1..=60).contains(&p) {
+                return Err("poll_secs must be in 1..=60".into());
+            }
+            candidate.poll_secs = p;
+        }
+        if let Some(r) = retention_secs {
+            candidate.retention_secs = r;
+        }
+        candidate.rebuild()?;
+        *self = candidate;
+        Ok(())
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let c: FileConfig = toml::from_str(text).map_err(|e| e.to_string())?;
         if !valid_filename(&c.database) {
@@ -192,14 +340,18 @@ impl Config {
             }
             modules.insert(p, s);
         }
+        let defaults = modules.clone();
         let mut cfg = Self {
             firewall: c.firewall,
             modules,
+            defaults,
+            overridden: BTreeSet::new(),
             policy: Policy::default(),
             trusted,
             poll_secs: c.poll_secs,
             retention_secs: c.retention_secs,
             database: c.database.into(),
+            central: c.central,
         };
         cfg.rebuild()?;
         Ok(cfg)
@@ -287,6 +439,135 @@ mod tests {
             "db.",
         ] {
             assert!(!valid_filename(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn defaults_and_helpers() {
+        let cfg = Config::parse(default_toml()).unwrap();
+        assert_eq!(cfg.defaults.len(), Protocol::ALL.len());
+        assert!(cfg.defaults[&Protocol::Rdp].enabled);
+        assert_eq!(cfg.defaults[&Protocol::Rdp].threshold, 3);
+        assert!(!cfg.defaults[&Protocol::OpenSsh].enabled);
+        assert_eq!(parse_mode("observe"), Ok(Mode::Observe));
+        assert_eq!(parse_mode("ENFORCE"), Ok(Mode::Enforce));
+        assert_eq!(parse_mode("  Cleanup "), Ok(Mode::Cleanup));
+        assert!(parse_mode("unknown").is_err());
+    }
+
+    #[test]
+    fn general_overrides_validation_and_atomicity() {
+        let mut cfg = Config::parse(EXAMPLE).unwrap();
+        let orig_poll = cfg.poll_secs;
+        let orig_ret = cfg.retention_secs;
+
+        // Invalid poll_secs boundaries leave config untouched
+        assert!(cfg.apply_general_overrides(Some(0), None).is_err());
+        assert!(cfg.apply_general_overrides(Some(61), None).is_err());
+        assert_eq!(cfg.poll_secs, orig_poll);
+        assert_eq!(cfg.retention_secs, orig_ret);
+
+        // Valid poll_secs + invalid retention_secs must not partially mutate poll_secs
+        assert!(cfg.apply_general_overrides(Some(10), Some(3899)).is_err());
+        assert!(cfg.apply_general_overrides(Some(10), Some(0)).is_err());
+        assert!(cfg.apply_general_overrides(Some(10), Some(u64::MAX)).is_err());
+        assert_eq!(cfg.poll_secs, orig_poll);
+        assert_eq!(cfg.retention_secs, orig_ret);
+
+        // Valid boundaries succeed
+        cfg.apply_general_overrides(Some(1), Some(3900)).unwrap();
+        assert_eq!(cfg.poll_secs, 1);
+        assert_eq!(cfg.retention_secs, 3900);
+
+        cfg.apply_general_overrides(Some(60), None).unwrap();
+        assert_eq!(cfg.poll_secs, 60);
+        assert_eq!(cfg.retention_secs, 3900);
+
+        cfg.apply_general_overrides(None, Some(86400)).unwrap();
+        assert_eq!(cfg.poll_secs, 60);
+        assert_eq!(cfg.retention_secs, 86400);
+    }
+
+    #[test]
+    fn central_config_defaults_toml_and_validation() {
+        let base = Config::parse(EXAMPLE).unwrap();
+        assert_eq!(base.central, CentralConfig::default());
+        assert!(!base.central.enabled);
+        assert_eq!(base.central.sync_secs, 30);
+        assert!(base.central.pull_settings);
+        assert!(base.central.pull_lists);
+        assert!(base.central.push_events);
+        assert!(!base.central.share_bans);
+
+        // Partial [central] section inherits defaults
+        let with_central = format!(
+            "{EXAMPLE}\n[central]\nenabled = true\nurl = \"https://central.example.local:8443\"\ntoken = \"agent-secret-token\"\n"
+        );
+        let parsed = Config::parse(&with_central).unwrap();
+        assert!(parsed.central.enabled);
+        assert_eq!(parsed.central.url, "https://central.example.local:8443");
+        assert_eq!(parsed.central.token, "agent-secret-token");
+        assert_eq!(parsed.central.agent_name, None);
+        assert_eq!(parsed.central.sync_secs, 30);
+        assert!(parsed.central.pull_settings);
+        assert!(parsed.central.pull_lists);
+        assert!(parsed.central.push_events);
+        assert!(!parsed.central.share_bans);
+
+        // IPv6 host URL and sync_secs boundaries
+        let mut ok_cfg = CentralConfig {
+            enabled: true,
+            url: "http://[2001:db8::10]:8080/api".into(),
+            token: "tok".into(),
+            agent_name: Some("srv-win2008r2".into()),
+            sync_secs: 5,
+            ..CentralConfig::default()
+        };
+        assert!(ok_cfg.validate().is_ok());
+        ok_cfg.sync_secs = 3600;
+        assert!(ok_cfg.validate().is_ok());
+
+        // sync_secs out of bounds (even when disabled)
+        let mut bad_sync = CentralConfig {
+            sync_secs: 4,
+            ..CentralConfig::default()
+        };
+        assert!(bad_sync.validate().is_err());
+        bad_sync.sync_secs = 3601;
+        assert!(bad_sync.validate().is_err());
+
+        // Invalid URLs when enabled
+        for bad_url in [
+            "",
+            "ftp://central.example.local",
+            "https://",
+            "https:///path",
+            "http://:8080",
+            "http://[]:8080",
+            "http://host:0",
+            "http://host:99999",
+            "https://user@host",
+            "https://host name",
+            &format!("https://example.com/{}", "a".repeat(500)),
+        ] {
+            let c = CentralConfig {
+                enabled: true,
+                url: bad_url.into(),
+                token: "valid-token".into(),
+                ..CentralConfig::default()
+            };
+            assert!(c.validate().is_err(), "expected error for url={bad_url}");
+        }
+
+        // Invalid tokens when enabled
+        for bad_tok in ["", "   ", "bad\ntoken", &"x".repeat(513)] {
+            let c = CentralConfig {
+                enabled: true,
+                url: "https://central.example.local".into(),
+                token: bad_tok.into(),
+                ..CentralConfig::default()
+            };
+            assert!(c.validate().is_err(), "expected error for token");
         }
     }
 }

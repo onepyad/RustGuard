@@ -1,19 +1,18 @@
 use anyhow::{Context, Result};
 use guard_core::{Decision, Engine, Network, Policy, Protocol, Rule};
 use std::path::Path;
+mod central;
 mod cli;
 mod collectors;
 mod config;
-#[cfg(windows)]
 mod control;
+mod discover;
 mod events;
-#[cfg(windows)]
 mod firewall;
 mod ipc;
 mod lists;
 mod log_web;
 mod request;
-#[cfg(windows)]
 mod service;
 mod storage;
 use config::Config;
@@ -48,13 +47,16 @@ impl Monitor {
         db.prune(since)?;
         let mut trusted = cfg.trusted;
         trusted.extend(db.lists(now)?.allow);
+        if cfg.central.pull_lists {
+            trusted.extend(db.central_lists(now)?.allow);
+        }
         let mut engine = Engine::new(cfg.policy, trusted);
         let mut last = 0;
         for (at, ip, proto, until) in db.recover(since)? {
             last = last.max(at.min(now));
             if let Some(deadline) = until {
                 engine.advance(last).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                engine.restore_ban(ip, deadline);
+                engine.restore_ban_with_protocol(ip, deadline, Some(proto));
                 continue;
             }
             engine
@@ -118,6 +120,137 @@ impl Monitor {
 fn main() -> Result<()> {
     cli::run()
 }
+fn init_config(path: &Path, force: bool) -> Result<()> {
+    anyhow::ensure!(
+        !path.exists() || force,
+        "{} already exists (pass --force to overwrite)",
+        path.display()
+    );
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create directory {}", parent.display()))?;
+    }
+    std::fs::write(path, config::default_toml())
+        .with_context(|| format!("write {}", path.display()))?;
+    println!("Wrote starter configuration to {}", path.display());
+    println!("Next steps:");
+    println!("  1. Review trusted networks and protocols in {}", path.display());
+    println!("  2. Validate: guard-core check {}", path.display());
+    println!("  3. Run in foreground: guard-core console {}", path.display());
+    println!(
+        "  4. Install Windows service: guard-core svc install <absolute-path-to-guard.toml>"
+    );
+    Ok(())
+}
+
+fn run_probe(all: bool, json_output: bool) -> Result<()> {
+    if all {
+        let results = events::probe_all_channels();
+        if json_output {
+            let items: Vec<_> = results
+                .into_iter()
+                .map(|(channel, res)| match res {
+                    Ok(()) => serde_json::json!({"channel": channel, "ok": true, "error": serde_json::Value::Null}),
+                    Err(err) => serde_json::json!({"channel": channel, "ok": false, "error": err}),
+                })
+                .collect();
+            println!("{}", serde_json::Value::Array(items));
+        } else {
+            for (channel, res) in results {
+                match res {
+                    Ok(()) => println!("[OK]  {channel}"),
+                    Err(err) => println!("[ERR] {channel}: {err}"),
+                }
+            }
+        }
+        return Ok(());
+    }
+    let sec = events::poll(None, 1);
+    let nla = events::poll_rdp_nla(None, 1);
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "security": match &sec {
+                    Ok(_) => serde_json::json!({"ok": true, "error": serde_json::Value::Null}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                },
+                "rdp_nla": match &nla {
+                    Ok(_) => serde_json::json!({"ok": true, "error": serde_json::Value::Null}),
+                    Err(e) => serde_json::json!({"ok": false, "error": e}),
+                }
+            })
+        );
+    } else {
+        match &sec {
+            Ok(_) => println!("Security log readable"),
+            Err(e) => println!("Security log unavailable: {e}"),
+        }
+        match &nla {
+            Ok(_) => println!("RDP NLA (RdpCoreTS/Operational) readable"),
+            Err(e) => println!("RDP NLA (RdpCoreTS/Operational) unavailable: {e}"),
+        }
+    }
+    if let (Err(sec_err), Err(nla_err)) = (sec, nla) {
+        anyhow::bail!("Security: {sec_err}; RDP NLA: {nla_err}");
+    }
+    Ok(())
+}
+
+fn run_discover(json_output: bool) -> Result<()> {
+    let detected = discover::detect_system_services();
+    if json_output {
+        println!("{}", serde_json::json!({ "detected": detected }));
+    } else if detected.is_empty() {
+        println!("No supported Windows services detected.");
+    } else {
+        println!("Detected Windows services ({}):", detected.len());
+        for item in &detected {
+            match &item.path {
+                Some(path) => println!(
+                    "  [{:2}] {:<8} {} ({})",
+                    item.index, item.protocol, item.reason, path
+                ),
+                None => println!(
+                    "  [{:2}] {:<8} {} (Windows Event Log)",
+                    item.index, item.protocol, item.reason
+                ),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn svc_install(
+    path: std::path::PathBuf,
+    manual: bool,
+    reinstall: bool,
+    auto_start: bool,
+    server_url: Option<String>,
+    server_token: Option<String>,
+    agent_name: Option<String>,
+) -> Result<()> {
+    let start_mode = if manual { "manual" } else { "auto" };
+    service::install_or_reinstall(
+        &path,
+        start_mode,
+        reinstall,
+        auto_start,
+        server_url.as_deref(),
+        server_token.as_deref(),
+        agent_name.as_deref(),
+    )?;
+    let verb = if reinstall { "Reinstalled" } else { "Installed" };
+    let started = if auto_start { ", started" } else { "" };
+    println!(
+        "{verb} GuardObserver Windows service (start={start_mode}{started}, config={})",
+        path.display()
+    );
+    Ok(())
+}
+
 fn local(command: &str, path: std::path::PathBuf, files: Vec<std::path::PathBuf>) -> Result<()> {
     match Some(command) {
         Some("check") => {
@@ -129,6 +262,8 @@ fn local(command: &str, path: std::path::PathBuf, files: Vec<std::path::PathBuf>
                 cfg.database.display()
             );
         }
+        Some("init") => init_config(&path, false)?,
+        Some("init-force") => init_config(&path, true)?,
         Some("replay") => {
             let cfg = load(&path)?;
             let mut m = Monitor::restore(Store::open(Path::new(":memory:"))?, cfg, 0)?;
@@ -145,18 +280,41 @@ fn local(command: &str, path: std::path::PathBuf, files: Vec<std::path::PathBuf>
             }
             println!("observed={n} simulated_blocks={}", m.engine.blocked().len());
         }
-        #[cfg(windows)]
-        Some("probe") => {
-            events::poll(None, 1).map_err(anyhow::Error::msg)?;
-            println!("Security log readable");
-        }
-        #[cfg(windows)]
+        Some("probe") => run_probe(false, false)?,
+        Some("probe-json") => run_probe(false, true)?,
+        Some("probe-all") => run_probe(true, false)?,
+        Some("probe-all-json") => run_probe(true, true)?,
+        Some("discover") => run_discover(false)?,
+        Some("discover-json") => run_discover(true)?,
         Some("service") => {
             anyhow::ensure!(path.is_absolute(), "absolute configuration path required");
             service::dispatch(path)?;
         }
-        #[cfg(windows)]
         Some("console") => service::console(&path)?,
+        Some("svc-uninstall") => {
+            service::uninstall()?;
+            println!("Uninstalled GuardObserver Windows service");
+        }
+        Some("svc-start") => {
+            service::start_service()?;
+            println!("GuardObserver service started");
+        }
+        Some("svc-stop") => {
+            service::stop_service()?;
+            println!("GuardObserver service stopped");
+        }
+        Some("svc-restart") => {
+            service::restart_service()?;
+            println!("GuardObserver service restarted");
+        }
+        Some("svc-status") => {
+            let status = service::query_service_status()?;
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        }
+        Some("svc-status-json") => {
+            let status = service::query_service_status()?;
+            println!("{status}");
+        }
         _ => anyhow::bail!("unsupported command"),
     }
     Ok(())
@@ -208,8 +366,33 @@ mod tests {
         assert_eq!(m.process(event(3), 103)?, Some(Decision::BlockUntil(3703)));
         let mut m = Monitor::restore(m.db, cfg, 104)?;
         assert_eq!(m.engine.blocked().len(), 1);
+        let ip: std::net::IpAddr = "192.0.2.1".parse().unwrap();
+        assert_eq!(
+            m.engine.ban_details().get(&ip).and_then(|b| b.protocol),
+            Some(Protocol::Rdp)
+        );
         m.idle(3703)?;
         assert!(m.engine.blocked().is_empty());
+        Ok(())
+    }
+    #[test]
+    fn init_creates_valid_config_and_respects_force() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!(
+            "rustguard-init-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("nested").join("guard.toml");
+        local("init", path.clone(), vec![])?;
+        assert!(path.exists());
+        assert_eq!(load(&path)?.firewall, config::Mode::Observe);
+        assert!(local("init", path.clone(), vec![]).is_err());
+        local("init-force", path.clone(), vec![])?;
+        assert_eq!(load(&path)?.firewall, config::Mode::Observe);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

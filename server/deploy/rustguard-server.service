@@ -1,0 +1,32 @@
+[Unit]
+Description=RustGuard Central Management Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=rustguard
+Group=rustguard
+EnvironmentFile=-/etc/rustguard/server.env
+ExecStart=/usr/local/bin/rustguard-server --db /var/lib/rustguard/server.sqlite3
+WorkingDirectory=/var/lib/rustguard
+Restart=always
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/var/lib/rustguard
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

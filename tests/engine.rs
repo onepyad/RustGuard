@@ -1,4 +1,5 @@
 use guard_core::{
+    BanInfo,
     Decision::*,
     Engine, Error, Policy,
     Protocol::{self, *},
@@ -80,4 +81,215 @@ fn all_modules_ipv6() {
     assert_eq!(e.blocked().len(), 13);
     e.advance(30).unwrap();
     assert!(e.blocked().is_empty());
+}
+
+#[test]
+fn ban_details_and_cleanup_on_advance_and_clear() {
+    let (mut e, ip1) = setup();
+    let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+
+    for _ in 0..2 {
+        assert!(matches!(e.failure(10, Rdp, ip1), Ok(Counted(_))));
+    }
+    assert_eq!(e.failure(10, Rdp, ip1), Ok(BlockUntil(15)));
+    assert_eq!(
+        e.ban_details().get(&ip1),
+        Some(&BanInfo {
+            until: 15,
+            protocol: Some(Rdp),
+        })
+    );
+
+    for _ in 0..2 {
+        assert!(matches!(e.failure(12, OpenSsh, ip2), Ok(Counted(_))));
+    }
+    assert_eq!(e.failure(12, OpenSsh, ip2), Ok(BlockUntil(17)));
+    assert_eq!(e.ban_details().len(), 2);
+    assert_eq!(
+        e.ban_details().get(&ip2),
+        Some(&BanInfo {
+            until: 17,
+            protocol: Some(OpenSsh),
+        })
+    );
+
+    // clear() removes both blocked entry and ban_details for ip2 only
+    e.clear(ip2);
+    assert!(!e.blocked().contains(&ip2));
+    assert!(!e.ban_details().contains_key(&ip2));
+    assert!(e.ban_details().contains_key(&ip1));
+
+    // advance() before expiry retains ip1, at expiry clears both blocked and ban_details
+    e.advance(14).unwrap();
+    assert!(e.ban_details().contains_key(&ip1));
+    e.advance(15).unwrap();
+    assert!(e.blocked().is_empty());
+    assert!(e.ban_details().is_empty());
+}
+
+#[test]
+fn restore_ban_with_protocol_and_exemptions() {
+    let (mut e, ip) = setup();
+    e.advance(10).unwrap();
+
+    e.restore_ban_with_protocol(ip, 50, Some(OpenSsh));
+    assert!(e.blocked().contains(&ip));
+    assert_eq!(
+        e.ban_details().get(&ip),
+        Some(&BanInfo {
+            until: 50,
+            protocol: Some(OpenSsh),
+        })
+    );
+
+    // IPv4-mapped IPv6 address is normalized
+    let mapped: IpAddr = "::ffff:203.0.113.9".parse().unwrap();
+    let norm: IpAddr = "203.0.113.9".parse().unwrap();
+    e.restore_ban_with_protocol(mapped, 60, Some(Rdp));
+    assert_eq!(
+        e.ban_details().get(&norm),
+        Some(&BanInfo {
+            until: 60,
+            protocol: Some(Rdp),
+        })
+    );
+
+    // Expired ban is ignored
+    let old_ip: IpAddr = "203.0.113.10".parse().unwrap();
+    e.restore_ban_with_protocol(old_ip, 10, Some(Rdp));
+    assert!(!e.blocked().contains(&old_ip));
+    assert!(!e.ban_details().contains_key(&old_ip));
+
+    // Trusted network IP is ignored
+    let trusted_ip: IpAddr = "192.0.2.50".parse().unwrap();
+    e.restore_ban_with_protocol(trusted_ip, 100, Some(Rdp));
+    assert!(!e.blocked().contains(&trusted_ip));
+    assert!(!e.ban_details().contains_key(&trusted_ip));
+
+    // restore_ban (legacy) stores protocol: None
+    let legacy_ip: IpAddr = "203.0.113.11".parse().unwrap();
+    e.restore_ban(legacy_ip, 55);
+    assert_eq!(
+        e.ban_details().get(&legacy_ip),
+        Some(&BanInfo {
+            until: 55,
+            protocol: None,
+        })
+    );
+
+    e.advance(60).unwrap();
+    assert!(e.blocked().is_empty());
+    assert!(e.ban_details().is_empty());
+}
+
+#[test]
+fn active_attempts_tracking_and_expiration() {
+    let (mut e, ip1) = setup();
+    let ip2: IpAddr = "203.0.113.3".parse().unwrap();
+
+    assert_eq!(e.active_attempts(Rdp), 0);
+    assert_eq!(e.active_attempts(OpenSsh), 0);
+
+    assert_eq!(e.failure(0, Rdp, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(0, Rdp, ip1), Ok(Counted(2)));
+    assert_eq!(e.failure(2, OpenSsh, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(5, Rdp, ip2), Ok(Counted(1)));
+
+    assert_eq!(e.active_attempts(Rdp), 3);
+    assert_eq!(e.active_attempts(OpenSsh), 1);
+    assert_eq!(e.active_attempts(Ftp), 0);
+
+    // Window is 10s: at t=10, ip1's two Rdp attempts expire; ip2's Rdp and ip1's OpenSsh remain.
+    e.advance(10).unwrap();
+    assert_eq!(e.active_attempts(Rdp), 1);
+    assert_eq!(e.active_attempts(OpenSsh), 1);
+
+    // Banning ip1 via OpenSsh clears its active attempts
+    assert_eq!(e.failure(11, OpenSsh, ip1), Ok(Counted(2)));
+    assert_eq!(e.active_attempts(OpenSsh), 2);
+    assert_eq!(e.failure(11, OpenSsh, ip1), Ok(BlockUntil(16)));
+    assert_eq!(e.active_attempts(OpenSsh), 0);
+    assert_eq!(e.active_attempts(Rdp), 1);
+
+    // Clearing ip2 removes remaining active attempt
+    e.clear(ip2);
+    assert_eq!(e.active_attempts(Rdp), 0);
+}
+
+#[test]
+fn reset_attempts_clears_single_protocol_and_keeps_active_bans() {
+    let (mut e, ip1) = setup();
+    let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+    let mapped_ip1: IpAddr = "::ffff:203.0.113.1".parse().unwrap();
+
+    assert_eq!(e.failure(1, Rdp, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(2, Rdp, ip1), Ok(Counted(2)));
+    assert_eq!(e.failure(2, OpenSsh, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(2, Rdp, ip2), Ok(Counted(1)));
+    assert_eq!(e.active_attempts(Rdp), 3);
+    assert_eq!(e.active_attempts(OpenSsh), 1);
+
+    // Resetting Rdp for ip1 (via IPv4-mapped IPv6) clears only (ip1, Rdp).
+    e.reset_attempts(mapped_ip1, Rdp);
+    assert_eq!(e.active_attempts(Rdp), 1);
+    assert_eq!(e.active_attempts(OpenSsh), 1);
+
+    // Next Rdp failure for ip1 starts fresh at Counted(1), while OpenSsh continues at Counted(2).
+    assert_eq!(e.failure(3, Rdp, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(3, OpenSsh, ip1), Ok(Counted(2)));
+
+    // Trigger a ban on ip1 via OpenSsh, then call reset_attempts — ban must remain active!
+    assert_eq!(e.failure(4, OpenSsh, ip1), Ok(BlockUntil(9)));
+    e.reset_attempts(ip1, OpenSsh);
+    e.reset_attempts(ip1, Rdp);
+    assert!(e.blocked().contains(&ip1));
+    assert_eq!(
+        e.ban_details().get(&ip1),
+        Some(&BanInfo {
+            until: 9,
+            protocol: Some(OpenSsh),
+        })
+    );
+    assert_eq!(e.failure(5, OpenSsh, ip1), Ok(AlreadyBlocked));
+
+    // Advancing past old expiration schedules works cleanly with no stale `next` entries.
+    e.advance(20).unwrap();
+    assert!(e.blocked().is_empty());
+    assert_eq!(e.active_attempts(Rdp), 0);
+    assert_eq!(e.active_attempts(OpenSsh), 0);
+}
+
+#[test]
+fn clear_all_wipes_bans_details_and_attempts() {
+    let (mut e, ip1) = setup();
+    let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+    let ip3: IpAddr = "203.0.113.3".parse().unwrap();
+
+    // Ban ip1 on Rdp and ip2 on OpenSsh; leave pending attempts on ip3.
+    for _ in 0..2 {
+        assert!(matches!(e.failure(10, Rdp, ip1), Ok(Counted(_))));
+        assert!(matches!(e.failure(10, OpenSsh, ip2), Ok(Counted(_))));
+    }
+    assert_eq!(e.failure(10, Rdp, ip1), Ok(BlockUntil(15)));
+    assert_eq!(e.failure(10, OpenSsh, ip2), Ok(BlockUntil(15)));
+    assert_eq!(e.failure(11, Rdp, ip3), Ok(Counted(1)));
+    assert_eq!(e.failure(11, OpenSsh, ip3), Ok(Counted(1)));
+
+    assert_eq!(e.blocked().len(), 2);
+    assert_eq!(e.ban_details().len(), 2);
+    assert_eq!(e.active_attempts(Rdp), 1);
+    assert_eq!(e.active_attempts(OpenSsh), 1);
+
+    e.clear_all();
+
+    assert!(e.blocked().is_empty());
+    assert!(e.ban_details().is_empty());
+    assert_eq!(e.active_attempts(Rdp), 0);
+    assert_eq!(e.active_attempts(OpenSsh), 0);
+
+    // Advancing past old deadlines and recording new failures works cleanly.
+    e.advance(25).unwrap();
+    assert_eq!(e.failure(25, Rdp, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(25, OpenSsh, ip2), Ok(Counted(1)));
+    assert_eq!(e.failure(25, Rdp, ip3), Ok(Counted(1)));
 }
