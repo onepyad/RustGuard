@@ -1,4 +1,4 @@
-use super::{client::Snapshot, dpi, table};
+use super::{client::Snapshot, dpi, duration, table};
 use crate::request::Request;
 use serde_json::Value;
 use std::{
@@ -23,6 +23,7 @@ const ID_URL: i32 = 301;
 const ID_TOKEN: i32 = 302;
 const ID_AGENT_NAME: i32 = 303;
 const ID_SYNC_SECS: i32 = 304;
+const ID_SYNC_UNIT: i32 = 311;
 const ID_PULL_SETTINGS: i32 = 305;
 const ID_PULL_LISTS: i32 = 306;
 const ID_PUSH_EVENTS: i32 = 307;
@@ -76,6 +77,7 @@ pub(crate) struct Form {
     pub has_token: bool,
     pub agent_name: String,
     pub sync_secs: String,
+    pub sync_unit: duration::DurationUnit,
     pub pull_settings: bool,
     pub pull_lists: bool,
     pub push_events: bool,
@@ -91,13 +93,10 @@ impl Form {
             String::new()
         };
 
-        let sync_secs = self
-            .sync_secs
-            .trim()
-            .parse::<u64>()
+        let sync_secs = duration::combine_duration(&self.sync_secs, self.sync_unit)
             .ok()
             .filter(|n| (5..=3600).contains(n))
-            .ok_or_else(|| "Интервал синхронизации должен быть от 5 до 3600 секунд.".to_owned())?;
+            .ok_or_else(|| "Интервал синхронизации должен быть от 5 сек. до 1 ч. (3600 с).".to_owned())?;
 
         let token = (!self.token.trim().is_empty()).then(|| self.token.trim().to_owned());
         if self.enabled && token.is_none() && !self.has_token {
@@ -311,7 +310,7 @@ fn init(h: HWND, c: &Context<'_>) {
             "Имя сервера / агента (по умолчанию имя компьютера):",
             18,
             156,
-            360,
+            342,
             20,
             0,
             0,
@@ -319,10 +318,10 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             0,
             w!("STATIC"),
-            "Интервал синхронизации, с (5–3600):",
-            390,
+            "Интервал синхронизации (5с – 1ч):",
+            372,
             156,
-            172,
+            190,
             20,
             0,
             0,
@@ -333,7 +332,7 @@ fn init(h: HWND, c: &Context<'_>) {
             agent_name,
             18,
             178,
-            360,
+            342,
             26,
             WS_EX_CLIENTEDGE,
             ES_AUTOHSCROLL as u32 | WS_TABSTOP,
@@ -344,17 +343,30 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             wide("По умолчанию имя компьютера").as_ptr() as isize,
         );
+        let (sync_val, sync_unit) = duration::split_duration(sync_secs);
         control(
             ID_SYNC_SECS,
             w!("EDIT"),
-            &sync_secs.to_string(),
-            390,
+            &sync_val.to_string(),
+            372,
             178,
-            172,
+            96,
             26,
             WS_EX_CLIENTEDGE,
             (ES_NUMBER | ES_AUTOHSCROLL) as u32 | WS_TABSTOP,
         );
+        let sync_combo = control(
+            ID_SYNC_UNIT,
+            w!("COMBOBOX"),
+            "",
+            474,
+            178,
+            88,
+            160,
+            0,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        );
+        duration::populate_unit_combo(sync_combo, sync_unit);
 
         control(
             0,
@@ -513,6 +525,10 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     has_token: c.central["has_token"].as_bool().unwrap_or(false),
                     agent_name: read_dlg_text(h, ID_AGENT_NAME),
                     sync_secs: read_dlg_text(h, ID_SYNC_SECS),
+                    sync_unit: duration::selected_unit_from_combo(
+                        GetDlgItem(h, ID_SYNC_UNIT),
+                        duration::DurationUnit::Seconds,
+                    ),
                     pull_settings: SendDlgItemMessageW(h, ID_PULL_SETTINGS, BM_GETCHECK, 0, 0) == 1,
                     pull_lists: SendDlgItemMessageW(h, ID_PULL_LISTS, BM_GETCHECK, 0, 0) == 1,
                     push_events: SendDlgItemMessageW(h, ID_PUSH_EVENTS, BM_GETCHECK, 0, 0) == 1,
@@ -601,6 +617,7 @@ mod tests {
             has_token: false,
             agent_name: "win-srv-01".into(),
             sync_secs: "30".into(),
+            sync_unit: duration::DurationUnit::Seconds,
             pull_settings: true,
             pull_lists: true,
             push_events: true,
@@ -759,6 +776,13 @@ mod tests {
             assert_eq!(read_dlg_text(h, ID_TOKEN), "");
             assert_eq!(read_dlg_text(h, ID_AGENT_NAME), "srv-alpha");
             assert_eq!(read_dlg_text(h, ID_SYNC_SECS), "45");
+            assert_eq!(
+                duration::selected_unit_from_combo(
+                    GetDlgItem(h, ID_SYNC_UNIT),
+                    duration::DurationUnit::Minutes
+                ),
+                duration::DurationUnit::Seconds
+            );
             assert_eq!(SendDlgItemMessageW(h, ID_PULL_SETTINGS, BM_GETCHECK, 0, 0), 1);
             assert_eq!(SendDlgItemMessageW(h, ID_PULL_LISTS, BM_GETCHECK, 0, 0), 0);
             assert_eq!(SendDlgItemMessageW(h, ID_PUSH_EVENTS, BM_GETCHECK, 0, 0), 1);

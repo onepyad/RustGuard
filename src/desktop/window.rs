@@ -61,7 +61,6 @@ const CMD_MODE_OBSERVE: usize = 27;
 const CMD_MODE_ENFORCE: usize = 28;
 const CMD_MODE_CLEANUP: usize = 29;
 const CMD_AUDIT_FW: usize = 35;
-const CMD_DURATION_PRESETS: usize = 36;
 const CMD_IMPORT_LIST: usize = 37;
 const CMD_UNBLOCK_ALL: usize = 38;
 const CMD_CLEAR_HISTORY: usize = 39;
@@ -89,16 +88,6 @@ const CTX_COPY_ALL: u32 = 307;
 const TRAY_OPEN: u32 = 401;
 const TRAY_SYNC: u32 = 402;
 const TRAY_EXIT: u32 = 403;
-
-const DURATION_PRESETS: [(&str, Option<&str>); 7] = [
-    ("15 минут", Some("15м")),
-    ("1 час", Some("1ч")),
-    ("24 часа", Some("1д")),
-    ("7 дней", Some("7д")),
-    ("1 месяц", Some("1мес")),
-    ("1 год", Some("1г")),
-    ("Бессрочно (очистить)", None),
-];
 
 fn wide(v: &str) -> Vec<u16> {
     v.encode_utf16().chain([0]).collect()
@@ -739,21 +728,28 @@ impl App {
                 (30, ""),
                 (31, ""),
                 (32, ""),
-                (36, "▾"),
+                (36, ""),
                 (33, "Блокировать"),
                 (34, "Снять блокировку"),
                 (40, "Подключение к службе…"),
             ] {
                 let edit = (30..=32).contains(&id);
+                let combo = id == 36;
                 let class = if edit {
                     w!("EDIT")
+                } else if combo {
+                    w!("COMBOBOX")
                 } else if id == 40 {
                     w!("STATIC")
                 } else {
                     w!("BUTTON")
                 };
-                let extra = if edit {
+                let extra = if id == 32 {
+                    (ES_NUMBER | ES_AUTOHSCROLL) as u32
+                } else if edit {
                     ES_AUTOHSCROLL as u32
+                } else if combo {
+                    WS_VSCROLL | CBS_DROPDOWNLIST as u32
                 } else if id == 40 {
                     0
                 } else if id < 20 {
@@ -776,11 +772,14 @@ impl App {
                     null(),
                 );
                 SendMessageW(control, WM_SETFONT, font as usize, 1);
+                if combo {
+                    duration::populate_unit_combo(control, duration::DurationUnit::Hours);
+                }
             }
             for (id, msg) in [
                 (30, "Поиск в таблице (Ctrl+F)"),
                 (31, "IP-адрес или сеть CIDR"),
-                (32, "Срок (1ч, 7д, 1г)"),
+                (32, "Срок"),
             ] {
                 SendMessageW(
                     app.child(id),
@@ -894,9 +893,9 @@ impl App {
                 mv(id, x, 45, width, 28);
             }
             self.table.resize(p(10), p(75), p(left - 10), p(h - 153));
-            mv(31, 10, h - 68, left - 454, 27);
-            mv(32, left - 438, h - 68, 106, 27);
-            mv(36, left - 330, h - 69, 26, 29);
+            mv(31, 10, h - 68, left - 468, 27);
+            mv(32, left - 452, h - 68, 68, 27);
+            mv(36, left - 380, h - 68, 76, 180);
             mv(33, left - 298, h - 69, 130, 29);
             mv(34, left - 162, h - 69, 162, 29);
             mv(40, 10, h - 27, w - 20, 23);
@@ -1334,32 +1333,6 @@ impl App {
             seconds: None,
         });
     }
-    fn show_duration_presets(&self) {
-        unsafe {
-            let mut r = RECT::default();
-            GetWindowRect(self.child(CMD_DURATION_PRESETS as i32), &mut r);
-            let popup = CreatePopupMenu();
-            for (idx, (label, _)) in DURATION_PRESETS.iter().enumerate() {
-                if idx == DURATION_PRESETS.len() - 1 {
-                    AppendMenuW(popup, MF_SEPARATOR, 0, null());
-                }
-                AppendMenuW(popup, MF_STRING, idx + 1, wide(label).as_ptr());
-            }
-            let picked = TrackPopupMenu(
-                popup,
-                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
-                r.left,
-                r.bottom,
-                0,
-                self.hwnd,
-                null(),
-            ) as usize;
-            DestroyMenu(popup);
-            if let Some((_, val)) = picked.checked_sub(1).and_then(|i| DURATION_PRESETS.get(i)) {
-                put(self.child(32), val.unwrap_or(""));
-            }
-        }
-    }
     fn change(&self, add: bool) -> anyhow::Result<Request> {
         let allow = self.tab == Tab::Allow;
         let value = if add {
@@ -1397,12 +1370,15 @@ impl App {
                 return Ok(Request::Unblock { ip });
             }
         }
-        let duration = read(self.child(32));
-        let seconds = if add && !allow && !duration.trim().is_empty() {
-            let t = duration::parse_human_duration(&duration).map_err(anyhow::Error::msg)?;
+        let duration_num = read(self.child(32));
+        let seconds = if add && !allow && !duration_num.trim().is_empty() {
+            let unit = unsafe {
+                duration::selected_unit_from_combo(self.child(36), duration::DurationUnit::Hours)
+            };
+            let t = duration::combine_duration(&duration_num, unit).map_err(anyhow::Error::msg)?;
             anyhow::ensure!(
                 (1..=315_360_000).contains(&t),
-                "Допустимый срок блокировки: от 1с до 10г (315360000 с)."
+                "Допустимый срок блокировки: от 1 сек. до 10 лет."
             );
             Some(t)
         } else {
@@ -1670,10 +1646,6 @@ impl App {
                 }
                 return;
             }
-            CMD_DURATION_PRESETS => {
-                self.show_duration_presets();
-                return;
-            }
             23 => {
                 if self.ensure_tray_icon() {
                     unsafe {
@@ -1692,7 +1664,7 @@ impl App {
             25 => {
                 info(
                     self.hwnd,
-                    "RustGuard Desktop · Windows\nЛокальное управление GuardObserver через IPC.\n\nГорячие клавиши: F5 — обновить, Ctrl+F — поиск в таблице, Ctrl+C — копировать строку, Ctrl+Shift+C — копировать всю таблицу.\nСрок блокировки задаётся с единицами (15м, 1ч, 7д, 1мес, 1г); пустое поле означает бессрочный запрет.",
+                    "RustGuard Desktop · Windows\nЛокальное управление GuardObserver через IPC.\n\nГорячие клавиши: F5 — обновить, Ctrl+F — поиск в таблице, Ctrl+C — копировать строку, Ctrl+Shift+C — копировать всю таблицу.\nДля срока блокировки введите число и выберите единицу измерения; пустое поле означает бессрочный запрет.",
                 );
                 return;
             }
@@ -1729,7 +1701,7 @@ impl App {
                         },
                         if *add && !allow {
                             seconds
-                                .map(|s| format!("\nСрок: {s} с"))
+                                .map(|s| format!("\nСрок: {}", duration::format_human_duration(s)))
                                 .unwrap_or_else(|| "\nСрок: бессрочно".into())
                         } else {
                             String::new()

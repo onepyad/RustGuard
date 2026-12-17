@@ -30,6 +30,7 @@ const RUN_VALUE_NAME: &str = "RustGuard";
 
 const ID_POLL: i32 = 301;
 const ID_RETENTION: i32 = 302;
+const ID_RETENTION_UNIT: i32 = 303;
 const ID_CHK_MINIMIZE: i32 = 310;
 const ID_CHK_NOTIFICATIONS: i32 = 311;
 const ID_CHK_LOCAL_TIME: i32 = 312;
@@ -251,14 +252,18 @@ pub fn set_autostart_enabled(enable: bool) -> Result<(), String> {
     }
 }
 
-pub(crate) fn validate_general_fields(poll_raw: &str, retention_raw: &str) -> Result<(u64, u64), String> {
+pub(crate) fn validate_general_fields(
+    poll_raw: &str,
+    retention_raw: &str,
+    retention_unit: duration::DurationUnit,
+) -> Result<(u64, u64), String> {
     let poll_secs = poll_raw
         .trim()
         .parse::<u64>()
         .ok()
         .filter(|n| (1..=60).contains(n))
         .ok_or_else(|| "Интервал опроса должен быть числом от 1 до 60 секунд.".to_owned())?;
-    let retention_secs = duration::parse_human_duration(retention_raw)?;
+    let retention_secs = duration::combine_duration(retention_raw, retention_unit)?;
     if retention_secs > i64::MAX as u64 {
         return Err("Слишком большой срок хранения журнала.".to_owned());
     }
@@ -437,7 +442,7 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             0,
             w!("STATIC"),
-            "Срок хранения журнала (напр. 7д, 1мес, 1г):",
+            "Срок хранения журнала:",
             18,
             76,
             292,
@@ -445,25 +450,39 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             0,
         );
+        let (ret_val, ret_unit) = duration::split_duration(c.initial_retention);
         let ret_edit = control(
             ID_RETENTION,
             w!("EDIT"),
-            &duration::format_human_duration(c.initial_retention),
+            &ret_val.to_string(),
             316,
             73,
-            120,
+            88,
             26,
             WS_EX_CLIENTEDGE,
-            ES_AUTOHSCROLL as u32 | WS_TABSTOP,
+            (ES_NUMBER | ES_AUTOHSCROLL) as u32 | WS_TABSTOP,
         );
+        let ret_combo = control(
+            ID_RETENTION_UNIT,
+            w!("COMBOBOX"),
+            "",
+            410,
+            73,
+            92,
+            160,
+            0,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        );
+        duration::populate_unit_combo(ret_combo, ret_unit);
         EnableWindow(poll_edit, connected as i32);
         EnableWindow(ret_edit, connected as i32);
+        EnableWindow(ret_combo, connected as i32);
 
         control(
             0,
             w!("STATIC"),
             if connected {
-                "Подсказка: 1д = сутки · 7д = неделя · 1мес = 30 дней · 1г = год"
+                "Введите число и выберите единицу измерения (сек., мин., ч., дн., мес., г.)."
             } else {
                 "Параметры службы доступны при подключении к GuardObserver."
             },
@@ -663,9 +682,14 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
             }
             IDOK => {
                 let service_req = if c.snap.is_some() {
+                    let ret_unit = duration::selected_unit_from_combo(
+                        GetDlgItem(h, ID_RETENTION_UNIT),
+                        duration::DurationUnit::Days,
+                    );
                     let (poll_secs, retention_secs) = match validate_general_fields(
                         &read_dlg_text(h, ID_POLL),
                         &read_dlg_text(h, ID_RETENTION),
+                        ret_unit,
                     ) {
                         Ok(pair) => pair,
                         Err(err) => {
@@ -792,17 +816,17 @@ mod tests {
 
     #[test]
     fn validates_general_service_fields() {
-        assert_eq!(validate_general_fields("1", "3900"), Ok((1, 3900)));
-        assert_eq!(validate_general_fields("60", "86400"), Ok((60, 86400)));
-        assert_eq!(validate_general_fields("5", "604800"), Ok((5, 604_800)));
-        assert_eq!(validate_general_fields("5", "7д"), Ok((5, 604_800)));
-        assert_eq!(validate_general_fields("5", "1мес"), Ok((5, 2_592_000)));
-        assert_eq!(validate_general_fields("5", "1г"), Ok((5, 31_536_000)));
-        assert!(validate_general_fields("0", "86400").is_err());
-        assert!(validate_general_fields("61", "86400").is_err());
-        assert!(validate_general_fields("abc", "86400").is_err());
-        assert!(validate_general_fields("5", "0").is_err());
-        assert!(validate_general_fields("5", "bad").is_err());
+        use duration::DurationUnit;
+        assert_eq!(validate_general_fields("1", "3900", DurationUnit::Seconds), Ok((1, 3900)));
+        assert_eq!(validate_general_fields("60", "86400", DurationUnit::Seconds), Ok((60, 86400)));
+        assert_eq!(validate_general_fields("5", "7", DurationUnit::Days), Ok((5, 604_800)));
+        assert_eq!(validate_general_fields("5", "1", DurationUnit::Months), Ok((5, 2_592_000)));
+        assert_eq!(validate_general_fields("5", "1", DurationUnit::Years), Ok((5, 31_536_000)));
+        assert!(validate_general_fields("0", "86400", DurationUnit::Seconds).is_err());
+        assert!(validate_general_fields("61", "86400", DurationUnit::Seconds).is_err());
+        assert!(validate_general_fields("abc", "86400", DurationUnit::Seconds).is_err());
+        assert!(validate_general_fields("5", "0", DurationUnit::Days).is_err());
+        assert!(validate_general_fields("5", "bad", DurationUnit::Days).is_err());
     }
 
     #[test]
@@ -869,7 +893,14 @@ mod tests {
             );
             assert!(!h.is_null());
             assert_eq!(read_dlg_text(h, ID_POLL), "7");
-            assert_eq!(read_dlg_text(h, ID_RETENTION), "2д");
+            assert_eq!(read_dlg_text(h, ID_RETENTION), "2");
+            assert_eq!(
+                duration::selected_unit_from_combo(
+                    GetDlgItem(h, ID_RETENTION_UNIT),
+                    duration::DurationUnit::Seconds
+                ),
+                duration::DurationUnit::Days
+            );
             assert_eq!(SendDlgItemMessageW(h, ID_CHK_MINIMIZE, BM_GETCHECK, 0, 0), 1);
             assert_eq!(
                 SendDlgItemMessageW(h, ID_CHK_NOTIFICATIONS, BM_GETCHECK, 0, 0),

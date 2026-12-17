@@ -76,6 +76,8 @@ const ID_ADD_FOLDER: i32 = 31;
 const ID_ADD_FILE: i32 = 32;
 const ID_REMOVE_PATH: i32 = 33;
 const ID_EXCLUSIONS: i32 = 34;
+const ID_WINDOW_UNIT: i32 = 35;
+const ID_DURATION_UNIT: i32 = 36;
 
 const MAX_PORTS: usize = 16;
 const MAX_EXCLUSIONS: usize = 128;
@@ -365,7 +367,9 @@ struct Form {
     enabled: bool,
     threshold: String,
     window: String,
+    window_unit: duration::DurationUnit,
     duration: String,
+    duration_unit: duration::DurationUnit,
     path: String,
     paths: Vec<String>,
     pattern: String,
@@ -386,8 +390,8 @@ impl Form {
             .ok()
             .filter(|n| *n > 0)
             .ok_or("Укажите положительный порог.")?;
-        let window = duration::parse_human_duration(&self.window)?;
-        let duration = duration::parse_human_duration(&self.duration)?;
+        let window = duration::combine_duration(&self.window, self.window_unit)?;
+        let duration = duration::combine_duration(&self.duration, self.duration_unit)?;
         window
             .checked_add(duration)
             .ok_or("Слишком большой интервал.")?;
@@ -721,46 +725,74 @@ fn init(h: HWND, c: &Context<'_>) {
         let mut cur_y = 28 + summary_h + 8;
 
         // Threshold / Window / Duration / Server Type
-        label(0, "Порог ошибок", 18, cur_y, 144, 16);
+        let (win_val, win_unit) = duration::split_duration(m["window"].as_u64().unwrap_or(300));
+        let (dur_val, dur_unit) = duration::split_duration(m["duration"].as_u64().unwrap_or(3600));
+
+        label(0, "Порог", 18, cur_y, 74, 16);
         edit(
             ID_THRESHOLD,
             &m["threshold"].as_u64().unwrap_or(3).to_string(),
             18,
             cur_y + 17,
-            136,
+            74,
             22,
             (ES_NUMBER | ES_AUTOHSCROLL) as u32,
         );
-        label(0, "Окно (напр. 5м)", 166, cur_y, 144, 16);
+        label(0, "Окно", 104, cur_y, 150, 16);
         edit(
             ID_WINDOW,
-            &duration::format_human_duration(m["window"].as_u64().unwrap_or(300)),
-            166,
+            &win_val.to_string(),
+            104,
             cur_y + 17,
-            136,
+            70,
             22,
-            ES_AUTOHSCROLL as u32,
+            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
         );
-        label(0, "Блокировка (1ч, 1д, 1г)", 314, cur_y, 144, 16);
+        let win_combo = create(
+            w!("COMBOBOX"),
+            0,
+            ID_WINDOW_UNIT,
+            "",
+            178,
+            cur_y + 17,
+            76,
+            160,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        );
+        duration::populate_unit_combo(win_combo, win_unit);
+
+        label(0, "Блокировка", 266, cur_y, 150, 16);
         edit(
             ID_DURATION,
-            &duration::format_human_duration(m["duration"].as_u64().unwrap_or(3600)),
-            314,
+            &dur_val.to_string(),
+            266,
             cur_y + 17,
-            136,
+            70,
             22,
-            ES_AUTOHSCROLL as u32,
+            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
         );
+        let dur_combo = create(
+            w!("COMBOBOX"),
+            0,
+            ID_DURATION_UNIT,
+            "",
+            340,
+            cur_y + 17,
+            76,
+            160,
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        );
+        duration::populate_unit_combo(dur_combo, dur_unit);
 
-        label(0, "Тип сервера", 462, cur_y, 160, 16);
+        label(0, "Тип сервера", 428, cur_y, 194, 16);
         let combo = create(
             w!("COMBOBOX"),
             0,
             ID_SERVER_TYPE,
             "",
-            462,
+            428,
             cur_y + 17,
-            160,
+            194,
             160,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
@@ -1196,7 +1228,15 @@ fn collect_form(h: HWND, c: &Context<'_>) -> Form {
             enabled: SendDlgItemMessageW(h, ID_ENABLE, BM_GETCHECK, 0, 0) == 1,
             threshold: text(h, ID_THRESHOLD),
             window: text(h, ID_WINDOW),
+            window_unit: duration::selected_unit_from_combo(
+                GetDlgItem(h, ID_WINDOW_UNIT),
+                duration::DurationUnit::Minutes,
+            ),
             duration: text(h, ID_DURATION),
+            duration_unit: duration::selected_unit_from_combo(
+                GetDlgItem(h, ID_DURATION_UNIT),
+                duration::DurationUnit::Hours,
+            ),
             path: text(h, ID_PATH),
             paths: read_listbox_items(h, ID_EXTRA_PATHS),
             pattern: text(h, ID_PATTERN),
@@ -1412,7 +1452,9 @@ mod tests {
             enabled: true,
             threshold: "3".into(),
             window: "60".into(),
+            window_unit: duration::DurationUnit::Seconds,
             duration: "900".into(),
+            duration_unit: duration::DurationUnit::Seconds,
             path: String::new(),
             paths: Vec::new(),
             pattern: String::new(),
@@ -1468,8 +1510,22 @@ mod tests {
                 );
                 assert!(!h.is_null());
                 assert_eq!(text(h, 11), "19");
-                assert_eq!(text(h, 12), "47с");
-                assert_eq!(text(h, 13), "570с");
+                assert_eq!(text(h, 12), "47");
+                assert_eq!(
+                    duration::selected_unit_from_combo(
+                        GetDlgItem(h, ID_WINDOW_UNIT),
+                        duration::DurationUnit::Minutes
+                    ),
+                    duration::DurationUnit::Seconds
+                );
+                assert_eq!(text(h, 13), "570");
+                assert_eq!(
+                    duration::selected_unit_from_combo(
+                        GetDlgItem(h, ID_DURATION_UNIT),
+                        duration::DurationUnit::Hours
+                    ),
+                    duration::DurationUnit::Seconds
+                );
                 assert_eq!(text(h, 14), "sample.log");
                 assert_eq!(SendDlgItemMessageW(h, 10, BM_GETCHECK, 0, 0), 1);
                 assert!(!GetDlgItem(h, 17).is_null());
@@ -1788,9 +1844,11 @@ mod tests {
     #[test]
     fn validates_human_durations_in_form() {
         let mut f = form(0);
-        f.window = "5м".into();
-        f.duration = "1мес".into();
-        match f.validate().expect("human durations should validate") {
+        f.window = "5".into();
+        f.window_unit = duration::DurationUnit::Minutes;
+        f.duration = "1".into();
+        f.duration_unit = duration::DurationUnit::Months;
+        match f.validate().expect("unit durations should validate") {
             Request::Configure {
                 window, duration, ..
             } => {
@@ -1801,8 +1859,10 @@ mod tests {
         }
 
         let mut f2 = form(0);
-        f2.window = "47с".into();
-        f2.duration = "1г".into();
+        f2.window = "47".into();
+        f2.window_unit = duration::DurationUnit::Seconds;
+        f2.duration = "1".into();
+        f2.duration_unit = duration::DurationUnit::Years;
         match f2.validate().expect("year duration should validate") {
             Request::Configure {
                 window, duration, ..
@@ -1814,7 +1874,8 @@ mod tests {
         }
 
         let mut bad = form(0);
-        bad.duration = "0ч".into();
+        bad.duration = "0".into();
+        bad.duration_unit = duration::DurationUnit::Hours;
         assert!(bad.validate().is_err());
     }
 }
