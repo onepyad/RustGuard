@@ -9,6 +9,7 @@ use super::{
     settings::{self, SettingsAction},
     sidebar,
     table::{SOURCE_CENTRAL, Tab, Table},
+    updater::{self, UpdateStatus},
 };
 use serde_json::Value;
 use std::{
@@ -16,6 +17,8 @@ use std::{
     collections::BTreeSet,
     net::IpAddr,
     ptr::{null, null_mut},
+    sync::mpsc,
+    time::{Duration, Instant},
 };
 use windows_sys::{
     Win32::{
@@ -76,6 +79,7 @@ const CMD_TRAFFIC_INFO: usize = 49;
 const CMD_TOGGLE_DEBUG: usize = 50;
 const CMD_COPY_ALL: usize = 51;
 const CMD_COPY_SELECTED: usize = 52;
+const CMD_CHECK_UPDATES: usize = 53;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -613,6 +617,12 @@ fn menu(elevated: bool) -> HMENU {
             CMD_RESTART_ADMIN,
             wide("Перезапустить от имени администратора (UAC)").as_ptr(),
         );
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_CHECK_UPDATES,
+            wide("Проверить обновления (GitHub)…").as_ptr(),
+        );
         AppendMenuW(service, MF_SEPARATOR, 0, null());
         AppendMenuW(service, MF_STRING, 25, wide("О программе").as_ptr());
         AppendMenuW(bar, MF_POPUP, service as usize, wide("&Служба").as_ptr());
@@ -640,6 +650,10 @@ struct App {
     tray_active: bool,
     force_exit: bool,
     known_blocked: Option<BTreeSet<String>>,
+    update_rx: Option<mpsc::Receiver<(bool, Result<UpdateStatus, String>)>>,
+    last_update_check: Option<Instant>,
+    started_at: Instant,
+    update_started: bool,
 }
 thread_local! {
     static APP: RefCell<Option<App>> = const { RefCell::new(None) };
@@ -697,6 +711,8 @@ impl App {
                 minimize_to_tray_on_close: false,
                 tray_notifications: false,
                 local_time: false,
+                auto_check_updates: false,
+                auto_install_updates: false,
             }
         };
         // All HWNDs and GDI resources below belong to this window thread.
@@ -738,6 +754,10 @@ impl App {
                 tray_active: false,
                 force_exit: false,
                 known_blocked: None,
+                update_rx: None,
+                last_update_check: None,
+                started_at: Instant::now(),
+                update_started: false,
             };
             for (id, text) in [
                 (10, "Блокировки"),
@@ -882,6 +902,20 @@ impl App {
             let body = format_block_notification(&new_ips, snap);
             self.show_tray_balloon("RustGuard — Новая блокировка", &body);
         }
+    }
+    fn start_update_check(&mut self, manual: bool) {
+        if self.update_rx.is_some() || self.update_started {
+            if manual {
+                info(self.hwnd, "Проверка обновлений уже выполняется…");
+            }
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = updater::check_for_updates();
+            let _ = tx.send((manual, res));
+        });
     }
     fn restart_elevated(&mut self) {
         release_single_instance_mutex();
@@ -1574,6 +1608,10 @@ impl App {
                     enabled: !current_debug,
                 }
             }
+            CMD_CHECK_UPDATES => {
+                self.start_update_check(true);
+                return;
+            }
             CMD_DISCOVER => {
                 self.discover_services();
                 return;
@@ -2053,34 +2091,71 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
         if msg == WM_TIMER {
             let mut cmd_err: Option<String> = None;
             let mut prompt_uac = false;
+            let mut update_event: Option<(bool, Result<UpdateStatus, String>, bool, bool)> = None;
             APP.with(|cell| {
                 if let Ok(mut state) = cell.try_borrow_mut()
                     && let Some(a) = state.as_mut()
-                    && let Some(response) = a.client.poll()
                 {
-                    match response {
-                        Ok(s) => {
-                            if let Some(message) = s.status["command_error"].as_str() {
-                                cmd_err = Some(message.to_owned());
+                    if let Some(response) = a.client.poll() {
+                        match response {
+                            Ok(s) => {
+                                if let Some(message) = s.status["command_error"].as_str() {
+                                    cmd_err = Some(message.to_owned());
+                                }
+                                a.notify_new_blocks(&s);
+                                a.snap = Some(s);
+                                a.error.clear();
                             }
-                            a.notify_new_blocks(&s);
-                            a.snap = Some(s);
-                            a.error.clear();
+                            Err(e) => {
+                                a.snap = None;
+                                a.error = format!("{e:#}");
+                                if a.interactive
+                                    && !a.elevated
+                                    && !a.uac_prompted
+                                    && service_dlg::is_ipc_access_denied(&a.error)
+                                {
+                                    a.uac_prompted = true;
+                                    prompt_uac = true;
+                                }
+                            }
                         }
-                        Err(e) => {
-                            a.snap = None;
-                            a.error = format!("{e:#}");
-                            if a.interactive
-                                && !a.elevated
-                                && !a.uac_prompted
-                                && service_dlg::is_ipc_access_denied(&a.error)
-                            {
-                                a.uac_prompted = true;
-                                prompt_uac = true;
-                            }
+                        a.refresh();
+                    }
+
+                    // Periodic background check for GitHub updates (first at 15s, then every 6 hours).
+                    if a.interactive
+                        && !a.update_started
+                        && a.update_rx.is_none()
+                        && a.prefs.auto_check_updates
+                    {
+                        let due = match a.last_update_check {
+                            None => a.started_at.elapsed() >= Duration::from_secs(15),
+                            Some(last) => last.elapsed() >= Duration::from_secs(6 * 3600),
+                        };
+                        if due {
+                            a.start_update_check(false);
                         }
                     }
-                    a.refresh();
+
+                    if let Some(rx) = &a.update_rx {
+                        match rx.try_recv() {
+                            Ok((manual, res)) => {
+                                a.update_rx = None;
+                                a.last_update_check = Some(Instant::now());
+                                update_event = Some((
+                                    manual,
+                                    res,
+                                    a.prefs.auto_install_updates,
+                                    a.elevated,
+                                ));
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                a.update_rx = None;
+                                a.last_update_check = Some(Instant::now());
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {}
+                        }
+                    }
                 }
             });
             if let Some(message) = cmd_err {
@@ -2088,6 +2163,78 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     h,
                     &format!("Ошибка команды. Проверьте текущее состояние.\n\n{message}"),
                 );
+            }
+            if let Some((manual, res, auto_install, elevated)) = update_event {
+                match res {
+                    Ok(UpdateStatus::Available { current, release }) => {
+                        let should_auto = !manual && auto_install && elevated;
+                        let proceed = if should_auto {
+                            APP.with(|cell| {
+                                if let Ok(mut state) = cell.try_borrow_mut()
+                                    && let Some(a) = state.as_mut()
+                                {
+                                    a.show_tray_balloon(
+                                        "RustGuard — Автообновление",
+                                        &format!(
+                                            "Найдена версия {} — выполняется автоматическая установка…",
+                                            release.tag
+                                        ),
+                                    );
+                                }
+                            });
+                            true
+                        } else {
+                            let prompt = format!(
+                                "Доступна новая версия RustGuard {} (установлена v{current}).\n\nСкачать и установить обновление с GitHub сейчас?\n\nСтраница релиза: {}",
+                                release.tag, release.html_url
+                            );
+                            MessageBoxW(
+                                h,
+                                wide(&prompt).as_ptr(),
+                                w!("Обновление RustGuard"),
+                                MB_YESNO | MB_ICONINFORMATION,
+                            ) == IDYES
+                        };
+                        if proceed {
+                            match updater::launch_update_installer(
+                                &release.tag,
+                                elevated,
+                                should_auto,
+                            ) {
+                                Ok(()) => {
+                                    APP.with(|cell| {
+                                        if let Ok(mut state) = cell.try_borrow_mut()
+                                            && let Some(a) = state.as_mut()
+                                        {
+                                            a.update_started = true;
+                                            a.force_exit = true;
+                                        }
+                                    });
+                                    PostMessageW(h, WM_CLOSE, 0, 0);
+                                }
+                                Err(err) if manual => {
+                                    info(h, &format!("Ошибка запуска обновления:\n\n{err}"));
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                    }
+                    Ok(UpdateStatus::UpToDate { current, latest }) if manual => {
+                        info(
+                            h,
+                            &format!(
+                                "У вас установлена актуальная версия RustGuard (v{current}).\nПоследний релиз на GitHub: {latest}."
+                            ),
+                        );
+                    }
+                    Err(err) if manual => {
+                        info(
+                            h,
+                            &format!("Не удалось проверить обновления с GitHub:\n\n{err}"),
+                        );
+                    }
+                    _ => {}
+                }
             }
             if prompt_uac
                 && MessageBoxW(

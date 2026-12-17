@@ -39,6 +39,8 @@ const ID_CHK_MINIMIZE: i32 = 310;
 const ID_CHK_NOTIFICATIONS: i32 = 311;
 const ID_CHK_LOCAL_TIME: i32 = 312;
 const ID_CHK_AUTOSTART: i32 = 313;
+const ID_CHK_AUTO_CHECK_UPDATES: i32 = 314;
+const ID_CHK_AUTO_INSTALL_UPDATES: i32 = 315;
 const ID_OPEN_CONFIG: i32 = 320;
 const ID_OPEN_DATA_DIR: i32 = 321;
 
@@ -51,6 +53,8 @@ pub struct Prefs {
     pub minimize_to_tray_on_close: bool,
     pub tray_notifications: bool,
     pub local_time: bool,
+    pub auto_check_updates: bool,
+    pub auto_install_updates: bool,
 }
 
 impl Default for Prefs {
@@ -59,6 +63,8 @@ impl Default for Prefs {
             minimize_to_tray_on_close: false,
             tray_notifications: true,
             local_time: true,
+            auto_check_updates: true,
+            auto_install_updates: true,
         }
     }
 }
@@ -133,6 +139,10 @@ impl Prefs {
                 prefs.tray_notifications =
                     read_reg_bool(key, "TrayNotifications", prefs.tray_notifications);
                 prefs.local_time = read_reg_bool(key, "LocalTime", prefs.local_time);
+                prefs.auto_check_updates =
+                    read_reg_bool(key, "AutoCheckUpdates", prefs.auto_check_updates);
+                prefs.auto_install_updates =
+                    read_reg_bool(key, "AutoInstallUpdates", prefs.auto_install_updates);
                 RegCloseKey(key);
             }
         }
@@ -159,6 +169,8 @@ impl Prefs {
                 write_reg_bool(key, "MinimizeToTrayOnClose", self.minimize_to_tray_on_close);
                 write_reg_bool(key, "TrayNotifications", self.tray_notifications);
                 write_reg_bool(key, "LocalTime", self.local_time);
+                write_reg_bool(key, "AutoCheckUpdates", self.auto_check_updates);
+                write_reg_bool(key, "AutoInstallUpdates", self.auto_install_updates);
                 RegCloseKey(key);
             }
         }
@@ -380,7 +392,7 @@ fn init(h: HWND, c: &Context<'_>) {
             left: 0,
             top: 0,
             right: px(520),
-            bottom: px(418),
+            bottom: px(474),
         };
         AdjustWindowRectEx(
             &mut rect,
@@ -601,11 +613,49 @@ fn init(h: HWND, c: &Context<'_>) {
         );
 
         control(
+            ID_CHK_AUTO_CHECK_UPDATES,
+            w!("BUTTON"),
+            "Автоматически проверять обновления с GitHub",
+            18,
+            280,
+            484,
+            22,
+            0,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        );
+        SendDlgItemMessageW(
+            h,
+            ID_CHK_AUTO_CHECK_UPDATES,
+            BM_SETCHECK,
+            usize::from(c.initial_prefs.auto_check_updates),
+            0,
+        );
+
+        control(
+            ID_CHK_AUTO_INSTALL_UPDATES,
+            w!("BUTTON"),
+            "Автоматически устанавливать найденные обновления с GitHub",
+            18,
+            308,
+            484,
+            22,
+            0,
+            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
+        );
+        SendDlgItemMessageW(
+            h,
+            ID_CHK_AUTO_INSTALL_UPDATES,
+            BM_SETCHECK,
+            usize::from(c.initial_prefs.auto_install_updates),
+            0,
+        );
+
+        control(
             0,
             w!("STATIC"),
             "Быстрый доступ:",
             18,
-            290,
+            346,
             484,
             20,
             0,
@@ -616,7 +666,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Открыть guard.toml",
             18,
-            316,
+            372,
             234,
             28,
             0,
@@ -627,7 +677,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Открыть папку данных",
             268,
-            316,
+            372,
             234,
             28,
             0,
@@ -639,7 +689,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Сохранить",
             254,
-            368,
+            424,
             120,
             30,
             0,
@@ -650,7 +700,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Отмена",
             382,
-            368,
+            424,
             120,
             30,
             0,
@@ -763,6 +813,20 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                         0,
                     ) == 1,
                     local_time: SendDlgItemMessageW(h, ID_CHK_LOCAL_TIME, BM_GETCHECK, 0, 0) == 1,
+                    auto_check_updates: SendDlgItemMessageW(
+                        h,
+                        ID_CHK_AUTO_CHECK_UPDATES,
+                        BM_GETCHECK,
+                        0,
+                        0,
+                    ) == 1,
+                    auto_install_updates: SendDlgItemMessageW(
+                        h,
+                        ID_CHK_AUTO_INSTALL_UPDATES,
+                        BM_GETCHECK,
+                        0,
+                        0,
+                    ) == 1,
                 };
                 prefs.save();
                 c.outcome.replace(Some(GeneralOutcome { prefs, service_req }));
@@ -892,6 +956,8 @@ mod tests {
             minimize_to_tray_on_close: true,
             tray_notifications: false,
             local_time: true,
+            auto_check_updates: true,
+            auto_install_updates: false,
         };
         unsafe {
             let mut template = [0u32; 8];

@@ -14,6 +14,7 @@ mod service_dlg;
 mod settings;
 mod sidebar;
 mod table;
+mod updater;
 mod window;
 
 fn main() {
