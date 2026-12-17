@@ -547,10 +547,11 @@ mod tests {
     }
     #[test]
     fn sample_and_boundaries() {
+        let default_trusted = r#"["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10"]"#;
         let c = Config::parse(
             &EXAMPLE
                 .replace("604800", "3900")
-                .replace("[]", r#"["192.0.2.0/24","::1"]"#),
+                .replace(default_trusted, r#"["192.0.2.0/24","::1"]"#),
         )
         .unwrap();
         assert_eq!(c.policy.rule(Protocol::Rdp), Rule::new(3, 300, 3600).ok());
@@ -560,12 +561,13 @@ mod tests {
 
     #[test]
     fn rejects_invalid_settings() {
+        let default_trusted = r#"["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10"]"#;
         for (from, to) in [
             ("604800", "3599"),
             ("threshold = 3", "threshold = 0"),
             ("poll_secs = 2", "poll_secs = 61"),
             ("poll_secs = 2", "poll_secs = 0"),
-            ("[]", r#"["::1/129"]"#),
+            (default_trusted, r#"["::1/129"]"#),
             ("?P<ip>", "?P<wrong>"),
             ("openssh", "typo"),
             ("threshold", "typo"),
@@ -614,6 +616,10 @@ mod tests {
         assert!(cfg.defaults[&Protocol::Rdp].enabled);
         assert_eq!(cfg.defaults[&Protocol::Rdp].threshold, 3);
         assert!(!cfg.defaults[&Protocol::OpenSsh].enabled);
+        assert!(cfg.trusted.iter().any(|n| n.contains("192.168.1.50".parse().unwrap())));
+        assert!(cfg.trusted.iter().any(|n| n.contains("10.0.0.5".parse().unwrap())));
+        assert!(cfg.trusted.iter().any(|n| n.contains("172.16.5.1".parse().unwrap())));
+        assert!(!cfg.trusted.iter().any(|n| n.contains("203.0.113.1".parse().unwrap())));
         assert_eq!(parse_mode("observe"), Ok(Mode::Observe));
         assert_eq!(parse_mode("ENFORCE"), Ok(Mode::Enforce));
         assert_eq!(parse_mode("  Cleanup "), Ok(Mode::Cleanup));
