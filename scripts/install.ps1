@@ -127,6 +127,7 @@ $shell = New-Object -ComObject WScript.Shell
 $shortcut = $shell.CreateShortcut($shortcutPath)
 $shortcut.TargetPath = $installedGui
 $shortcut.WorkingDirectory = $InstallDir
+$shortcut.IconLocation = "$installedGui,0"
 $shortcut.Description = "RustGuard — Управление защитой"
 $shortcut.Save()
 
@@ -155,10 +156,16 @@ Set-ItemProperty -Path $uninstallRegPath -Name "DisplayName" -Value "RustGuard" 
 Set-ItemProperty -Path $uninstallRegPath -Name "DisplayVersion" -Value $displayVersion -Type String
 Set-ItemProperty -Path $uninstallRegPath -Name "Publisher" -Value "RustGuard" -Type String
 Set-ItemProperty -Path $uninstallRegPath -Name "InstallLocation" -Value $InstallDir -Type String
-Set-ItemProperty -Path $uninstallRegPath -Name "DisplayIcon" -Value $installedGui -Type String
+Set-ItemProperty -Path $uninstallRegPath -Name "DisplayIcon" -Value "$installedGui,0" -Type String
 Set-ItemProperty -Path $uninstallRegPath -Name "UninstallString" -Value $uninstallCmd -Type String
 Set-ItemProperty -Path $uninstallRegPath -Name "NoModify" -Value 1 -Type DWord
 Set-ItemProperty -Path $uninstallRegPath -Name "NoRepair" -Value 1 -Type DWord
+
+# Notify Windows Explorer / Start Menu / Taskbar to refresh icon cache immediately.
+try {
+    Add-Type -Namespace RustGuardShell -Name Native -MemberDefinition '[System.Runtime.InteropServices.DllImport("shell32.dll")] public static extern void SHChangeNotify(int wEventId, uint uFlags, System.IntPtr dwItem1, System.IntPtr dwItem2);' -ErrorAction SilentlyContinue
+    [RustGuardShell.Native]::SHChangeNotify(0x08000000, 0, [System.IntPtr]::Zero, [System.IntPtr]::Zero)
+} catch {}
 
 Write-Host ""
 Write-Host "Установка RustGuard завершена." -ForegroundColor Green
