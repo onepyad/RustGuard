@@ -96,4 +96,9 @@ pub enum Request {
     SetDebug {
         enabled: bool,
     },
+    ConfigureAdvanced {
+        blocking_rules: serde_json::Value,
+        geoip: serde_json::Value,
+        actions: serde_json::Value,
+    },
 }

@@ -21,6 +21,82 @@ fn host(raw: &str) -> Option<IpAddr> {
         .and_then(|inner| inner.parse().ok())
 }
 
+/// Parses the first valid IP from an `X-Forwarded-For` header value such as
+/// `"203.0.113.45, 10.0.0.1"`, `"203.0.113.45,+10.0.0.1"`, or `"203.0.113.45:54321"`.
+fn parse_xff(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if trimmed.is_empty() || trimmed == "-" {
+        return None;
+    }
+    for part in trimmed.split(',') {
+        let candidate = part
+            .trim()
+            .trim_matches(|c| c == '+' || c == '"' || c == '\'')
+            .trim();
+        if candidate.is_empty() || candidate == "-" {
+            continue;
+        }
+        if let Some(ip) = host(candidate) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
+/// Splits a W3C log row on ASCII whitespace while keeping double-quoted values intact
+/// (e.g. `"203.0.113.45, 10.0.0.1"` stays a single column).
+fn split_w3c_fields(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' {
+            let start = i + 1;
+            i = start;
+            while i < bytes.len() && bytes[i] != b'"' {
+                i += 1;
+            }
+            out.push(&line[start..i]);
+            if i < bytes.len() && bytes[i] == b'"' {
+                i += 1;
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            out.push(&line[start..i]);
+        }
+    }
+    out
+}
+
+/// Extracts the client IP from inline `X-Forwarded-For:` or `xff=` fields in
+/// Apache / Nginx combined or generic HTTP access logs.
+fn extract_inline_xff(line: &str) -> Option<IpAddr> {
+    static XFF_INLINE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r#"(?i)(?:^|[\s"';,(])(?:x-forwarded-for\s*:\s*|xff\s*=\s*)(?:"(?P<quoted>[^"]+)"|'(?P<squoted>[^']+)'|(?P<bare>[^\s"';)]+(?:\s*,\s*[^\s"';)]+)*))"#)
+            .unwrap()
+    });
+    for caps in XFF_INLINE.captures_iter(line) {
+        let raw = caps
+            .name("quoted")
+            .or_else(|| caps.name("squoted"))
+            .or_else(|| caps.name("bare"))?
+            .as_str();
+        if let Some(ip) = parse_xff(raw) {
+            return Some(ip);
+        }
+    }
+    None
+}
+
 fn rdweb(uri: &str) -> bool {
     uri.to_ascii_lowercase().starts_with("/rdweb/")
 }
@@ -67,7 +143,7 @@ impl Parser {
         let Some(fields) = self.fields.as_ref() else {
             return failure_with_user(protocol, line, None);
         };
-        let row: Vec<_> = line.split_ascii_whitespace().collect();
+        let row = split_w3c_fields(line);
         if row.len() != fields.len() {
             return None;
         }
@@ -87,7 +163,12 @@ impl Parser {
             }
             _ => return None,
         }
-        let ip = host(get("c-ip")?)?;
+        let xff_ip = if matches!(protocol, Protocol::Http | Protocol::RdWebAccess) {
+            get("x-forwarded-for").and_then(parse_xff)
+        } else {
+            None
+        };
+        let ip = xff_ip.or_else(|| get("c-ip").and_then(host))?;
         let user = get("cs-username").and_then(crate::events::sanitize_username);
         Some((ip, user))
     }
@@ -151,7 +232,7 @@ pub fn failure_with_user(
             if protocol == Protocol::RdWebAccess && !rdweb(&caps["uri"]) {
                 return None;
             }
-            let ip = host(&caps["ip"])?;
+            let ip = extract_inline_xff(line).or_else(|| host(&caps["ip"]))?;
             let user = caps
                 .name("user")
                 .and_then(|m| crate::events::sanitize_username(m.as_str()));
@@ -616,5 +697,82 @@ mod tests {
             failure_with_user(WebForms, "FAIL ip=192.0.2.1 user=-", Some(&re)),
             Some((ipv4, None))
         );
+    }
+
+    #[test]
+    fn x_forwarded_for_w3c_iis_and_http_logs() {
+        let client_ip: IpAddr = "203.0.113.45".parse().unwrap();
+        let proxy_ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let client_v6: IpAddr = "2001:db8::45".parse().unwrap();
+
+        // W3C IIS logs with X-Forwarded-For column (HTTP and RD Web Access)
+        for protocol in [Http, RdWebAccess] {
+            let mut p = Parser::default();
+            p.parse(
+                protocol,
+                "#Fields: sc-status c-ip cs-uri-stem sc-substatus X-Forwarded-For",
+                None,
+            );
+            // Single IP in X-Forwarded-For
+            assert_eq!(
+                p.parse(protocol, "401 10.0.0.1 /RDWeb/Pages/login.aspx 1 203.0.113.45", None),
+                Some(client_ip)
+            );
+            // IP with port in X-Forwarded-For
+            assert_eq!(
+                p.parse(
+                    protocol,
+                    "401 10.0.0.1 /RDWeb/Pages/login.aspx 1 203.0.113.45:54321",
+                    None
+                ),
+                Some(client_ip)
+            );
+            // Chained IPs (IIS '+'-encoded space and quoted comma-space)
+            assert_eq!(
+                p.parse(
+                    protocol,
+                    "401 10.0.0.1 /RDWeb/Pages/login.aspx 1 203.0.113.45,+10.0.0.2",
+                    None
+                ),
+                Some(client_ip)
+            );
+            assert_eq!(
+                p.parse(
+                    protocol,
+                    r#"401 10.0.0.1 /RDWeb/Pages/login.aspx 1 "203.0.113.45, 10.0.0.2""#,
+                    None
+                ),
+                Some(client_ip)
+            );
+            // '-' or invalid value falls back to c-ip
+            assert_eq!(
+                p.parse(protocol, "401 10.0.0.1 /RDWeb/Pages/login.aspx 1 -", None),
+                Some(proxy_ip)
+            );
+            assert_eq!(
+                p.parse(
+                    protocol,
+                    "401 10.0.0.1 /RDWeb/Pages/login.aspx 1 not-an-ip",
+                    None
+                ),
+                Some(proxy_ip)
+            );
+        }
+
+        // Apache / Nginx combined logs with X-Forwarded-For: and xff=
+        let xff_header = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /RDWeb/Pages/login.aspx HTTP/1.1" 401 0 "-" "Mozilla/5.0" "X-Forwarded-For: 203.0.113.45, 10.0.0.2""#;
+        let xff_kv_quoted = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /admin HTTP/1.1" 401 0 xff="203.0.113.45, 10.0.0.2""#;
+        let xff_kv_port = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /admin HTTP/1.1" 401 0 xff=203.0.113.45:54321"#;
+        let xff_v6 = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /RDWeb/ HTTP/1.1" 401 0 X-Forwarded-For: [2001:db8::45]:44321"#;
+        let xff_dash = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /admin HTTP/1.1" 401 0 xff=-"#;
+        let xff_invalid = r#"10.0.0.1 - u [01/Jan/2026:00:00:00 +0000] "GET /admin HTTP/1.1" 401 0 X-Forwarded-For: invalid"#;
+
+        assert_eq!(failure(Http, xff_header, None), Some(client_ip));
+        assert_eq!(failure(RdWebAccess, xff_header, None), Some(client_ip));
+        assert_eq!(failure(Http, xff_kv_quoted, None), Some(client_ip));
+        assert_eq!(failure(Http, xff_kv_port, None), Some(client_ip));
+        assert_eq!(failure(RdWebAccess, xff_v6, None), Some(client_v6));
+        assert_eq!(failure(Http, xff_dash, None), Some(proxy_ip));
+        assert_eq!(failure(Http, xff_invalid, None), Some(proxy_ip));
     }
 }

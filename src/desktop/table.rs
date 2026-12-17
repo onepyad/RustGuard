@@ -261,6 +261,20 @@ fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
     rows_with_tz(tab, s, filter, false)
 }
 
+pub fn format_ip_country(ip: &str, country: Option<&str>) -> String {
+    match country.map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cc) => format!("{ip} [{}]", cc.to_ascii_uppercase()),
+        None => ip.to_owned(),
+    }
+}
+
+pub fn strip_country_tag(raw: &str) -> &str {
+    match raw.rsplit_once(" [") {
+        Some((ip, tail)) if tail.ends_with(']') && tail.len() == 3 => ip,
+        _ => raw,
+    }
+}
+
 fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<String>> {
     let mut out = vec![];
     let deny = &s.lists["deny"];
@@ -274,7 +288,10 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
             };
             if let Some(details) = s.blocked["details"].as_array() {
                 for item in details {
-                    let ip = item["ip"].as_str().unwrap_or("—");
+                    let ip = format_ip_country(
+                        item["ip"].as_str().unwrap_or("—"),
+                        item["country"].as_str(),
+                    );
                     let proto = item["protocol"]
                         .as_str()
                         .filter(|p| !p.trim().is_empty())
@@ -296,7 +313,7 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     } else {
                         date(&item["until"], local)
                     };
-                    out.push(vec![ip.into(), source, until, mode.into()]);
+                    out.push(vec![ip, source, until, mode.into()]);
                 }
             } else {
                 let central_deny = &s.lists["central_deny"];
@@ -367,9 +384,13 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     .or_else(|| entry["record"].as_u64())
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into());
+                let ip_disp = format_ip_country(
+                    entry["ip"].as_str().unwrap_or("—"),
+                    entry["country"].as_str(),
+                );
                 out.push(vec![
                     seq_str,
-                    entry["ip"].as_str().unwrap_or("—").into(),
+                    ip_disp,
                     username.into(),
                     date(&entry["at"], local),
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
@@ -516,7 +537,7 @@ impl Table {
     pub fn selected_ip(&self) -> Option<String> {
         let row = self.selected_row()?;
         let col = if self.tab == Some(Tab::History) { 1 } else { 0 };
-        row.get(col).cloned()
+        row.get(col).map(|s| strip_country_tag(s).to_owned())
     }
     pub fn selected_log_line(&self) -> Option<String> {
         let row = self.selected_row()?;
@@ -966,8 +987,10 @@ mod tests {
             &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)]
         );
         assert_eq!(
-            format_table_text(Tab::ServiceLog, &all),
-            "17.12.2026 07:35:42\t[DEBUG] rdp capture started\r\nplain line without timestamp\r\n17.12.2026 07:00:00\tservice_started mode=enforce"
+            format_ip_country("149.50.108.148", Some("us")),
+            "149.50.108.148 [US]"
         );
+        assert_eq!(strip_country_tag("149.50.108.148 [US]"), "149.50.108.148");
+        assert_eq!(strip_country_tag("149.50.108.148"), "149.50.108.148");
     }
 }

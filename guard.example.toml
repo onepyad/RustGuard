@@ -5,6 +5,20 @@ poll_secs = 2
 retention_secs = 604800
 trusted = ["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10"]
 
+[blocking_rules]
+instant_ban_users = []
+escalate_bans = true
+subnet_threshold = 0
+
+[geoip]
+mode = "off"
+countries = []
+online_lookup = true
+
+[actions]
+enabled = false
+timeout_secs = 15
+
 # Defaults for new databases. Desktop overrides are stored in SQLite.
 # Only RDP is enabled in this example. Adjust file paths before enabling.
 [protocols.rdp]

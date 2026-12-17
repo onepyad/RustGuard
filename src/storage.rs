@@ -213,6 +213,49 @@ impl Store {
         Ok(())
     }
 
+    pub fn get_advanced_settings(
+        &self,
+    ) -> Result<Option<(guard_core::BlockingRules, crate::geoip::GeoIpConfig, crate::actions::ActionsConfig)>>
+    {
+        let raw: Option<String> = self
+            .0
+            .query_row(
+                "SELECT value FROM meta WHERE key='advanced_settings'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw) = raw else {
+            return Ok(None);
+        };
+        let v: Value = serde_json::from_str(&raw)
+            .map_err(|e| Error::FromSqlConversionFailure(0, Type::Text, Box::new(e)))?;
+        let blocking_rules = serde_json::from_value(v["blocking_rules"].clone()).unwrap_or_default();
+        let geoip = serde_json::from_value(v["geoip"].clone()).unwrap_or_default();
+        let actions = serde_json::from_value(v["actions"].clone()).unwrap_or_default();
+        Ok(Some((blocking_rules, geoip, actions)))
+    }
+
+    pub fn set_advanced_settings(
+        &self,
+        blocking_rules: &guard_core::BlockingRules,
+        geoip: &crate::geoip::GeoIpConfig,
+        actions: &crate::actions::ActionsConfig,
+    ) -> Result<()> {
+        let raw = serde_json::to_string(&json!({
+            "blocking_rules": blocking_rules,
+            "geoip": geoip,
+            "actions": actions,
+        }))
+        .map_err(|e| Error::ToSqlConversionFailure(Box::new(e)))?;
+        self.0.execute(
+            "INSERT INTO meta(key,value) VALUES('advanced_settings',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [raw],
+        )?;
+        Ok(())
+    }
+
     #[allow(dead_code)]
     pub fn clear_override(&self, p: Protocol) -> Result<()> {
         self.0

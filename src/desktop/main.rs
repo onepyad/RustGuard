@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod advanced_dlg;
 mod central_dlg;
 mod client;
 mod dpi;

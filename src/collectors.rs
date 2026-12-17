@@ -619,7 +619,7 @@ impl Sources {
                     m.last = at;
                     let decision = m
                         .engine
-                        .failure(at, p, ip)
+                        .failure_with_user(at, p, ip, username.as_deref())
                         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
                     anyhow::ensure!(
                         m.db.record_stream_with_user(
@@ -868,7 +868,7 @@ fn receive_stream(
     m.last = at;
     let decision = m
         .engine
-        .failure(at, protocol, ip)
+        .failure_with_user(at, protocol, ip, ev.username.as_deref())
         .map_err(|e| anyhow::anyhow!("{e:?}"))?;
     let recorded = match ev.username.as_deref() {
         Some(user) => m.db.record_stream_with_user(

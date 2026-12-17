@@ -1,4 +1,5 @@
 use super::{
+    advanced_dlg,
     central_dlg::{self, CentralAction},
     client::{Client, DEFAULT_HISTORY_LIMIT, Snapshot},
     dpi,
@@ -80,6 +81,7 @@ const CMD_TOGGLE_DEBUG: usize = 50;
 const CMD_COPY_ALL: usize = 51;
 const CMD_COPY_SELECTED: usize = 52;
 const CMD_CHECK_UPDATES: usize = 53;
+const CMD_ADVANCED: usize = 54;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -582,6 +584,12 @@ fn menu(elevated: bool) -> HMENU {
             MF_STRING,
             CMD_GENERAL_SETTINGS,
             wide("Общие настройки…").as_ptr(),
+        );
+        AppendMenuW(
+            service,
+            MF_STRING,
+            CMD_ADVANCED,
+            wide("Правила блокировки, GeoIP и действия…").as_ptr(),
         );
         AppendMenuW(
             service,
@@ -1607,6 +1615,19 @@ impl App {
                 Request::SetDebug {
                     enabled: !current_debug,
                 }
+            }
+            CMD_ADVANCED => {
+                if self.snap.is_none() {
+                    info(
+                        self.hwnd,
+                        "Расширенные правила доступны при подключении к GuardObserver.",
+                    );
+                    return;
+                }
+                if let Some(q) = advanced_dlg::show(self.hwnd, self.snap.as_ref()) {
+                    self.send_or_warn(q);
+                }
+                return;
             }
             CMD_CHECK_UPDATES => {
                 self.start_update_check(true);

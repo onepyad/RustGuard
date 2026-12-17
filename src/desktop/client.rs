@@ -138,6 +138,11 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                 };
                 status["command_notice"] = Value::String(msg.into());
             }
+            Request::ConfigureAdvanced { .. } => {
+                status["saved"] = Value::Bool(true);
+                status["command_notice"] =
+                    Value::String("Правила блокировки, GeoIP и действия сохранены".into());
+            }
             _ => {}
         },
         None => {}

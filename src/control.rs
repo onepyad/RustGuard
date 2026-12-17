@@ -40,6 +40,10 @@ pub struct Control {
     central_allow_count: usize,
     central_deny_count: usize,
     last_sync_attempt: Option<Instant>,
+    blocking_rules: guard_core::BlockingRules,
+    geoip_cfg: crate::geoip::GeoIpConfig,
+    geoip: crate::geoip::GeoIpResolver,
+    actions_cfg: crate::actions::ActionsConfig,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -111,6 +115,10 @@ impl Control {
             central_allow_count: 0,
             central_deny_count: 0,
             last_sync_attempt: None,
+            blocking_rules: cfg.blocking_rules.clone(),
+            geoip_cfg: cfg.geoip.clone(),
+            geoip: crate::geoip::GeoIpResolver::from_config(&cfg.geoip),
+            actions_cfg: cfg.actions.clone(),
         })
     }
 
@@ -123,6 +131,11 @@ impl Control {
         };
         if let Some(central_override) = db.get_central_override()? {
             cfg.central = central_override;
+        }
+        if let Some((br, geo, act)) = db.get_advanced_settings()? {
+            cfg.blocking_rules = br;
+            cfg.geoip = geo;
+            cfg.actions = act;
         }
         let debug = db.get_debug_logging()?;
         let central_state = db.get_central_sync_state()?;
@@ -216,10 +229,31 @@ impl Control {
         for outcome in self.sources.take_outcomes() {
             let proto = crate::storage::label(outcome.protocol);
             if let crate::Decision::BlockUntil(until) = outcome.decision {
+                let country = self.geoip.lookup(outcome.ip);
+                let cc_tag = country
+                    .as_deref()
+                    .map(|c| format!(" [{c}]"))
+                    .unwrap_or_default();
                 self.audit(&format!(
-                    "ban_triggered protocol={proto} ip={} until={until}",
+                    "ban_triggered protocol={proto} ip={}{cc_tag} until={until}",
                     outcome.ip
                 ));
+                if self.actions_cfg.enabled {
+                    crate::actions::dispatch_async(
+                        &self.actions_cfg,
+                        crate::actions::ActionEvent {
+                            ip: outcome.ip,
+                            protocol: proto.to_owned(),
+                            country,
+                            username: None,
+                            until: Some(until),
+                            at: std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0),
+                        },
+                    );
+                }
             }
             if self.debug {
                 let dec = match outcome.decision {
@@ -684,6 +718,43 @@ impl Control {
     }
 
     pub fn update(&mut self, m: &mut Monitor, now: u64, rescan: bool) -> Result<()> {
+        if self.geoip_cfg.mode != crate::geoip::GeoIpMode::Off {
+            let active = m.engine.tracked_attempt_ips();
+            for (ip, proto) in active {
+                let (should_ban, country) = self.geoip.should_block(ip, &self.geoip_cfg);
+                if should_ban
+                    && let Ok(crate::Decision::BlockUntil(until)) = m.engine.force_ban(now, proto, ip)
+                {
+                    let cc = country.as_deref().unwrap_or("??");
+                    let _ = m.db.record_stream_with_user(
+                        &format!("{}:geoip", crate::storage::label(proto)),
+                        now,
+                        now,
+                        ip,
+                        proto,
+                        crate::Decision::BlockUntil(until),
+                        None,
+                    );
+                    self.audit(&format!(
+                        "geoip_ban protocol={} ip={ip} [{cc}] until={until}",
+                        crate::storage::label(proto)
+                    ));
+                    if self.actions_cfg.enabled {
+                        crate::actions::dispatch_async(
+                            &self.actions_cfg,
+                            crate::actions::ActionEvent {
+                                ip,
+                                protocol: crate::storage::label(proto).to_owned(),
+                                country,
+                                username: None,
+                                until: Some(until),
+                                at: now,
+                            },
+                        );
+                    }
+                }
+            }
+        }
         let lists = m.db.lists(now)?;
         let central_lists = m.db.central_lists(now)?;
         self.central_allow_count = central_lists.allow.len();
@@ -802,17 +873,24 @@ impl Control {
                 "central_allow_count": self.central_allow_count,
                 "central_deny_count": self.central_deny_count,
             },
+            "advanced": {
+                "blocking_rules": self.blocking_rules,
+                "geoip": self.geoip_cfg,
+                "actions": self.actions_cfg,
+            },
         }))
     }
 
-    fn blocked_json(&self, m: &Monitor, lists: &Lists, central: &Lists) -> Value {
-        let details: Vec<Value> = self
-            .desired
+    fn blocked_json(&mut self, m: &Monitor, lists: &Lists, central: &Lists) -> Value {
+        let desired_ips: Vec<IpAddr> = self.desired.iter().copied().collect();
+        let details: Vec<Value> = desired_ips
             .iter()
             .map(|ip| {
+                let country = self.geoip.lookup(*ip);
                 if let Some(&until) = lists.deny.get(ip) {
                     json!({
                         "ip": ip.to_string(),
+                        "country": country,
                         "source": "deny",
                         "until": until,
                         "protocol": Value::Null,
@@ -822,6 +900,7 @@ impl Control {
                 {
                     json!({
                         "ip": ip.to_string(),
+                        "country": country,
                         "source": "central_deny",
                         "until": until,
                         "protocol": Value::Null,
@@ -829,6 +908,7 @@ impl Control {
                 } else if let Some(info) = m.engine.ban_details().get(ip) {
                     json!({
                         "ip": ip.to_string(),
+                        "country": country,
                         "source": "auto",
                         "until": info.until,
                         "protocol": info.protocol.map(crate::storage::label),
@@ -836,6 +916,7 @@ impl Control {
                 } else {
                     json!({
                         "ip": ip.to_string(),
+                        "country": country,
                         "source": "auto",
                         "until": Value::Null,
                         "protocol": Value::Null,
@@ -863,7 +944,7 @@ impl Control {
     }
 
     fn history_json(
-        &self,
+        &mut self,
         m: &Monitor,
         limit: u32,
         offset: u32,
@@ -873,7 +954,16 @@ impl Control {
         ensure!((1..=1000).contains(&limit), "invalid limit");
         let protocol = protocol.filter(|s| !s.is_empty());
         let decision = decision.filter(|s| !s.is_empty());
-        let rows = m.db.query_history(limit, offset, protocol, decision)?;
+        let mut rows = m.db.query_history(limit, offset, protocol, decision)?;
+        for row in &mut rows {
+            if row["decision"].as_str() == Some("would_block")
+                && let Some(ip_str) = row["ip"].as_str()
+                && let Ok(ip) = ip_str.parse::<IpAddr>()
+                && let Some(cc) = self.geoip.lookup(ip)
+            {
+                row["country"] = json!(cc);
+            }
+        }
         Ok(Value::Array(rows))
     }
 
@@ -1251,6 +1341,35 @@ impl Control {
                 return Ok(json!({
                     "debug": enabled,
                 }));
+            }
+            Request::ConfigureAdvanced {
+                blocking_rules,
+                geoip,
+                actions,
+            } => {
+                let br: guard_core::BlockingRules =
+                    serde_json::from_value(blocking_rules).context("invalid blocking_rules")?;
+                let geo: crate::geoip::GeoIpConfig =
+                    serde_json::from_value(geoip).context("invalid geoip config")?;
+                let act: crate::actions::ActionsConfig =
+                    serde_json::from_value(actions).context("invalid actions config")?;
+                geo.validate().map_err(anyhow::Error::msg)?;
+                act.validate().map_err(anyhow::Error::msg)?;
+                m.db.set_advanced_settings(&br, &geo, &act)?;
+                m.engine.set_blocking_rules(br.clone());
+                self.blocking_rules = br;
+                self.geoip_cfg = geo.clone();
+                self.geoip = crate::geoip::GeoIpResolver::from_config(&geo);
+                self.actions_cfg = act;
+                self.audit(&format!(
+                    "configure_advanced instant_users={} escalate={} subnet_threshold={} geoip_mode={:?} actions_enabled={}",
+                    self.blocking_rules.instant_ban_users.len(),
+                    self.blocking_rules.escalate_bans,
+                    self.blocking_rules.subnet_threshold,
+                    self.geoip_cfg.mode,
+                    self.actions_cfg.enabled,
+                ));
+                return Ok(json!({ "saved": true }));
             }
         }
         self.update(m, now, true)?;

@@ -195,6 +195,12 @@ pub struct Config {
     pub database: PathBuf,
     #[allow(dead_code)]
     pub central: CentralConfig,
+    #[allow(dead_code)]
+    pub blocking_rules: guard_core::BlockingRules,
+    #[allow(dead_code)]
+    pub geoip: crate::geoip::GeoIpConfig,
+    #[allow(dead_code)]
+    pub actions: crate::actions::ActionsConfig,
 }
 
 #[derive(Deserialize)]
@@ -209,6 +215,12 @@ struct FileConfig {
     trusted: Vec<String>,
     #[serde(default)]
     central: CentralConfig,
+    #[serde(default)]
+    blocking_rules: guard_core::BlockingRules,
+    #[serde(default)]
+    geoip: crate::geoip::GeoIpConfig,
+    #[serde(default)]
+    actions: crate::actions::ActionsConfig,
     protocols: BTreeMap<String, Module>,
 }
 
@@ -428,6 +440,8 @@ impl Config {
             return Err("Срок хранения журнала должен быть не меньше срока блокировки и окна.".into());
         }
         self.central.validate()?;
+        self.geoip.validate()?;
+        self.actions.validate()?;
         self.policy = policy;
         Ok(())
     }
@@ -517,6 +531,9 @@ impl Config {
             retention_secs: c.retention_secs,
             database: c.database.into(),
             central: c.central,
+            blocking_rules: c.blocking_rules,
+            geoip: c.geoip,
+            actions: c.actions,
         };
         cfg.rebuild()?;
         Ok(cfg)

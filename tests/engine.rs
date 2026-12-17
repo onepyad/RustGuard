@@ -1,5 +1,5 @@
 use guard_core::{
-    BanInfo,
+    BanInfo, BlockingRules,
     Decision::*,
     Engine, Error, Policy,
     Protocol::{self, *},
@@ -331,4 +331,201 @@ fn per_protocol_trusted_exempts_single_protocol_only() {
     assert_eq!(e.failure(45, Rdp, ip), Ok(Counted(1)));
     assert_eq!(e.failure(46, Rdp, ip), Ok(BlockUntil(76)));
     assert!(e.blocked().contains(&ip));
+}
+
+#[test]
+fn instant_ban_on_forbidden_username_case_insensitive() {
+    let (mut e, ip1) = setup();
+    let ip2: IpAddr = "203.0.113.2".parse().unwrap();
+    let ip3: IpAddr = "203.0.113.3".parse().unwrap();
+
+    e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec![
+            "administrator".into(),
+            "admin".into(),
+            "root".into(),
+            "sa".into(),
+            "guest".into(),
+        ],
+        escalate_bans: false,
+        subnet_threshold: 0,
+    });
+    assert_eq!(e.blocking_rules().instant_ban_users.len(), 5);
+
+    // Normal username still follows threshold=3
+    assert_eq!(e.failure_with_user(10, Rdp, ip1, Some("alice")), Ok(Counted(1)));
+    assert!(!e.blocked().contains(&ip1));
+
+    // Case-insensitive & whitespace-trimmed match triggers immediate ban on 1st failure
+    assert_eq!(
+        e.failure_with_user(11, Rdp, ip2, Some("  AdMiNiStRaToR  ")),
+        Ok(BlockUntil(16))
+    );
+    assert!(e.blocked().contains(&ip2));
+    assert_eq!(
+        e.ban_details().get(&ip2),
+        Some(&BanInfo {
+            until: 16,
+            protocol: Some(Rdp),
+        })
+    );
+
+    // Another forbidden username
+    assert_eq!(
+        e.failure_with_user(12, OpenSsh, ip3, Some("ROOT")),
+        Ok(BlockUntil(17))
+    );
+    assert!(e.blocked().contains(&ip3));
+}
+
+#[test]
+fn exempt_ip_not_banned_even_on_forbidden_username() {
+    let (mut e, _) = setup();
+    e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec!["administrator".into(), "root".into()],
+        escalate_bans: true,
+        subnet_threshold: 2,
+    });
+
+    // Trusted CIDR (192.0.2.0/24) and loopback are never banned
+    let trusted_ip: IpAddr = "192.0.2.42".parse().unwrap();
+    let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+    assert_eq!(
+        e.failure_with_user(10, Rdp, trusted_ip, Some("Administrator")),
+        Ok(Exempt)
+    );
+    assert_eq!(
+        e.failure_with_user(11, Rdp, loopback, Some("root")),
+        Ok(Exempt)
+    );
+    assert!(e.blocked().is_empty());
+
+    // Per-protocol exemption also protects against instant-ban usernames
+    let proto_exempt: IpAddr = "198.51.100.7".parse().unwrap();
+    e.set_protocol_trusted(Rdp, vec!["198.51.100.0/24".parse().unwrap()]);
+    assert_eq!(
+        e.failure_with_user(12, Rdp, proto_exempt, Some("Administrator")),
+        Ok(Exempt)
+    );
+    assert!(e.blocked().is_empty());
+}
+
+#[test]
+fn recidivism_escalation_1x_4x_24x_and_cap() {
+    // 1x = 10s, 4x = 40s, 24x = 240s, 4th ban stays 24x = 240s
+    let mut policy = Policy::default();
+    policy.enable(Rdp, Rule::new(1, 60, 10).unwrap());
+    let mut e = Engine::new(policy, vec![]);
+    e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec![],
+        escalate_bans: true,
+        subnet_threshold: 0,
+    });
+    let ip: IpAddr = "203.0.113.55".parse().unwrap();
+
+    // 1st ban: 1x (10s)
+    assert_eq!(e.failure(100, Rdp, ip), Ok(BlockUntil(110)));
+    e.advance(110).unwrap();
+    assert!(e.blocked().is_empty());
+
+    // 2nd ban: 4x (40s)
+    assert_eq!(e.failure(200, Rdp, ip), Ok(BlockUntil(240)));
+    e.advance(240).unwrap();
+    assert!(e.blocked().is_empty());
+
+    // 3rd ban: 24x (240s)
+    assert_eq!(e.failure(300, Rdp, ip), Ok(BlockUntil(540)));
+    e.advance(540).unwrap();
+    assert!(e.blocked().is_empty());
+
+    // 4th ban: stays 24x (240s)
+    assert_eq!(e.failure(600, Rdp, ip), Ok(BlockUntil(840)));
+
+    // Verify 1-year cap (31_536_000 seconds)
+    let mut cap_policy = Policy::default();
+    cap_policy.enable(Rdp, Rule::new(1, 60, 2_000_000).unwrap());
+    let mut cap_e = Engine::new(cap_policy, vec![]);
+    cap_e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec![],
+        escalate_bans: true,
+        subnet_threshold: 0,
+    });
+    // 1st ban: 1x = 2_000_000
+    assert_eq!(cap_e.failure(0, Rdp, ip), Ok(BlockUntil(2_000_000)));
+    cap_e.advance(2_000_000).unwrap();
+    // 2nd ban: 4x = 8_000_000
+    assert_eq!(
+        cap_e.failure(2_000_000, Rdp, ip),
+        Ok(BlockUntil(10_000_000))
+    );
+    cap_e.advance(10_000_000).unwrap();
+    // 3rd ban: 24x = 48_000_000 -> capped at 31_536_000
+    assert_eq!(
+        cap_e.failure(10_000_000, Rdp, ip),
+        Ok(BlockUntil(10_000_000 + 31_536_000))
+    );
+}
+
+#[test]
+fn distributed_subnet_threshold_requires_two_distinct_ips() {
+    let mut policy = Policy::default();
+    policy.enable(Rdp, Rule::new(5, 10, 30).unwrap());
+    let mut e = Engine::new(policy, vec![]);
+    e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec![],
+        escalate_bans: false,
+        subnet_threshold: 3,
+    });
+
+    let ip1: IpAddr = "198.51.100.1".parse().unwrap();
+    let ip2: IpAddr = "198.51.100.2".parse().unwrap();
+    let other_subnet: IpAddr = "198.51.101.1".parse().unwrap();
+
+    // 3 failures from a SINGLE IP does NOT trigger subnet_threshold (only 1 distinct IP)
+    assert_eq!(e.failure(0, Rdp, ip1), Ok(Counted(1)));
+    assert_eq!(e.failure(1, Rdp, ip1), Ok(Counted(2)));
+    assert_eq!(e.failure(2, Rdp, ip1), Ok(Counted(3)));
+    assert!(!e.blocked().contains(&ip1));
+
+    // Failure from a different /24 does not trigger
+    assert_eq!(e.failure(3, Rdp, other_subnet), Ok(Counted(1)));
+
+    // 1st failure from a 2nd distinct IP in 198.51.100.0/24 -> 4 >= 3 failures across 2 distinct IPs -> instant ban!
+    assert_eq!(e.failure(4, Rdp, ip2), Ok(BlockUntil(34)));
+    assert!(e.blocked().contains(&ip2));
+
+    // After sliding window expires (t=15 > 4+10), subnet counter is clean again
+    e.advance(15).unwrap();
+    let ip3: IpAddr = "198.51.100.3".parse().unwrap();
+    assert_eq!(e.failure(15, Rdp, ip3), Ok(Counted(1)));
+    assert!(!e.blocked().contains(&ip3));
+}
+
+#[test]
+fn force_ban_respects_state_and_escalates() {
+    let mut policy = Policy::default();
+    policy.enable(Rdp, Rule::new(5, 60, 20).unwrap());
+    let mut e = Engine::new(policy, vec!["192.0.2.0/24".parse().unwrap()]);
+    e.set_blocking_rules(BlockingRules {
+        instant_ban_users: vec![],
+        escalate_bans: true,
+        subnet_threshold: 0,
+    });
+
+    let ip: IpAddr = "203.0.113.77".parse().unwrap();
+    let trusted: IpAddr = "192.0.2.9".parse().unwrap();
+
+    // Disabled protocol -> Disabled
+    assert_eq!(e.force_ban(10, Ftp, ip), Ok(Disabled));
+    // Trusted IP -> Exempt
+    assert_eq!(e.force_ban(10, Rdp, trusted), Ok(Exempt));
+    // Normal IP -> 1st ban (1x = 20s)
+    assert_eq!(e.force_ban(10, Rdp, ip), Ok(BlockUntil(30)));
+    // Already blocked -> AlreadyBlocked
+    assert_eq!(e.force_ban(15, Rdp, ip), Ok(AlreadyBlocked));
+    // After expiry -> 2nd ban escalates (4x = 80s)
+    e.advance(30).unwrap();
+    assert_eq!(e.force_ban(30, Rdp, ip), Ok(BlockUntil(110)));
+    // Clock reversed -> Error::ClockReversed
+    assert_eq!(e.force_ban(25, Rdp, ip), Err(Error::ClockReversed));
 }

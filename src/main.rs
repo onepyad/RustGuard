@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
 use guard_core::{Decision, Engine, Network, Policy, Protocol, Rule};
 use std::path::Path;
+mod actions;
 mod central;
 mod cli;
 mod collectors;
@@ -9,6 +10,7 @@ mod control;
 mod discover;
 mod events;
 mod firewall;
+mod geoip;
 mod ipc;
 mod lists;
 mod log_web;
@@ -52,6 +54,7 @@ impl Monitor {
             trusted.extend(db.central_lists(now)?.allow);
         }
         let mut engine = Engine::new(cfg.policy, trusted);
+        engine.set_blocking_rules(cfg.blocking_rules);
         for (&p, setting) in &cfg.modules {
             let nets = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
             engine.set_protocol_trusted(p, nets);
@@ -105,7 +108,7 @@ impl Monitor {
         self.last = at;
         let decision = self
             .engine
-            .failure(at, protocol, ip)
+            .failure_with_user(at, protocol, ip, ev.username.as_deref())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
         let recorded = match ev.username.as_deref() {
             Some(user) => self.db.record_stream_with_user(
