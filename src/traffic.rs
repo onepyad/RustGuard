@@ -460,12 +460,6 @@ impl PacketAnalyzer {
             if !is_dup {
                 self.prune_seen_syns(now);
                 self.seen_syns.insert(syn_key, now);
-                if debug {
-                    events.push(TrafficEvent::DebugLine(format!(
-                        "[NPCAP] syn proto={} src={src_ip}:{src_port} -> :{dst_port}",
-                        crate::storage::label(proto)
-                    )));
-                }
                 if self.record_syn_burst(proto, src_ip, now) {
                     push_failure(
                         &mut events,
@@ -2565,10 +2559,7 @@ mod tests {
         // 1) RDP X.224 Connection Request with Cookie: mstshash=Administrator + TLS Fatal Alert
         let syn = build_ipv4_tcp(cli, srv, 41001, 3389, TCP_SYN, b"");
         let syn_ev = a.inspect_ip_packet(&syn, 600, true);
-        assert!(syn_ev.iter().any(|e| matches!(
-            e,
-            TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp") && s.contains("203.0.113.77:41001")
-        )));
+        assert!(syn_ev.is_empty());
         all_debug.extend(syn_ev);
 
         let mut x224 = vec![0x03, 0x00, 0x00, 0x2b, 0x26, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00];
@@ -2744,42 +2735,50 @@ mod tests {
         );
         assert!(a.inspect_ip_packet_filtered(&fatal, 702, true, &blocked).is_empty());
 
-        // Unblocked IP continues to emit both DebugLine and Failure normally.
+        // Unblocked IP emits no noisy raw SYN debug line, but emits [NPCAP] conn when mstshash arrives.
         let ok_syn = build_ipv4_tcp(allowed, srv, 42002, 3389, TCP_SYN, b"");
-        let evs = a.inspect_ip_packet_filtered(&ok_syn, 703, true, &blocked);
+        assert!(a.inspect_ip_packet_filtered(&ok_syn, 703, true, &blocked).is_empty());
+
+        let ok_x224 = build_ipv4_tcp(
+            allowed,
+            srv,
+            42002,
+            3389,
+            TCP_ACK,
+            b"\x03\x00\x00\x2b\x26\xe0\x00\x00\x00\x00\x00Cookie: mstshash=bob\r\n",
+        );
+        let evs = a.inspect_ip_packet_filtered(&ok_x224, 704, true, &blocked);
         assert_eq!(evs.len(), 1);
-        assert!(matches!(&evs[0], TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp")));
+        assert!(matches!(&evs[0], TrafficEvent::DebugLine(s) if s.contains("[NPCAP] conn proto=rdp") && s.contains("user=\"bob\"")));
     }
 
     #[test]
-    fn deduplicates_syn_retransmissions_in_debug_mode() {
+    fn deduplicates_syn_retransmissions_without_debug_spam() {
         let mut a = full_analyzer();
         let srv = Ipv4Addr::new(10, 0, 0, 20);
         let cli = Ipv4Addr::new(203, 0, 113, 88);
 
-        // 3 identical SYN packets from the same (src_ip, src_port) within 5 seconds -> logged only ONCE.
+        // 3 identical SYN packets from the same (src_ip, src_port) within 5 seconds must NOT
+        // spam debug log lines and must NOT trigger port_scan_syn.
         let syn_p1 = build_ipv4_tcp(cli, srv, 43001, 3389, TCP_SYN, b"");
-        let ev1 = a.inspect_ip_packet(&syn_p1, 1000, true);
-        let ev2 = a.inspect_ip_packet(&syn_p1, 1001, true);
-        let ev3 = a.inspect_ip_packet(&syn_p1, 1005, true);
+        assert!(a.inspect_ip_packet(&syn_p1, 1000, true).is_empty());
+        assert!(a.inspect_ip_packet(&syn_p1, 1001, true).is_empty());
+        assert!(a.inspect_ip_packet(&syn_p1, 1005, true).is_empty());
 
-        let syn_count = |evs: &[TrafficEvent]| {
-            evs.iter()
-                .filter(|e| matches!(e, TrafficEvent::DebugLine(s) if s.contains("[NPCAP] syn proto=rdp")))
-                .count()
-        };
-        assert_eq!(syn_count(&ev1), 1);
-        assert_eq!(syn_count(&ev2), 0);
-        assert_eq!(syn_count(&ev3), 0);
-
-        // A new src_port emits a new [NPCAP] syn immediately.
+        // 2 more distinct source ports within 30s -> 3rd unique SYN triggers port_scan_syn.
         let syn_p2 = build_ipv4_tcp(cli, srv, 43002, 3389, TCP_SYN, b"");
-        let ev_new_port = a.inspect_ip_packet(&syn_p2, 1006, true);
-        assert_eq!(syn_count(&ev_new_port), 1);
+        assert!(a.inspect_ip_packet(&syn_p2, 1006, true).is_empty());
 
-        // After > 30 seconds, the original port can log again.
-        let ev_expired = a.inspect_ip_packet(&syn_p1, 1031, true);
-        assert_eq!(syn_count(&ev_expired), 1);
+        let syn_p3 = build_ipv4_tcp(cli, srv, 43003, 3389, TCP_SYN, b"");
+        let ev_burst = a.inspect_ip_packet(&syn_p3, 1007, true);
+        assert_eq!(
+            first_failure(ev_burst.clone()),
+            Some((Protocol::Rdp, IpAddr::V4(cli), None))
+        );
+        assert!(ev_burst.iter().any(|e| matches!(
+            e,
+            TrafficEvent::DebugLine(s) if s.contains("reason=port_scan_syn")
+        )));
     }
 
     #[test]

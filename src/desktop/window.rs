@@ -36,8 +36,8 @@ use windows_sys::{
                 EM_SETCUEBANNER, EM_SETSEL, LVN_COLUMNCLICK, NMHDR, NMLISTVIEW, WM_MOUSELEAVE,
             },
             Input::KeyboardAndMouse::{
-                EnableWindow, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
-                VK_CONTROL,
+                EnableWindow, GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+                TrackMouseEvent, VK_CONTROL, VK_SHIFT,
             },
             Shell::*,
             WindowsAndMessaging::*,
@@ -75,6 +75,8 @@ const CMD_CENTRAL: usize = 47;
 const CMD_DISCOVER: usize = 48;
 const CMD_TRAFFIC_INFO: usize = 49;
 const CMD_TOGGLE_DEBUG: usize = 50;
+const CMD_COPY_ALL: usize = 51;
+const CMD_COPY_SELECTED: usize = 52;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -82,6 +84,7 @@ const CTX_ALLOW: u32 = 303;
 const CTX_BLOCK_1H: u32 = 304;
 const CTX_BLOCK_PERM: u32 = 305;
 const CTX_DELETE: u32 = 306;
+const CTX_COPY_ALL: u32 = 307;
 
 const TRAY_OPEN: u32 = 401;
 const TRAY_SYNC: u32 = 402;
@@ -425,6 +428,12 @@ fn menu(elevated: bool) -> HMENU {
         let file = CreatePopupMenu();
         AppendMenuW(file, MF_STRING, 20, wide("Обновить\tF5").as_ptr());
         AppendMenuW(file, MF_STRING, 21, wide("Синхронизировать").as_ptr());
+        AppendMenuW(
+            file,
+            MF_STRING,
+            CMD_COPY_ALL,
+            wide("Копировать таблицу в буфер\tCtrl+Shift+C").as_ptr(),
+        );
         AppendMenuW(
             file,
             MF_STRING,
@@ -1406,10 +1415,40 @@ impl App {
             seconds,
         })
     }
-    fn execute_context_action(&mut self, action: u32, ip: &str) {
+    fn copy_selected(&self) {
+        let text = if self.tab == Tab::ServiceLog {
+            self.table.selected_log_line()
+        } else {
+            self.table.selected_ip()
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if !copy_to_clipboard(self.hwnd, &text) {
+            info(self.hwnd, "Не удалось скопировать в буфер обмена.");
+        }
+    }
+    fn copy_all_visible(&self) {
+        let text = self.table.export_text();
+        if text.is_empty() {
+            info(self.hwnd, "Таблица пуста — нечего копировать.");
+            return;
+        }
+        if !copy_to_clipboard(self.hwnd, &text) {
+            info(self.hwnd, "Не удалось скопировать таблицу в буфер обмена.");
+        }
+    }
+    fn execute_context_action(&mut self, action: u32, ip: Option<&str>) {
+        if action == CTX_COPY_ALL {
+            self.copy_all_visible();
+            return;
+        }
+        let Some(ip) = ip else {
+            return;
+        };
         if action == CTX_COPY {
             if !copy_to_clipboard(self.hwnd, ip) {
-                info(self.hwnd, "Не удалось скопировать адрес в буфер обмена.");
+                info(self.hwnd, "Не удалось скопировать в буфер обмена.");
             }
             return;
         }
@@ -1556,6 +1595,14 @@ impl App {
                 }
                 return;
             }
+            CMD_COPY_ALL => {
+                self.copy_all_visible();
+                return;
+            }
+            CMD_COPY_SELECTED => {
+                self.copy_selected();
+                return;
+            }
             CMD_EXPORT_CSV => {
                 self.export_csv();
                 return;
@@ -1645,7 +1692,7 @@ impl App {
             25 => {
                 info(
                     self.hwnd,
-                    "RustGuard Desktop · Windows\nЛокальное управление GuardObserver через IPC.\n\nГорячие клавиши: F5 — обновить, Ctrl+F — поиск в таблице.\nСрок блокировки задаётся в секундах; пустое поле означает бессрочный запрет.",
+                    "RustGuard Desktop · Windows\nЛокальное управление GuardObserver через IPC.\n\nГорячие клавиши: F5 — обновить, Ctrl+F — поиск в таблице, Ctrl+C — копировать строку, Ctrl+Shift+C — копировать всю таблицу.\nСрок блокировки задаётся с единицами (15м, 1ч, 7д, 1мес, 1г); пустое поле означает бессрочный запрет.",
                 );
                 return;
             }
@@ -1709,7 +1756,14 @@ impl App {
     }
 }
 
-fn show_table_context_menu(h: HWND, tab: Tab, live: bool, mut x: i32, mut y: i32) -> u32 {
+fn show_table_context_menu(
+    h: HWND,
+    tab: Tab,
+    live: bool,
+    has_selection: bool,
+    mut x: i32,
+    mut y: i32,
+) -> u32 {
     unsafe {
         if x == -1 && y == -1 {
             let mut pt = POINT::default();
@@ -1718,20 +1772,41 @@ fn show_table_context_menu(h: HWND, tab: Tab, live: bool, mut x: i32, mut y: i32
             y = pt.y;
         }
         let popup = CreatePopupMenu();
-        let net_flag = if live { MF_STRING } else { MF_STRING | MF_GRAYED };
+        let sel_flag = if has_selection {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        let net_flag = if live && has_selection {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
         if tab == Tab::ServiceLog {
             AppendMenuW(
                 popup,
-                MF_STRING,
+                sel_flag,
                 CTX_COPY as usize,
-                wide("Копировать строку").as_ptr(),
+                wide("Копировать строку\tCtrl+C").as_ptr(),
+            );
+            AppendMenuW(
+                popup,
+                MF_STRING,
+                CTX_COPY_ALL as usize,
+                wide("Копировать все видимые строки\tCtrl+Shift+C").as_ptr(),
             );
         } else {
             AppendMenuW(
                 popup,
-                MF_STRING,
+                sel_flag,
                 CTX_COPY as usize,
-                wide("Копировать IP / сеть").as_ptr(),
+                wide("Копировать IP / сеть\tCtrl+C").as_ptr(),
+            );
+            AppendMenuW(
+                popup,
+                MF_STRING,
+                CTX_COPY_ALL as usize,
+                wide("Копировать всю таблицу\tCtrl+Shift+C").as_ptr(),
             );
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
             match tab {
@@ -1881,26 +1956,26 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             let ctx = APP.with(|cell| {
                 let state = cell.try_borrow().ok()?;
                 let a = state.as_ref()?;
-                if wp as HWND != a.table.hwnd() {
+                if wp as HWND != a.table.hwnd() || a.table.is_empty() {
                     return None;
                 }
                 let value = if a.tab == Tab::ServiceLog {
-                    a.table.selected_log_line()?
+                    a.table.selected_log_line()
                 } else {
-                    a.table.selected_ip()?
+                    a.table.selected_ip()
                 };
                 Some((a.tab, a.snap.is_some(), value))
             });
             if let Some((tab, live, ip)) = ctx {
                 let x = lp as i16 as i32;
                 let y = (lp >> 16) as i16 as i32;
-                let picked = show_table_context_menu(h, tab, live, x, y);
+                let picked = show_table_context_menu(h, tab, live, ip.is_some(), x, y);
                 if picked != 0 {
                     APP.with(|cell| {
                         if let Ok(mut state) = cell.try_borrow_mut()
                             && let Some(a) = state.as_mut()
                         {
-                            a.execute_context_action(picked, &ip);
+                            a.execute_context_action(picked, ip.as_deref());
                         }
                     });
                 }
@@ -2171,6 +2246,26 @@ fn launch_with_options(
                     SendMessageW(search, EM_SETSEL, 0, -1);
                 }
                 continue;
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == 0x43
+                && (GetKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0
+            {
+                let shift = (GetKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0;
+                if shift {
+                    PostMessageW(h, WM_COMMAND, CMD_COPY_ALL, 0);
+                    continue;
+                }
+                let on_table = APP.with(|cell| {
+                    cell.try_borrow()
+                        .ok()
+                        .and_then(|s| s.as_ref().map(|a| a.table.hwnd()))
+                        .is_some_and(|th| GetFocus() == th)
+                });
+                if on_table {
+                    PostMessageW(h, WM_COMMAND, CMD_COPY_SELECTED, 0);
+                    continue;
+                }
             }
             if IsDialogMessageW(h, &msg) == 0 {
                 TranslateMessage(&msg);

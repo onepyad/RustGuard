@@ -537,6 +537,9 @@ impl Table {
             Tab::History | Tab::ServiceLog => None,
         }
     }
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
     pub fn export_csv(&self) -> String {
         let tab = self.tab.unwrap_or(Tab::Blocked);
         let headers: Vec<&str> = columns(tab, self.use_local_time)
@@ -544,6 +547,9 @@ impl Table {
             .map(|(label, _)| *label)
             .collect();
         format_csv(&headers, &self.rows)
+    }
+    pub fn export_text(&self) -> String {
+        format_table_text(self.tab.unwrap_or(Tab::Blocked), &self.rows)
     }
     pub fn update(&mut self, tab: Tab, snapshot: Option<&Snapshot>, filter: &str) {
         let changed = self.tab != Some(tab);
@@ -647,6 +653,38 @@ impl Table {
         self.tab = Some(tab);
         self.rows = next;
     }
+}
+
+pub fn format_table_text(tab: Tab, rows: &[Vec<String>]) -> String {
+    let mut out = String::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            out.push_str("\r\n");
+        }
+        if tab == Tab::ServiceLog {
+            match (
+                row.first().map(String::as_str),
+                row.get(1).map(String::as_str),
+            ) {
+                (Some("—"), Some(msg)) => out.push_str(msg),
+                (Some(ts), Some(msg)) => {
+                    out.push_str(ts);
+                    out.push('\t');
+                    out.push_str(msg);
+                }
+                (Some(first), None) => out.push_str(first),
+                _ => {}
+            }
+        } else {
+            for (c, cell) in row.iter().enumerate() {
+                if c > 0 {
+                    out.push('\t');
+                }
+                out.push_str(cell);
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -921,6 +959,10 @@ mod tests {
         assert_eq!(
             columns(Tab::ServiceLog, true),
             &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)]
+        );
+        assert_eq!(
+            format_table_text(Tab::ServiceLog, &all),
+            "17.12.2026 07:35:42\t[DEBUG] rdp capture started\r\nplain line without timestamp\r\n17.12.2026 07:00:00\tservice_started mode=enforce"
         );
     }
 }

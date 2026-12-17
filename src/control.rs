@@ -743,7 +743,7 @@ impl Control {
             }
         }
         self.flush_diagnostics();
-        if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(30) {
+        if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(300) {
             self.last_heartbeat = Instant::now();
             let running = self.sources.running_protocols();
             self.log_debug(&format!(
