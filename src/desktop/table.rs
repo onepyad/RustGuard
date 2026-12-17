@@ -25,16 +25,18 @@ pub enum Tab {
 fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
     match (tab, local) {
         (Tab::Blocked, false) => &[
-            ("IP-адрес", 205),
-            ("Источник", 185),
-            ("До (UTC)", 158),
-            ("Режим", 125),
+            ("IP-адрес", 165),
+            ("Страна", 64),
+            ("Источник", 175),
+            ("До (UTC)", 155),
+            ("Режим", 115),
         ],
         (Tab::Blocked, true) => &[
-            ("IP-адрес", 205),
-            ("Источник", 185),
-            ("До (местн.)", 158),
-            ("Режим", 125),
+            ("IP-адрес", 165),
+            ("Страна", 64),
+            ("Источник", 175),
+            ("До (местн.)", 155),
+            ("Режим", 115),
         ],
         (Tab::Allow, _) => &[("IP-адрес или сеть", 270), ("Источник", 220)],
         (Tab::Deny, false) => &[
@@ -48,21 +50,23 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Источник", 170),
         ],
         (Tab::History, false) => &[
-            ("№", 68),
-            ("IP-адрес", 155),
-            ("Пользователь", 125),
+            ("№", 64),
+            ("IP-адрес", 145),
+            ("Страна", 64),
+            ("Пользователь", 120),
             ("Дата (UTC)", 150),
-            ("Протокол", 80),
-            ("Решение", 135),
+            ("Протокол", 78),
+            ("Решение", 130),
             ("До (UTC)", 150),
         ],
         (Tab::History, true) => &[
-            ("№", 68),
-            ("IP-адрес", 155),
-            ("Пользователь", 125),
+            ("№", 64),
+            ("IP-адрес", 145),
+            ("Страна", 64),
+            ("Пользователь", 120),
             ("Дата (местн.)", 150),
-            ("Протокол", 80),
-            ("Решение", 135),
+            ("Протокол", 78),
+            ("Решение", 130),
             ("До (местн.)", 150),
         ],
         (Tab::ServiceLog, false) => &[("Время (UTC)", 155), ("Событие службы / Отладка", 580)],
@@ -180,7 +184,7 @@ pub(crate) fn sort_rows(tab: Tab, rows: &mut [Vec<String>], col: usize, asc: boo
     let is_numeric = matches!((tab, col), (Tab::History, 0));
     let is_date = matches!(
         (tab, col),
-        (Tab::Blocked, 2) | (Tab::Deny, 1) | (Tab::History, 3 | 6) | (Tab::ServiceLog, 0)
+        (Tab::Blocked, 3) | (Tab::Deny, 1) | (Tab::History, 4 | 7) | (Tab::ServiceLog, 0)
     );
     rows.sort_by(|a, b| {
         let ca = a.get(col).map(String::as_str).unwrap_or("");
@@ -261,17 +265,10 @@ fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
     rows_with_tz(tab, s, filter, false)
 }
 
-pub fn format_ip_country(ip: &str, country: Option<&str>) -> String {
+fn country_cell(country: Option<&str>) -> String {
     match country.map(str::trim).filter(|c| !c.is_empty()) {
-        Some(cc) => format!("{ip} [{}]", cc.to_ascii_uppercase()),
-        None => ip.to_owned(),
-    }
-}
-
-pub fn strip_country_tag(raw: &str) -> &str {
-    match raw.rsplit_once(" [") {
-        Some((ip, tail)) if tail.ends_with(']') && tail.len() == 3 => ip,
-        _ => raw,
+        Some(cc) => cc.to_ascii_uppercase(),
+        None => "—".to_owned(),
     }
 }
 
@@ -288,10 +285,8 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
             };
             if let Some(details) = s.blocked["details"].as_array() {
                 for item in details {
-                    let ip = format_ip_country(
-                        item["ip"].as_str().unwrap_or("—"),
-                        item["country"].as_str(),
-                    );
+                    let ip = item["ip"].as_str().unwrap_or("—").to_owned();
+                    let country = country_cell(item["country"].as_str());
                     let proto = item["protocol"]
                         .as_str()
                         .filter(|p| !p.trim().is_empty())
@@ -313,7 +308,7 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     } else {
                         date(&item["until"], local)
                     };
-                    out.push(vec![ip, source, until, mode.into()]);
+                    out.push(vec![ip, country, source, until, mode.into()]);
                 }
             } else {
                 let central_deny = &s.lists["central_deny"];
@@ -330,7 +325,7 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                             None => ("Автоматически", "—".into()),
                         },
                     };
-                    out.push(vec![ip.into(), source.into(), until, mode.into()]);
+                    out.push(vec![ip.into(), "—".into(), source.into(), until, mode.into()]);
                 }
             }
         }
@@ -384,13 +379,10 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     .or_else(|| entry["record"].as_u64())
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into());
-                let ip_disp = format_ip_country(
-                    entry["ip"].as_str().unwrap_or("—"),
-                    entry["country"].as_str(),
-                );
                 out.push(vec![
                     seq_str,
-                    ip_disp,
+                    entry["ip"].as_str().unwrap_or("—").into(),
+                    country_cell(entry["country"].as_str()),
                     username.into(),
                     date(&entry["at"], local),
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
@@ -537,7 +529,7 @@ impl Table {
     pub fn selected_ip(&self) -> Option<String> {
         let row = self.selected_row()?;
         let col = if self.tab == Some(Tab::History) { 1 } else { 0 };
-        row.get(col).map(|s| strip_country_tag(s).to_owned())
+        row.get(col).cloned()
     }
     pub fn selected_log_line(&self) -> Option<String> {
         let row = self.selected_row()?;
@@ -557,8 +549,8 @@ impl Table {
     pub fn selected_source(&self) -> Option<&str> {
         let row = self.selected_row()?;
         match self.tab? {
-            Tab::Blocked | Tab::Allow => row.get(1).map(String::as_str),
-            Tab::Deny => row.get(2).map(String::as_str),
+            Tab::Blocked | Tab::Deny => row.get(2).map(String::as_str),
+            Tab::Allow => row.get(1).map(String::as_str),
             Tab::History | Tab::ServiceLog => None,
         }
     }
@@ -736,13 +728,14 @@ mod tests {
         let rdp_row = &rows(Tab::History, &s, "rdp")[0];
         assert_eq!(rdp_row[0], "42");
         assert_eq!(rdp_row[1], "2001:db8::1");
-        assert_eq!(rdp_row[2], "Administrator");
-        assert_eq!(rdp_row[3], "01.01.1970 00:00:00");
+        assert_eq!(rdp_row[2], "—");
+        assert_eq!(rdp_row[3], "Administrator");
+        assert_eq!(rdp_row[4], "01.01.1970 00:00:00");
         assert_eq!(rows(Tab::History, &s, "admin").len(), 1);
         let ssh_row = &rows(Tab::History, &s, "ssh")[0];
         assert_eq!(ssh_row[0], "2");
-        assert_eq!(ssh_row[2], "—");
-        assert_eq!(rows(Tab::History, &s, "ftp")[0][2], "—");
+        assert_eq!(ssh_row[3], "—");
+        assert_eq!(rows(Tab::History, &s, "ftp")[0][3], "—");
     }
 
     #[test]
@@ -752,7 +745,7 @@ mod tests {
             blocked: json!({
                 "desired": ["198.51.100.10", "203.0.113.5", "203.0.113.6"],
                 "details": [
-                    {"ip": "198.51.100.10", "source": "auto", "protocol": "rdp", "until": 3600},
+                    {"ip": "198.51.100.10", "country": "US", "source": "auto", "protocol": "rdp", "until": 3600},
                     {"ip": "203.0.113.5", "source": "deny", "protocol": null, "until": null},
                     {"ip": "203.0.113.6", "source": "deny", "protocol": null, "until": 7200}
                 ]
@@ -767,6 +760,7 @@ mod tests {
             all[0],
             vec![
                 "198.51.100.10",
+                "US",
                 "Автоматически (RDP)",
                 "01.01.1970 01:00:00",
                 "Применение"
@@ -774,12 +768,13 @@ mod tests {
         );
         assert_eq!(
             all[1],
-            vec!["203.0.113.5", "Чёрный список", "Бессрочно", "Применение"]
+            vec!["203.0.113.5", "—", "Чёрный список", "Бессрочно", "Применение"]
         );
         assert_eq!(
             all[2],
             vec![
                 "203.0.113.6",
+                "—",
                 "Чёрный список",
                 "01.01.1970 02:00:00",
                 "Применение"
@@ -817,6 +812,7 @@ mod tests {
             vec![
                 "100".into(),
                 "192.0.2.2".into(),
+                "US".into(),
                 "root".into(),
                 "02.01.2025 10:00:00".into(),
                 "SSH".into(),
@@ -826,6 +822,7 @@ mod tests {
             vec![
                 "9".into(),
                 "192.0.2.1".into(),
+                "DE".into(),
                 "Administrator".into(),
                 "01.12.2024 09:00:00".into(),
                 "RDP".into(),
@@ -835,6 +832,7 @@ mod tests {
             vec![
                 "20".into(),
                 "192.0.2.3".into(),
+                "—".into(),
                 "—".into(),
                 "01.02.2025 08:00:00".into(),
                 "FTP".into(),
@@ -853,8 +851,8 @@ mod tests {
         assert_eq!(records_desc, vec!["100", "20", "9"]);
 
         // Chronological date column (Дата): 01.12.2024 < 02.01.2025 < 01.02.2025
-        sort_rows(Tab::History, &mut hist, 3, true);
-        let dates_asc: Vec<&str> = hist.iter().map(|r| r[3].as_str()).collect();
+        sort_rows(Tab::History, &mut hist, 4, true);
+        let dates_asc: Vec<&str> = hist.iter().map(|r| r[4].as_str()).collect();
         assert_eq!(
             dates_asc,
             vec![
@@ -865,8 +863,8 @@ mod tests {
         );
 
         // Expiry column (До): "—" < timestamp < "Бессрочно"
-        sort_rows(Tab::History, &mut hist, 6, true);
-        let until_asc: Vec<&str> = hist.iter().map(|r| r[6].as_str()).collect();
+        sort_rows(Tab::History, &mut hist, 7, true);
+        let until_asc: Vec<&str> = hist.iter().map(|r| r[7].as_str()).collect();
         assert_eq!(until_asc, vec!["—", "01.12.2024 10:00:00", "Бессрочно"]);
 
         // Header sort indicator
@@ -881,16 +879,18 @@ mod tests {
         assert_eq!(format_timestamp(1_700_000_000, false), "14.11.2023 22:13:20");
         let local = format_timestamp(1_700_000_000, true);
         assert!(parse_display_date(&local).is_some(), "local={local}");
-        assert_eq!(columns(Tab::Blocked, false)[2].0, "До (UTC)");
-        assert_eq!(columns(Tab::Blocked, true)[2].0, "До (местн.)");
+        assert_eq!(columns(Tab::Blocked, false)[1].0, "Страна");
+        assert_eq!(columns(Tab::Blocked, false)[3].0, "До (UTC)");
+        assert_eq!(columns(Tab::Blocked, true)[3].0, "До (местн.)");
         assert_eq!(columns(Tab::History, false)[0].0, "№");
         assert_eq!(columns(Tab::History, true)[0].0, "№");
         assert_eq!(columns(Tab::History, false)[1].0, "IP-адрес");
-        assert_eq!(columns(Tab::History, false)[2].0, "Пользователь");
-        assert_eq!(columns(Tab::History, false)[3].0, "Дата (UTC)");
-        assert_eq!(columns(Tab::History, true)[3].0, "Дата (местн.)");
-        assert_eq!(columns(Tab::History, false)[6].0, "До (UTC)");
-        assert_eq!(columns(Tab::History, true)[6].0, "До (местн.)");
+        assert_eq!(columns(Tab::History, false)[2].0, "Страна");
+        assert_eq!(columns(Tab::History, false)[3].0, "Пользователь");
+        assert_eq!(columns(Tab::History, false)[4].0, "Дата (UTC)");
+        assert_eq!(columns(Tab::History, true)[4].0, "Дата (местн.)");
+        assert_eq!(columns(Tab::History, false)[7].0, "До (UTC)");
+        assert_eq!(columns(Tab::History, true)[7].0, "До (местн.)");
         assert_eq!(columns(Tab::ServiceLog, false)[0].0, "Время (UTC)");
         assert_eq!(columns(Tab::ServiceLog, true)[0].0, "Время (местн.)");
     }
@@ -920,6 +920,7 @@ mod tests {
             blocked,
             vec![vec![
                 "198.51.100.77",
+                "—",
                 SOURCE_CENTRAL,
                 "Бессрочно",
                 "Применение"
@@ -986,11 +987,7 @@ mod tests {
             columns(Tab::ServiceLog, true),
             &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)]
         );
-        assert_eq!(
-            format_ip_country("149.50.108.148", Some("us")),
-            "149.50.108.148 [US]"
-        );
-        assert_eq!(strip_country_tag("149.50.108.148 [US]"), "149.50.108.148");
-        assert_eq!(strip_country_tag("149.50.108.148"), "149.50.108.148");
+        assert_eq!(country_cell(Some("us")), "US");
+        assert_eq!(country_cell(None), "—");
     }
 }
