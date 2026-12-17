@@ -180,22 +180,54 @@ impl Form {
     }
 }
 
-pub(crate) fn build_remote_deploy_script(use_docker: bool, web_port: u16) -> String {
+pub(crate) fn build_remote_deploy_script(
+    use_docker: bool,
+    web_port: u16,
+    sudo_password: Option<&str>,
+) -> String {
     let mut script = String::new();
     script.push_str("set -euo pipefail\n");
-    script.push_str("SUDO=\"\"\n");
-    script.push_str("if [ \"$(id -u)\" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO=\"sudo\"; fi\n");
+    if let Some(pw) = sudo_password
+        && !pw.is_empty()
+    {
+        let pw_b64 = base64_encode(pw.as_bytes());
+        script.push_str(&format!("RG_SUDO_PASS_B64='{pw_b64}'\n"));
+    } else {
+        script.push_str("RG_SUDO_PASS_B64=''\n");
+    }
+    script.push_str(
+        "run_root() {\n\
+         \x20 if [ \"$(id -u)\" -eq 0 ]; then\n\
+         \x20   \"$@\"\n\
+         \x20 elif ! command -v sudo >/dev/null 2>&1; then\n\
+         \x20   echo \"Ошибка: требуются права root, но sudo не установлен.\" >&2\n\
+         \x20   return 1\n\
+         \x20 elif sudo -n true 2>/dev/null; then\n\
+         \x20   sudo \"$@\"\n\
+         \x20 elif [ -n \"$RG_SUDO_PASS_B64\" ]; then\n\
+         \x20   printf '%s\\n' \"$(printf '%s' \"$RG_SUDO_PASS_B64\" | base64 -d)\" | sudo -S -p '' \"$@\"\n\
+         \x20 else\n\
+         \x20   echo \"Ошибка: пользователю $(whoami) требуются права root (войдите под root, по паролю или настройте NOPASSWD в sudoers).\" >&2\n\
+         \x20   return 1\n\
+         \x20 fi\n\
+         }\n",
+    );
+    script.push_str(
+        "if [ \"$(id -u)\" -ne 0 ]; then\n\
+         \x20 run_root true || { echo \"Ошибка: не удалось получить права sudo.\" >&2; exit 1; }\n\
+         fi\n",
+    );
     script.push_str("echo \"=== [1/4] Проверка зависимостей (git, curl) ===\"\n");
     script.push_str(
         "if ! command -v git >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then\n\
          \x20 if command -v apt-get >/dev/null 2>&1; then\n\
-         \x20   $SUDO apt-get update -y && $SUDO apt-get install -y git curl ca-certificates\n\
+         \x20   run_root apt-get update -y && run_root apt-get install -y git curl ca-certificates\n\
          \x20 elif command -v dnf >/dev/null 2>&1; then\n\
-         \x20   $SUDO dnf install -y git curl ca-certificates\n\
+         \x20   run_root dnf install -y git curl ca-certificates\n\
          \x20 elif command -v yum >/dev/null 2>&1; then\n\
-         \x20   $SUDO yum install -y git curl ca-certificates\n\
+         \x20   run_root yum install -y git curl ca-certificates\n\
          \x20 elif command -v apk >/dev/null 2>&1; then\n\
-         \x20   $SUDO apk add --no-cache git curl ca-certificates bash\n\
+         \x20   run_root apk add --no-cache git curl ca-certificates bash\n\
          \x20 else\n\
          \x20   echo \"Ошибка: не найден поддерживаемый пакетный менеджер для установки git/curl.\" >&2\n\
          \x20   exit 1\n\
@@ -205,10 +237,11 @@ pub(crate) fn build_remote_deploy_script(use_docker: bool, web_port: u16) -> Str
     script.push_str("echo \"=== [2/4] Загрузка репозитория RustGuard в /opt/rustguard ===\"\n");
     script.push_str(&format!(
         "if [ -d /opt/rustguard/.git ]; then\n\
-         \x20 $SUDO git -C /opt/rustguard pull --ff-only\n\
+         \x20 run_root git -C /opt/rustguard checkout -- server/deploy/docker-compose.yml 2>/dev/null || true\n\
+         \x20 run_root git -C /opt/rustguard pull --ff-only\n\
          else\n\
-         \x20 $SUDO rm -rf /opt/rustguard\n\
-         \x20 $SUDO git clone {REPO_URL} /opt/rustguard\n\
+         \x20 run_root rm -rf /opt/rustguard\n\
+         \x20 run_root git clone {REPO_URL} /opt/rustguard\n\
          fi\n"
     ));
 
@@ -216,31 +249,36 @@ pub(crate) fn build_remote_deploy_script(use_docker: bool, web_port: u16) -> Str
         script.push_str("echo \"=== [3/4] Установка Docker и запуск Docker Compose ===\"\n");
         script.push_str(
             "if ! command -v docker >/dev/null 2>&1; then\n\
-             \x20 curl -fsSL https://get.docker.com | $SUDO sh\n\
-             \x20 if command -v systemctl >/dev/null 2>&1; then $SUDO systemctl enable --now docker || true; fi\n\
+             \x20 curl -fsSL https://get.docker.com -o /tmp/get-docker.sh\n\
+             \x20 run_root sh /tmp/get-docker.sh\n\
+             \x20 rm -f /tmp/get-docker.sh\n\
+             \x20 if command -v systemctl >/dev/null 2>&1; then run_root systemctl enable --now docker || true; fi\n\
              fi\n",
         );
         script.push_str(&format!(
             "COMPOSE_FILE=/opt/rustguard/server/deploy/docker-compose.yml\n\
-             $SUDO sed -i -E 's|\"[0-9a-zA-Z.:]*:[0-9]+:(8080|8443)\"|\"{web_port}:8443\"|g' \"$COMPOSE_FILE\"\n\
-             $SUDO sed -i -E 's|\"[0-9]+:(8080|8443)\"|\"{web_port}:8443\"|g' \"$COMPOSE_FILE\"\n\
-             $SUDO sed -i -E 's|RUSTGUARD_LISTEN:[[:space:]]*\"[^\"]+\"|RUSTGUARD_LISTEN: \"0.0.0.0:8443\"|g' \"$COMPOSE_FILE\"\n\
-             cd /opt/rustguard/server/deploy && $SUDO docker compose up -d --build\n\
-             echo \"=== [4/4] Проверка состояния контейнеров ===\"\n\
-             $SUDO docker compose ps\n\
+             run_root sed -i -E 's|\"[0-9a-zA-Z.:]*:[0-9]+:(8080|8443)\"|\"{web_port}:8080\"|g' \"$COMPOSE_FILE\"\n\
+             run_root sed -i -E 's|\"[0-9]+:(8080|8443)\"|\"{web_port}:8080\"|g' \"$COMPOSE_FILE\"\n\
+             run_root sed -i -E 's|RUSTGUARD_LISTEN:[[:space:]]*\"[^\"]+\"|RUSTGUARD_LISTEN: \"0.0.0.0:8080\"|g' \"$COMPOSE_FILE\"\n\
+             cd /opt/rustguard/server/deploy && run_root docker compose up -d --build\n\
+             echo \"=== [4/4] Проверка состояния контейнеров и логов входа ===\"\n\
+             run_root docker compose ps\n\
+             sleep 2\n\
+             run_root docker compose logs --tail=20 rustguard-server || true\n\
              SERVER_IP=\"$(hostname -I 2>/dev/null | awk '{{print $1}}' || echo localhost)\"\n\
              echo \"Веб-панель RustGuard: http://${{SERVER_IP}}:{web_port}\"\n"
         ));
     } else {
         script.push_str("echo \"=== [3/4] Установка службы systemd (install-linux.sh) ===\"\n");
         script.push_str(&format!(
-            "$SUDO env RUSTGUARD_LISTEN=\"0.0.0.0:{web_port}\" bash /opt/rustguard/server/deploy/install-linux.sh\n\
+            "run_root env RUSTGUARD_LISTEN=\"0.0.0.0:{web_port}\" bash /opt/rustguard/server/deploy/install-linux.sh\n\
              if [ -f /etc/rustguard/server.env ]; then\n\
-             \x20 $SUDO sed -i -E 's|^#?[[:space:]]*RUSTGUARD_LISTEN=.*|RUSTGUARD_LISTEN=0.0.0.0:{web_port}|' /etc/rustguard/server.env\n\
-             \x20 $SUDO systemctl restart rustguard-server\n\
+             \x20 run_root sed -i -E 's|^#?[[:space:]]*RUSTGUARD_LISTEN=.*|RUSTGUARD_LISTEN=0.0.0.0:{web_port}|' /etc/rustguard/server.env\n\
+             \x20 run_root systemctl restart rustguard-server\n\
              fi\n\
-             echo \"=== [4/4] Проверка состояния службы systemd ===\"\n\
-             $SUDO systemctl status rustguard-server --no-pager || true\n\
+             echo \"=== [4/4] Проверка состояния службы systemd и логов входа ===\"\n\
+             run_root systemctl status rustguard-server --no-pager || true\n\
+             run_root journalctl -u rustguard-server -n 20 --no-pager || true\n\
              SERVER_IP=\"$(hostname -I 2>/dev/null | awk '{{print $1}}' || echo localhost)\"\n\
              echo \"Веб-панель RustGuard: http://${{SERVER_IP}}:{web_port}\"\n"
         ));
@@ -375,7 +413,9 @@ fn run_ssh_deploy(cfg: DeployConfig, tx: mpsc::Sender<DeployEvent>) {
     let ssh_exe = find_on_path("ssh.exe");
     let plink_exe = find_on_path("plink.exe");
 
-    let script = build_remote_deploy_script(cfg.use_docker, cfg.web_port);
+    let sudo_pw = (cfg.auth_mode == AuthMode::Password && !cfg.password.is_empty())
+        .then_some(cfg.password.as_str());
+    let script = build_remote_deploy_script(cfg.use_docker, cfg.web_port, sudo_pw);
     let encoded = base64_encode(script.as_bytes());
     let remote_cmd = format!("printf '%s' '{encoded}' | base64 -d | bash");
     let target = format!("{}@{}", cfg.username, cfg.host);
@@ -1388,15 +1428,17 @@ mod tests {
 
     #[test]
     fn builds_docker_and_systemd_deploy_scripts() {
-        let docker_script = build_remote_deploy_script(true, 8443);
+        let docker_script = build_remote_deploy_script(true, 8443, Some("s3cr3t"));
         assert!(docker_script.contains("https://github.com/onepyad/RustGuard.git"));
         assert!(docker_script.contains("/opt/rustguard"));
         assert!(docker_script.contains("https://get.docker.com"));
-        assert!(docker_script.contains("8443:8443"));
+        assert!(docker_script.contains("8443:8080"));
         assert!(docker_script.contains("docker compose up -d --build"));
         assert!(docker_script.contains("docker compose ps"));
+        assert!(docker_script.contains("sudo -S -p ''"));
+        assert!(docker_script.contains(&base64_encode(b"s3cr3t")));
 
-        let systemd_script = build_remote_deploy_script(false, 9443);
+        let systemd_script = build_remote_deploy_script(false, 9443, None);
         assert!(systemd_script.contains("https://github.com/onepyad/RustGuard.git"));
         assert!(systemd_script.contains("RUSTGUARD_LISTEN=\"0.0.0.0:9443\""));
         assert!(systemd_script.contains("/opt/rustguard/server/deploy/install-linux.sh"));
