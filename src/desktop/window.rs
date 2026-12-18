@@ -38,7 +38,8 @@ use windows_sys::{
                     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
                     OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
                 },
-                EM_SETCUEBANNER, EM_SETSEL, LVN_COLUMNCLICK, NMHDR, NMLISTVIEW, WM_MOUSELEAVE,
+                EM_SETCUEBANNER, EM_SETSEL, EMF_CENTERED, LVN_COLUMNCLICK, LVN_GETEMPTYMARKUP,
+                LVN_ITEMCHANGED, NMHDR, NMLISTVIEW, NMLVEMPTYMARKUP, WM_MOUSELEAVE,
             },
             Input::KeyboardAndMouse::{
                 EnableWindow, GetFocus, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
@@ -51,13 +52,22 @@ use windows_sys::{
     core::w,
 };
 
-const TABS: [Tab; 5] = [
+// Commands 10..=15 are shared by the menu and the main window.
+const VIEWS: [Tab; 6] = [
     Tab::Blocked,
     Tab::Allow,
     Tab::Deny,
     Tab::History,
     Tab::ServiceLog,
+    Tab::Cloud,
 ];
+const MAIN_TABS: [(i32, &str, i32); 4] = [
+    (10, "Мои IP", 128),
+    (15, "Облачные IP", 166),
+    (13, "Журнал", 148),
+    (14, "Лог службы", 124),
+];
+const LIST_MENU: [(i32, &str); 2] = [(11, "Белый список"), (12, "Чёрный список")];
 const TRAY: u32 = WM_APP + 10;
 const CF_UNICODETEXT_FMT: u32 = 13;
 
@@ -85,6 +95,11 @@ const CMD_CHECK_UPDATES: usize = 53;
 const CMD_ADVANCED: usize = 54;
 const CMD_ENABLE_FIREWALL: usize = 55;
 const CMD_DEPLOY_LINUX: usize = 56;
+const CMD_MODE_MENU: usize = 57;
+const CMD_ADD_IP: usize = 58;
+const CMD_SYNC_NOW: usize = 59;
+const GRID_X: i32 = 22;
+const GRID_Y: i32 = 88;
 
 const CTX_COPY: u32 = 301;
 const CTX_UNBLOCK: u32 = 302;
@@ -160,6 +175,7 @@ fn mode_from_command(id: usize) -> Option<&'static str> {
 fn default_csv_filename(tab: Tab) -> &'static str {
     match tab {
         Tab::Blocked => "rustguard-blocked.csv",
+        Tab::Cloud => "rustguard-cloud.csv",
         Tab::Allow => "rustguard-allow.csv",
         Tab::Deny => "rustguard-deny.csv",
         Tab::History => "rustguard-history.csv",
@@ -229,6 +245,16 @@ pub(crate) fn central_status_badge(status: &Value) -> String {
         .is_some_and(|e| !e.trim().is_empty())
     {
         "     |     Сервер: ошибка".to_owned()
+    } else if central["pull_lists"] == false {
+        "     |     Получение списков отключено".to_owned()
+    } else if central["share_bans"] == false {
+        "     |     Отправка IP отключена".to_owned()
+    } else if central["server_sharing"] == false {
+        "     |     Профиль сервера запрещает отправку IP".to_owned()
+    } else if status["mode"] == "observe" || status["mode"] == "cleanup" {
+        "     |     Для обмена блокировками включите «Применение»".to_owned()
+    } else if let Some(count) = central["published_bans"].as_u64() {
+        format!("     |     Сервер принял IP: {count}")
     } else if central["last_sync_at"].is_i64() {
         "     |     Сервер: OK".to_owned()
     } else {
@@ -441,6 +467,23 @@ fn build_context_request(action: u32, raw: &str) -> anyhow::Result<(Request, Str
     }
 }
 
+fn mode_menu() -> HMENU {
+    unsafe {
+        let popup = CreatePopupMenu();
+        for (id, label) in [
+            (
+                CMD_MODE_OBSERVE,
+                "Наблюдение — только регистрировать события",
+            ),
+            (CMD_MODE_ENFORCE, "Применение — блокировать IP"),
+            (CMD_MODE_CLEANUP, "Очистка — снять правила RustGuard"),
+        ] {
+            AppendMenuW(popup, MF_STRING, id, wide(label).as_ptr());
+        }
+        popup
+    }
+}
+
 fn menu(elevated: bool) -> HMENU {
     unsafe {
         let bar = CreateMenu();
@@ -448,7 +491,12 @@ fn menu(elevated: bool) -> HMENU {
         // &Файл
         let file = CreatePopupMenu();
         AppendMenuW(file, MF_STRING, 20, wide("Обновить\tF5").as_ptr());
-        AppendMenuW(file, MF_STRING, 21, wide("Синхронизировать").as_ptr());
+        AppendMenuW(
+            file,
+            MF_STRING,
+            21,
+            wide("Сверить правила брандмауэра").as_ptr(),
+        );
         AppendMenuW(
             file,
             MF_STRING,
@@ -472,7 +520,7 @@ fn menu(elevated: bool) -> HMENU {
             file,
             MF_STRING,
             CMD_UNBLOCK_ALL,
-            wide("Снять все блокировки…").as_ptr(),
+            wide("Снять мои блокировки…").as_ptr(),
         );
         AppendMenuW(
             file,
@@ -482,53 +530,14 @@ fn menu(elevated: bool) -> HMENU {
         );
         AppendMenuW(file, MF_SEPARATOR, 0, null());
 
-        let mode_menu = CreatePopupMenu();
-        AppendMenuW(
-            mode_menu,
-            MF_STRING,
-            CMD_MODE_OBSERVE,
-            wide("Наблюдение").as_ptr(),
-        );
-        AppendMenuW(
-            mode_menu,
-            MF_STRING,
-            CMD_MODE_ENFORCE,
-            wide("Применение").as_ptr(),
-        );
-        AppendMenuW(
-            mode_menu,
-            MF_STRING,
-            CMD_MODE_CLEANUP,
-            wide("Очистка").as_ptr(),
-        );
-        AppendMenuW(
-            file,
-            MF_POPUP,
-            mode_menu as usize,
-            wide("Режим Firewall").as_ptr(),
-        );
-        AppendMenuW(
-            file,
-            MF_STRING,
-            CMD_GENERAL_SETTINGS,
-            wide("Общие настройки…").as_ptr(),
-        );
-
-        AppendMenuW(file, MF_SEPARATOR, 0, null());
         AppendMenuW(file, MF_STRING, 23, wide("Свернуть в трей").as_ptr());
         AppendMenuW(file, MF_STRING, 24, wide("Выход").as_ptr());
         AppendMenuW(bar, MF_POPUP, file as usize, wide("&Файл").as_ptr());
 
         // &Вид
         let view = CreatePopupMenu();
-        for (id, label) in [
-            (10, "Блокировки"),
-            (11, "Белый список"),
-            (12, "Чёрный список"),
-            (13, "Журнал"),
-            (14, "Лог службы"),
-        ] {
-            AppendMenuW(view, MF_STRING, id, wide(label).as_ptr());
+        for (id, label, _) in MAIN_TABS {
+            AppendMenuW(view, MF_STRING, id as usize, wide(label).as_ptr());
         }
         AppendMenuW(view, MF_SEPARATOR, 0, null());
         AppendMenuW(
@@ -555,6 +564,12 @@ fn menu(elevated: bool) -> HMENU {
         );
         AppendMenuW(bar, MF_POPUP, view as usize, wide("&Вид").as_ptr());
 
+        let lists = CreatePopupMenu();
+        for (id, label) in LIST_MENU {
+            AppendMenuW(lists, MF_STRING, id as usize, wide(label).as_ptr());
+        }
+        AppendMenuW(bar, MF_POPUP, lists as usize, wide("С&писки").as_ptr());
+
         // &Мониторинг
         let monitoring = CreatePopupMenu();
         for (i, &label) in sidebar::LABELS.iter().enumerate() {
@@ -574,32 +589,36 @@ fn menu(elevated: bool) -> HMENU {
             wide("&Мониторинг").as_ptr(),
         );
 
-        // &Служба
-        let service = CreatePopupMenu();
+        let options = CreatePopupMenu();
         AppendMenuW(
-            service,
-            MF_STRING,
-            22,
-            wide("Установить / переустановить службу…").as_ptr(),
-        );
-        AppendMenuW(
-            service,
+            options,
             MF_STRING,
             CMD_GENERAL_SETTINGS,
             wide("Общие настройки…").as_ptr(),
         );
         AppendMenuW(
-            service,
+            options,
+            MF_POPUP,
+            mode_menu() as usize,
+            wide("Режим защиты").as_ptr(),
+        );
+        AppendMenuW(
+            options,
             MF_STRING,
             CMD_ADVANCED,
             wide("Правила блокировки, GeoIP и действия…").as_ptr(),
         );
         AppendMenuW(
-            service,
+            options,
             MF_STRING,
             CMD_CENTRAL,
             wide("Центральный сервер…").as_ptr(),
         );
+        AppendMenuW(bar, MF_POPUP, options as usize, wide("&Настройки").as_ptr());
+
+        // &Служба
+        let service = CreatePopupMenu();
+        AppendMenuW(service, MF_STRING, 22, wide("Диагностика службы…").as_ptr());
         AppendMenuW(
             service,
             MF_STRING,
@@ -616,7 +635,7 @@ fn menu(elevated: bool) -> HMENU {
             service,
             MF_STRING,
             CMD_ENABLE_FIREWALL,
-            wide("Безопасно включить Windows Firewall…").as_ptr(),
+            wide("Включить брандмауэр Windows…").as_ptr(),
         );
         AppendMenuW(
             service,
@@ -662,7 +681,6 @@ struct App {
     tab: Tab,
     client: Client,
     snap: Option<Snapshot>,
-    selected: Option<usize>,
     hovered: Option<usize>,
     error: String,
     client_w: i32,
@@ -674,8 +692,7 @@ struct App {
     force_exit: bool,
     known_blocked: Option<BTreeSet<String>>,
     update_rx: Option<mpsc::Receiver<(bool, Result<UpdateStatus, String>)>>,
-    last_update_check: Option<Instant>,
-    started_at: Instant,
+    next_update_check: Instant,
     update_started: bool,
 }
 thread_local! {
@@ -721,9 +738,9 @@ impl App {
     fn protocols_rect(&self) -> RECT {
         RECT {
             left: 0,
-            top: self.px(54),
+            top: self.px(73),
             right: self.client_w,
-            bottom: self.px(160),
+            bottom: self.px(211),
         }
     }
     fn new(h: HWND, scale: f32, client: Client, interactive: bool, elevated: bool) -> Self {
@@ -731,7 +748,6 @@ impl App {
             Prefs::load()
         } else {
             Prefs {
-                minimize_to_tray_on_close: false,
                 tray_notifications: false,
                 local_time: false,
                 auto_check_updates: false,
@@ -758,6 +774,7 @@ impl App {
             );
             let mut table = Table::new(h, scale);
             table.set_local_time(prefs.local_time);
+            SendMessageW(table.hwnd(), WM_SETFONT, font as usize, 1);
             let app = Self {
                 hwnd: h,
                 scale,
@@ -766,7 +783,6 @@ impl App {
                 tab: Tab::Blocked,
                 client,
                 snap: None,
-                selected: None,
                 hovered: None,
                 error: "Подключение к службе…".into(),
                 client_w: 0,
@@ -778,20 +794,17 @@ impl App {
                 force_exit: false,
                 known_blocked: None,
                 update_rx: None,
-                last_update_check: None,
-                started_at: Instant::now(),
+                next_update_check: Instant::now() + Duration::from_secs(15),
                 update_started: false,
             };
-            for (id, text) in [
-                (10, "Блокировки"),
-                (11, "Белый список"),
-                (12, "Чёрный список"),
-                (13, "Журнал"),
-                (14, "Лог службы"),
-                (20, "Обновить"),
-                (21, "Синхронизация"),
-                (22, "Служба"),
-                (55, "Включить Firewall"),
+            let tabs = MAIN_TABS.into_iter().map(|(id, label, _)| (id, label));
+            for (id, text) in tabs.chain([
+                (CMD_MODE_MENU as i32, ""),
+                (CMD_ADD_IP as i32, "Добавить IP…"),
+                (CMD_CENTRAL as i32, "Настройки сервера…"),
+                (CMD_SYNC_NOW as i32, "Синхронизировать"),
+                (22, "Диагностика службы…"),
+                (55, "Включить Firewall…"),
                 (30, ""),
                 (31, ""),
                 (32, ""),
@@ -799,7 +812,7 @@ impl App {
                 (33, "Блокировать"),
                 (34, "Снять блокировку"),
                 (40, "Подключение к службе…"),
-            ] {
+            ]) {
                 let edit = (30..=32).contains(&id);
                 let combo = id == 36;
                 let class = if edit {
@@ -818,7 +831,7 @@ impl App {
                 } else if combo {
                     WS_VSCROLL | CBS_DROPDOWNLIST as u32
                 } else if id == 40 {
-                    0
+                    0x4000 // SS_ENDELLIPSIS
                 } else if id < 20 {
                     (BS_PUSHLIKE | BS_RADIOBUTTON) as u32
                 } else {
@@ -848,7 +861,7 @@ impl App {
                 }
             }
             for (id, msg) in [
-                (30, "Поиск в таблице (Ctrl+F)"),
+                (30, "Поиск  (Ctrl+F)"),
                 (31, "IP-адрес или сеть CIDR"),
                 (32, "Срок"),
             ] {
@@ -922,7 +935,15 @@ impl App {
             Some(prev) => current.difference(prev).cloned().collect(),
         };
         self.known_blocked = Some(current);
-        if !new_ips.is_empty() && self.interactive && self.prefs.tray_notifications {
+        if !new_ips.is_empty()
+            && self.interactive
+            && self.prefs.tray_notifications
+            && snap.status["mode"] == "enforce"
+            && snap.status["firewall_errors"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            && snap.status["firewall_profiles"]["any_disabled"] != true
+        {
             let body = format_block_notification(&new_ips, snap);
             self.show_tray_balloon("RustGuard — Новая блокировка", &body);
         }
@@ -963,32 +984,48 @@ impl App {
             let mv = |id, x, y, width, height| {
                 MoveWindow(self.child(id), p(x), p(y), p(width), p(height), 1);
             };
-            // Top header action buttons (right-aligned inside the 54px service header bar)
-            mv(55, w - 498, 13, 138, 28);
-            mv(20, w - 354, 13, 94, 28);
-            mv(21, w - 254, 13, 144, 28);
-            mv(22, w - 104, 13, 90, 28);
+            mv(CMD_MODE_MENU as i32, w - 188, 20, 166, 32);
+            mv(22, w - 221, 20, 199, 32);
+            mv(55, w - 469, 20, 149, 32);
 
-            // Workspace tabs + search bar below the 2-row protocol tiles
-            for (id, x, width) in [(10, 14, 138), (13, 158, 126), (14, 290, 114)] {
-                mv(id, x, 166, width, 28);
+            let blocked = self.tab == Tab::Blocked;
+            let list = matches!(self.tab, Tab::Allow | Tab::Deny);
+            let deny = self.tab == Tab::Deny;
+            let visible = |id, show| {
+                ShowWindow(self.child(id), if show { SW_SHOWNA } else { SW_HIDE });
+            };
+            visible(CMD_CENTRAL as i32, self.tab == Tab::Cloud);
+            visible(CMD_SYNC_NOW as i32, self.tab == Tab::Cloud);
+            mv(CMD_CENTRAL as i32, w - 363, 221, 169, 29);
+            mv(CMD_SYNC_NOW as i32, w - 188, 221, 166, 29);
+            visible(CMD_ADD_IP as i32, blocked);
+            mv(CMD_ADD_IP as i32, w - 318, 221, 124, 29);
+            let mut x = 22;
+            for (id, _, width) in MAIN_TABS {
+                mv(id, x, 262, width, 31);
+                x += width + 6;
             }
-            ShowWindow(self.child(11), SW_HIDE);
-            ShowWindow(self.child(12), SW_HIDE);
-            mv(30, w - 264, 167, 250, 26);
-
-            // Full-width table
-            self.table.resize(p(14), p(200), p(w - 28), p(h - 274));
-
-            // Manual action bar below table
-            mv(31, 14, h - 66, w - 498, 27);
-            mv(32, w - 478, h - 66, 68, 27);
-            mv(36, w - 406, h - 66, 76, 180);
-            mv(33, w - 324, h - 67, 136, 29);
-            mv(34, w - 182, h - 67, 168, 29);
-
-            // Single-line bottom status bar
-            mv(40, 14, h - 26, w - 28, 22);
+            let search_w = (w - 22 - x - 10).clamp(1, 270);
+            mv(30, w - 22 - search_w, 264, search_w, 27);
+            self.table.resize(
+                p(22),
+                p(303),
+                p(w - 44),
+                p(h - if list { 392 } else { 350 }),
+            );
+            for id in [31, 33] {
+                visible(id, list);
+            }
+            for id in [32, 36] {
+                visible(id, deny);
+            }
+            visible(34, blocked || list);
+            mv(31, 22, h - 78, w - if deny { 581 } else { 374 }, 28);
+            mv(32, w - 551, h - 78, 110, 28);
+            mv(36, w - 433, h - 78, 73, 180);
+            mv(33, w - 352, h - 79, 156, 30);
+            mv(34, w - 188, if blocked { 221 } else { h - 79 }, 166, 29);
+            mv(40, 22, h - 31, w - 44, 22);
             InvalidateRect(self.hwnd, null(), 1);
         }
     }
@@ -997,6 +1034,14 @@ impl App {
             let bar = GetMenu(self.hwnd);
             if bar.is_null() {
                 return;
+            }
+            for (id, _) in LIST_MENU {
+                let active = self.tab == VIEWS[id as usize - 10];
+                CheckMenuItem(
+                    bar,
+                    id as u32,
+                    MF_BYCOMMAND | if active { MF_CHECKED } else { MF_UNCHECKED },
+                );
             }
             if let Some(mode) = self.snap.as_ref().and_then(|s| s.status["mode"].as_str()) {
                 let checked = match mode {
@@ -1057,23 +1102,36 @@ impl App {
     fn refresh(&mut self) {
         let live = self.snap.is_some();
         let allow = self.tab == Tab::Allow;
-        let service_log = self.tab == Tab::ServiceLog;
+        let log = matches!(self.tab, Tab::ServiceLog | Tab::History | Tab::Cloud);
         unsafe {
-            for i in 0..TABS.len() as i32 {
+            for (id, _, _) in MAIN_TABS {
                 SendMessageW(
-                    self.child(10 + i),
+                    self.child(id),
                     BM_SETCHECK,
-                    (self.tab == TABS[i as usize]) as usize,
+                    (self.tab == VIEWS[id as usize - 10]) as usize,
                     0,
                 );
             }
-            for id in [21, 31, 32, 36, 33, 34] {
-                let active = live
-                    && !(service_log && id != 21)
-                    && !((id == 32 || id == 36) && allow)
-                    && !(id == 34 && self.tab == Tab::History);
+            for id in [31, 32, 36, 33, CMD_ADD_IP as i32] {
+                let active = live && !log && !((id == 32 || id == 36) && allow);
                 EnableWindow(self.child(id), active as i32);
             }
+            EnableWindow(self.child(CMD_CENTRAL as i32), live as i32);
+            let connected = self
+                .snap
+                .as_ref()
+                .is_some_and(|s| s.status["central"]["enabled"] == true);
+            EnableWindow(self.child(CMD_SYNC_NOW as i32), connected as i32);
+            ShowWindow(self.child(22), if live { SW_HIDE } else { SW_SHOWNA });
+            ShowWindow(
+                self.child(CMD_MODE_MENU as i32),
+                if live { SW_SHOWNA } else { SW_HIDE },
+            );
+            let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
+            put(
+                self.child(CMD_MODE_MENU as i32),
+                &format!("{}   ▾", service_dlg::mode_label(mode)),
+            );
         }
         let fw_disabled = self
             .snap
@@ -1084,15 +1142,17 @@ impl App {
             ShowWindow(self.child(55), if fw_disabled { SW_SHOW } else { SW_HIDE });
         }
         if let Some(s) = &self.snap {
-            let blocked_cnt = s.blocked["desired"].as_array().map_or(0, Vec::len);
-            put(self.child(10), &format!("Блокировки ({blocked_cnt})"));
+            let (own, cloud) = super::table::block_counts(s);
+            put(self.child(10), &format!("Мои IP ({own})"));
+            put(self.child(15), &format!("Облачные IP ({cloud})"));
             if let Some(total) = s.status["history_total"].as_u64() {
                 put(self.child(13), &format!("Журнал ({total})"));
             } else {
                 put(self.child(13), "Журнал");
             }
         } else {
-            put(self.child(10), "Блокировки");
+            put(self.child(10), "Мои IP");
+            put(self.child(15), "Облачные IP");
             put(self.child(13), "Журнал");
         }
         put(
@@ -1112,12 +1172,6 @@ impl App {
             },
         );
         let status = if let Some(s) = &self.snap {
-            let mode = service_dlg::mode_label(s.status["mode"].as_str());
-            let mode_note = if s.status["mode_overridden"].as_bool().unwrap_or(false) {
-                format!("{mode} (вручную)")
-            } else {
-                mode.to_owned()
-            };
             let banner = if let Some(notice) = s.status["command_notice"].as_str() {
                 notice
             } else if s.status["saved"] == true {
@@ -1126,7 +1180,11 @@ impl App {
                 "Служба подключена"
             };
             let errors = s.status["firewall_errors"].as_array().map_or(0, Vec::len);
-            let desired = s.status["desired_count"].as_u64().unwrap_or(0);
+            let fw_note = if errors > 0 {
+                format!("     |     Ошибки Firewall: {errors}")
+            } else {
+                String::new()
+            };
             let debug_note = debug_status_badge(&s.status);
             let central_note = central_status_badge(&s.status);
             let history_note = if self.tab == Tab::History
@@ -1137,9 +1195,7 @@ impl App {
             } else {
                 String::new()
             };
-            format!(
-                "{banner}     |     {mode_note}{debug_note}     |     Адресов по правилам: {desired}     |     Ошибки Firewall: {errors}{central_note}{history_note}"
-            )
+            format!("{banner}{fw_note}{central_note}{history_note}{debug_note}")
         } else if service_dlg::is_ipc_access_denied(&self.error) && !self.elevated {
             "Служба не подключена     |     Требуются права администратора     |     Повтор через 4 с"
                 .to_owned()
@@ -1156,83 +1212,113 @@ impl App {
             InvalidateRect(self.hwnd, null(), 0);
         }
     }
+    fn update_remove_button(&self) {
+        let editable = self.snap.is_some()
+            && matches!(self.tab, Tab::Blocked | Tab::Deny | Tab::Allow)
+            && self.table.selected().is_some()
+            && !matches!(
+                self.table.selected_source(),
+                Some(SOURCE_CENTRAL | "Настройки TOML")
+            );
+        unsafe {
+            EnableWindow(self.child(34), editable as i32);
+        }
+    }
+
     fn filter(&mut self) {
         let filter = read(self.child(30));
         self.table.update(self.tab, self.snap.as_ref(), &filter);
+        self.update_remove_button();
+        if self.table.is_empty() {
+            unsafe {
+                InvalidateRect(self.table.hwnd(), null(), 1);
+            }
+        }
     }
     fn paint(&self) {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
             let dc = BeginPaint(self.hwnd, &mut ps);
-            let modules = self
-                .snap
-                .as_ref()
-                .and_then(|s| s.status["protocols"].as_array())
-                .filter(|a| a.len() == 13);
-            let enabled = std::array::from_fn(|i| {
-                modules
-                    .and_then(|m| {
-                        m[i]["running"]
-                            .as_bool()
-                            .or_else(|| m[i]["enabled"].as_bool())
-                    })
-                    .unwrap_or(false)
-            });
-            let errors =
-                std::array::from_fn(|i| modules.is_some_and(|m| m[i]["error"].is_string()));
-            let counts = std::array::from_fn(|i| {
-                modules
-                    .map(|m| {
-                        (
-                            m[i]["events_seen"].as_u64().unwrap_or(0),
-                            m[i]["blocks_triggered"].as_u64().unwrap_or(0),
-                        )
-                    })
-                    .unwrap_or((0, 0))
-            });
-            let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
-            let debug = self
-                .snap
-                .as_ref()
-                .and_then(|s| s.status["debug"].as_bool())
-                .unwrap_or(false);
-            let subtitle = if self.snap.is_some() {
-                "Работает"
-            } else if service_dlg::is_ipc_access_denied(&self.error) && !self.elevated {
-                "Требуются права администратора"
-            } else {
-                "Отключена — повтор через 4 с"
-            };
-            let fw_disabled = self
-                .snap
-                .as_ref()
-                .and_then(|s| s.status["firewall_profiles"]["any_disabled"].as_bool())
-                .unwrap_or(false);
-            sidebar::draw_header(
-                dc,
-                self.client_w,
-                self.scale,
-                self.snap.is_some(),
-                mode,
-                debug,
-                fw_disabled,
-                subtitle,
-            );
-            sidebar::draw_protocols(
-                dc,
-                self.px(14),
-                self.px(64),
-                self.client_w - self.px(28),
-                self.scale,
-                &enabled,
-                &errors,
-                &counts,
-                modules.is_some(),
-                self.selected,
-                self.hovered,
-            );
+            self.draw(dc);
             EndPaint(self.hwnd, &ps);
         }
+    }
+    fn draw(&self, dc: HDC) {
+        let modules = self
+            .snap
+            .as_ref()
+            .and_then(|s| s.status["protocols"].as_array())
+            .filter(|a| a.len() == 13);
+        let enabled = std::array::from_fn(|i| {
+            modules
+                .and_then(|m| {
+                    m[i]["running"]
+                        .as_bool()
+                        .or_else(|| m[i]["enabled"].as_bool())
+                })
+                .unwrap_or(false)
+        });
+        let errors = std::array::from_fn(|i| modules.is_some_and(|m| m[i]["error"].is_string()));
+        let counts = std::array::from_fn(|i| {
+            modules
+                .map(|m| {
+                    (
+                        m[i]["events_seen"].as_u64().unwrap_or(0),
+                        m[i]["blocks_triggered"].as_u64().unwrap_or(0),
+                    )
+                })
+                .unwrap_or((0, 0))
+        });
+        let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
+        let fw_disabled = self
+            .snap
+            .as_ref()
+            .is_some_and(|s| s.status["firewall_profiles"]["any_disabled"] == true);
+        let errors_fw = self.snap.as_ref().is_some_and(|s| {
+            s.status["firewall_errors"]
+                .as_array()
+                .is_some_and(|e| !e.is_empty())
+        });
+        let subtitle = match mode {
+            _ if self.snap.is_none() => "Нет связи со службой",
+            _ if fw_disabled => "Работает · Часть профилей Firewall отключена",
+            _ if errors_fw => "Работает · Ошибка применения правил",
+            Some("observe") => "Работает · Новые блокировки не применяются",
+            Some("cleanup") => "Работает · Очистка правил RustGuard",
+            Some("enforce") => "Работает · Блокировка IP включена",
+            _ => "Работает",
+        };
+        let section = match self.tab {
+            Tab::Cloud if mode == Some("enforce") => "Блокировки (облачные IP)",
+            Tab::Cloud => "Облачные IP по правилам",
+            Tab::Blocked if mode == Some("enforce") => "Блокировки (мои IP)",
+            Tab::Blocked => "IP-адреса по правилам",
+            Tab::Allow => "Белый список",
+            Tab::Deny => "Чёрный список",
+            Tab::History => "Журнал событий",
+            Tab::ServiceLog => "Журнал службы",
+        };
+        sidebar::draw_header(
+            dc,
+            self.client_w,
+            self.scale,
+            self.snap.is_some(),
+            subtitle,
+            fw_disabled || errors_fw || self.snap.is_none(),
+            section,
+        );
+        sidebar::draw_protocols(
+            dc,
+            self.px(GRID_X),
+            self.px(GRID_Y),
+            self.client_w - self.px(GRID_X * 2),
+            self.scale,
+            &enabled,
+            &errors,
+            &counts,
+            modules.is_some(),
+            self.hovered,
+        );
     }
     fn update_hover(&mut self, next: Option<usize>) {
         if self.hovered == next {
@@ -1256,7 +1342,7 @@ impl App {
         }
     }
     fn module(&mut self, i: usize) {
-        self.selected = Some(i);
+        self.hovered = None;
         let rect = self.protocols_rect();
         unsafe {
             InvalidateRect(self.hwnd, &rect, 0);
@@ -1446,7 +1532,7 @@ impl App {
                 }
                 false
             }
-            Tab::Blocked | Tab::History | Tab::ServiceLog => {
+            Tab::Blocked | Tab::Cloud | Tab::History | Tab::ServiceLog => {
                 let prompt = format!(
                     "Найдено записей: {}.\n\nКуда импортировать адреса?\n\n• Да — в Белый список (доверенные)\n• Нет — в Чёрный список (бессрочная блокировка)\n• Отмена — отменить импорт",
                     entries.len()
@@ -1481,9 +1567,7 @@ impl App {
                 .selected()
                 .ok_or_else(|| anyhow::anyhow!("Выберите строку в таблице."))?;
             if self.table.selected_source() == Some(SOURCE_CENTRAL) {
-                anyhow::bail!(
-                    "Запись получена с центрального сервера. Измените её в веб-панели."
-                );
+                anyhow::bail!("Снимите запрет у источника или добавьте IP в местный белый список.");
             }
             selected
         };
@@ -1578,13 +1662,10 @@ impl App {
             self.command(34);
             return;
         }
-        if action == CTX_UNBLOCK
-            && self.tab == Tab::Blocked
-            && self.table.selected_source() == Some(SOURCE_CENTRAL)
-        {
+        if action == CTX_UNBLOCK && self.tab == Tab::Cloud {
             info(
                 self.hwnd,
-                "Запись получена с центрального сервера. Измените её в веб-панели.",
+                "Снимите запрет у источника или добавьте IP в местный белый список.",
             );
             return;
         }
@@ -1609,13 +1690,74 @@ impl App {
     }
     fn command(&mut self, id: usize) {
         let req = match id {
-            10..=14 => {
-                self.tab = TABS[id - 10];
+            10..=15 => {
+                if self.tab != VIEWS[id - 10] {
+                    self.tab = VIEWS[id - 10];
+                    for field in [30, 31, 32] {
+                        put(self.child(field), "");
+                    }
+                    unsafe {
+                        let hint = if self.tab == Tab::Allow {
+                            "IP-адрес или сеть CIDR"
+                        } else {
+                            "IPv4 или IPv6"
+                        };
+                        SendMessageW(
+                            self.child(31),
+                            EM_SETCUEBANNER,
+                            0,
+                            wide(hint).as_ptr() as isize,
+                        );
+                        SendMessageW(
+                            self.child(32),
+                            EM_SETCUEBANNER,
+                            0,
+                            wide("Бессрочно").as_ptr() as isize,
+                        );
+                    }
+                    self.layout();
+                }
                 self.refresh();
+                if matches!(self.tab, Tab::Allow | Tab::Deny) && self.snap.is_some() {
+                    unsafe {
+                        SetFocus(self.child(31));
+                    }
+                }
                 return;
             }
             100..=112 => {
                 self.module(id - 100);
+                return;
+            }
+            CMD_ADD_IP => {
+                self.command(12);
+                return;
+            }
+            CMD_MODE_MENU => {
+                unsafe {
+                    let popup = mode_menu();
+                    let mut r = RECT::default();
+                    GetWindowRect(self.child(CMD_MODE_MENU as i32), &mut r);
+                    let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
+                    for cmd in CMD_MODE_OBSERVE..=CMD_MODE_CLEANUP {
+                        if mode_from_command(cmd) == mode {
+                            CheckMenuItem(popup, cmd as u32, MF_BYCOMMAND | MF_CHECKED);
+                        }
+                    }
+                    let selection = TrackPopupMenu(
+                        popup,
+                        TPM_RIGHTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+                        r.right,
+                        r.bottom,
+                        0,
+                        self.hwnd,
+                        null(),
+                    );
+                    DestroyMenu(popup);
+                    if selection != 0 {
+                        self.command(selection as usize);
+                    }
+                }
                 return;
             }
             20 => Request::Status,
@@ -1658,13 +1800,15 @@ impl App {
                 if unsafe {
                     MessageBoxW(
                         self.hwnd,
-                        w!("Безопасно включить Брандмауэр Windows на всех профилях (Domain, Private, Public)?\n\nПеред включением будет установлено действие по умолчанию «Разрешить» (Allow) для входящих и исходящих соединений — RDP и все рабочие сервисы останутся доступны, а запрещающие правила RustGuard начнут действовать мгновенно."),
-                        w!("Безопасное включение Windows Firewall"),
-                        MB_YESNO | MB_ICONQUESTION,
+                        w!(
+                            "Включить все профили брандмауэра Windows с текущими правилами?\n\nЕсли входящие подключения запрещены, вы можете потерять доступ по RDP. Сначала проверьте разрешающие правила и резервный доступ."
+                        ),
+                        w!("Включение брандмауэра Windows"),
+                        MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
                     )
                 } == IDYES
                 {
-                    Request::EnableFirewallSafely
+                    Request::EnableFirewallPreservePolicy
                 } else {
                     return;
                 }
@@ -1708,6 +1852,7 @@ impl App {
                 }
                 return;
             }
+            CMD_SYNC_NOW => Request::CentralSyncNow,
             CMD_CENTRAL => {
                 if self.snap.is_none() {
                     info(
@@ -1791,8 +1936,10 @@ impl App {
                 if unsafe {
                     MessageBoxW(
                         self.hwnd,
-                        w!("Снять все активные блокировки и очистить чёрный список?\n\nВсе управляемые правила блокировки будут очищены."),
-                        w!("Снять все блокировки"),
+                        w!(
+                            "Снять местные блокировки и очистить местный чёрный список?\n\nОблачные блокировки сохранятся."
+                        ),
+                        w!("Снять мои блокировки"),
                         MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
                     )
                 } == IDYES
@@ -1975,6 +2122,14 @@ fn show_table_context_menu(
             );
             AppendMenuW(popup, MF_SEPARATOR, 0, null());
             match tab {
+                Tab::Cloud => {
+                    AppendMenuW(
+                        popup,
+                        net_flag,
+                        CTX_ALLOW as usize,
+                        wide("Добавить в местный белый список").as_ptr(),
+                    );
+                }
                 Tab::Blocked => {
                     AppendMenuW(
                         popup,
@@ -2056,7 +2211,7 @@ fn show_tray_context_menu(h: HWND) -> u32 {
             popup,
             MF_STRING,
             TRAY_SYNC as usize,
-            wide("Синхронизировать").as_ptr(),
+            wide("Сверить правила брандмауэра").as_ptr(),
         );
         AppendMenuW(popup, MF_SEPARATOR, 0, null());
         AppendMenuW(popup, MF_STRING, TRAY_EXIT as usize, wide("Выход").as_ptr());
@@ -2078,12 +2233,17 @@ fn show_tray_context_menu(h: HWND) -> u32 {
 // Refuse nested state borrows when controls synchronously notify the owner.
 extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
+        if msg == WM_CTLCOLORSTATIC {
+            SetTextColor(wp as HDC, 0x695f57);
+            SetBkMode(wp as HDC, TRANSPARENT as i32);
+            return GetSysColorBrush(COLOR_WINDOW) as isize;
+        }
         if msg == WM_GETMINMAXINFO {
             let scale = dpi::system_dpi() as f32 / 96.;
             let limits = &mut *(lp as *mut MINMAXINFO);
             limits.ptMinTrackSize = POINT {
-                x: (940. * scale) as i32,
-                y: (535. * scale) as i32,
+                x: (875. * scale) as i32,
+                y: (565. * scale) as i32,
             };
             return 0;
         }
@@ -2095,7 +2255,7 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                 let Some(a) = state.as_mut() else {
                     return false;
                 };
-                if !a.force_exit && a.interactive && a.prefs.minimize_to_tray_on_close {
+                if !a.force_exit && a.interactive {
                     a.ensure_tray_icon()
                 } else {
                     false
@@ -2213,31 +2373,24 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                         && !a.update_started
                         && a.update_rx.is_none()
                         && a.prefs.auto_check_updates
+                        && Instant::now() >= a.next_update_check
                     {
-                        let due = match a.last_update_check {
-                            None => a.started_at.elapsed() >= Duration::from_secs(15),
-                            Some(last) => last.elapsed() >= Duration::from_secs(6 * 3600),
-                        };
-                        if due {
-                            a.start_update_check(false);
-                        }
+                        a.start_update_check(false);
                     }
 
                     if let Some(rx) = &a.update_rx {
                         match rx.try_recv() {
                             Ok((manual, res)) => {
                                 a.update_rx = None;
-                                a.last_update_check = Some(Instant::now());
-                                update_event = Some((
-                                    manual,
-                                    res,
-                                    a.prefs.auto_install_updates,
-                                    a.elevated,
-                                ));
+                                let interval = if res.is_err() { 15 * 60 } else { 6 * 3600 };
+                                a.next_update_check =
+                                    Instant::now() + Duration::from_secs(interval);
+                                update_event =
+                                    Some((manual, res, a.prefs.auto_install_updates, a.elevated));
                             }
                             Err(mpsc::TryRecvError::Disconnected) => {
                                 a.update_rx = None;
-                                a.last_update_check = Some(Instant::now());
+                                a.next_update_check = Instant::now() + Duration::from_secs(15 * 60);
                             }
                             Err(mpsc::TryRecvError::Empty) => {}
                         }
@@ -2298,10 +2451,9 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                     });
                                     PostMessageW(h, WM_CLOSE, 0, 0);
                                 }
-                                Err(err) if manual => {
+                                Err(err) => {
                                     info(h, &format!("Ошибка запуска обновления:\n\n{err}"));
                                 }
-                                Err(_) => {}
                             }
                         }
                     }
@@ -2319,6 +2471,17 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                             &format!("Не удалось проверить обновления с GitHub:\n\n{err}"),
                         );
                     }
+                    Err(err) => APP.with(|cell| {
+                        if let Ok(mut state) = cell.try_borrow_mut()
+                            && let Some(a) = state.as_mut()
+                            && a.prefs.tray_notifications
+                        {
+                            a.show_tray_balloon(
+                                "RustGuard — проверка обновлений",
+                                &format!("{err} Повтор через 15 минут."),
+                            );
+                        }
+                    }),
                     _ => {}
                 }
             }
@@ -2348,8 +2511,48 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
             match msg {
                 WM_SIZE if wp != SIZE_MINIMIZED as usize => a.layout(),
                 WM_PAINT => a.paint(),
+                WM_PRINTCLIENT => a.draw(wp as HDC),
                 WM_NOTIFY if lp != 0 => {
                     let hdr = &*(lp as *const NMHDR);
+                    if hdr.hwndFrom == a.table.hwnd() && hdr.code == LVN_ITEMCHANGED {
+                        a.update_remove_button();
+                        return Some(0);
+                    }
+                    if hdr.hwndFrom == a.table.hwnd() && hdr.code == LVN_GETEMPTYMARKUP {
+                        let empty = &mut *(lp as *mut NMLVEMPTYMARKUP);
+                        empty.dwFlags = EMF_CENTERED;
+                        let hint = if a.snap.is_none() {
+                            "Нет данных от службы GuardObserver"
+                        } else if !read(a.child(30)).trim().is_empty() {
+                            "По вашему запросу ничего не найдено"
+                        } else {
+                            match a.tab {
+                                Tab::Blocked => "Нет местных блокировок",
+                                Tab::Cloud => {
+                                    let central = &a.snap.as_ref().unwrap().status["central"];
+                                    if central["enabled"] != true {
+                                        "Подключите центральный сервер в настройках"
+                                    } else if central["pull_lists"] == false {
+                                        "В настройках сервера отключено получение списков"
+                                    } else if central["last_error"].is_string() {
+                                        "Ошибка обмена. Подробности в настройках сервера"
+                                    } else if central["last_sync_at"].is_null() {
+                                        "Ожидание первой синхронизации"
+                                    } else {
+                                        "Нет облачных IP для блокировки"
+                                    }
+                                }
+                                Tab::Allow => "Введите доверенный IP-адрес или сеть в поле ниже",
+                                Tab::Deny => {
+                                    "Введите IP-адрес ниже. Пустой срок означает бессрочный запрет."
+                                }
+                                Tab::History => "Событий пока нет",
+                                Tab::ServiceLog => "Журнал службы пуст",
+                            }
+                        };
+                        copy_utf16_truncated(&mut empty.szMarkup, hint);
+                        return Some(1);
+                    }
                     if hdr.hwndFrom == a.table.hwnd() && hdr.code == LVN_COLUMNCLICK {
                         let nmlv = &*(lp as *const NMLISTVIEW);
                         if nmlv.iSubItem >= 0 {
@@ -2374,9 +2577,9 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     let hover = sidebar::hit_grid(
                         x,
                         y,
-                        a.px(14),
-                        a.px(64),
-                        a.client_w - a.px(28),
+                        a.px(GRID_X),
+                        a.px(GRID_Y),
+                        a.client_w - a.px(GRID_X * 2),
                         a.scale,
                     );
                     a.update_hover(hover);
@@ -2390,9 +2593,9 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if let Some(i) = sidebar::hit_grid(
                         x,
                         y,
-                        a.px(14),
-                        a.px(64),
-                        a.client_w - a.px(28),
+                        a.px(GRID_X),
+                        a.px(GRID_Y),
+                        a.client_w - a.px(GRID_X * 2),
                         a.scale,
                     ) {
                         a.module(i);
@@ -2456,7 +2659,7 @@ fn launch_with_options(
             hInstance: module,
             hIcon: load_app_icon(false),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-            hbrBackground: GetSysColorBrush(COLOR_BTNFACE),
+            hbrBackground: GetSysColorBrush(COLOR_WINDOW),
             lpszClassName: w!("RustGuardDesktop"),
             ..Default::default()
         };
@@ -2468,8 +2671,8 @@ fn launch_with_options(
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            (1080. * scale) as i32,
-            (645. * scale) as i32,
+            (966. * scale) as i32,
+            (700. * scale) as i32,
             null_mut(),
             menu(elevated),
             module,
@@ -2500,17 +2703,17 @@ fn launch_with_options(
         if !tray_hidden {
             ShowWindow(h, SW_SHOW);
             UpdateWindow(h);
-            let reqs = service_dlg::offer_default_install_if_missing(h);
-            if !reqs.is_empty() {
-                APP.with(|cell| {
-                    if let Ok(state) = cell.try_borrow()
-                        && let Some(a) = state.as_ref()
-                    {
-                        for req in reqs {
-                            a.send_or_warn(req);
-                        }
-                    }
-                });
+        }
+        if interactive {
+            match service_dlg::ensure_default_service(h) {
+                Ok(true) => {
+                    PostMessageW(h, WM_COMMAND, 20, 0);
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    ShowWindow(h, SW_SHOW);
+                    info(h, &format!("Не удалось запустить защиту.\n{err}"));
+                }
             }
         }
         let mut msg = MSG::default();
@@ -2589,7 +2792,11 @@ mod tests {
                                 "desired": ["192.0.2.3"],
                                 "details": [{"ip": "192.0.2.3", "source": "auto", "protocol": "rdp", "until": 3600}]
                             },
-                            "lists": {"allow": [], "deny": {}, "trusted_config": []},
+                            "lists": {
+                                "allow": ["192.0.2.0/28"],
+                                "deny": {"198.51.100.15": null},
+                                "trusted_config": []
+                            },
                             "history": []
                         }),
                         _ => panic!("unexpected call: {q:?}"),
@@ -2604,14 +2811,82 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            for i in [11, 12, 13, 14, 10] {
+            unsafe {
+                let lists = GetSubMenu(GetMenu(h), 2);
+                assert_eq!(GetMenuItemCount(lists), 2);
+                assert_eq!(GetMenuItemID(lists, 0), 11);
+                assert_eq!(GetMenuItemID(lists, 1), 12);
+                assert!(GetDlgItem(h, 11).is_null());
+                assert!(GetDlgItem(h, 12).is_null());
+                SendMessageW(h, WM_COMMAND, CMD_ADD_IP, 0);
+                assert_ne!(
+                    GetWindowLongW(GetDlgItem(h, 32), GWL_STYLE) as u32 & WS_VISIBLE,
+                    0
+                );
+            }
+            for i in [15, 11, 12, 13, 14, 10] {
                 unsafe {
                     SendMessageW(h, WM_COMMAND, i, 0);
                 }
                 APP.with(|a| {
                     let app = a.borrow();
                     let app = app.as_ref().unwrap();
-                    assert_eq!(app.tab, TABS[i - 10]);
+                    assert_eq!(app.tab, VIEWS[i - 10]);
+                    let visible = |id| unsafe {
+                        GetWindowLongW(app.child(id), GWL_STYLE) as u32 & WS_VISIBLE != 0
+                    };
+                    for id in [10, 15, 13, 14] {
+                        assert!(visible(id));
+                        let checked = unsafe { SendMessageW(app.child(id), BM_GETCHECK, 0, 0) };
+                        assert_eq!(checked != 0, id as usize == i);
+                    }
+                    for id in [11, 12] {
+                        let state =
+                            unsafe { GetMenuState(GetSubMenu(GetMenu(h), 2), id, MF_BYCOMMAND) };
+                        assert_eq!(state & MF_CHECKED != 0, id as usize == i);
+                    }
+                    if matches!(i, 11 | 12) {
+                        use windows_sys::Win32::UI::Controls::{
+                            LVIS_SELECTED, LVITEMW, LVM_SETITEMSTATE,
+                        };
+                        let allow = i == 11;
+                        let ip = if allow {
+                            "192.0.2.0/28"
+                        } else {
+                            "198.51.100.15"
+                        };
+                        put(app.child(31), ip);
+                        let row = LVITEMW {
+                            state: LVIS_SELECTED,
+                            stateMask: LVIS_SELECTED,
+                            ..Default::default()
+                        };
+                        unsafe {
+                            SendMessageW(
+                                app.table.hwnd(),
+                                LVM_SETITEMSTATE,
+                                0,
+                                &row as *const _ as isize,
+                            );
+                        }
+                        for add in [true, false] {
+                            assert_eq!(
+                                app.change(add).unwrap(),
+                                Request::Change {
+                                    allow,
+                                    add,
+                                    value: ip.into(),
+                                    seconds: None,
+                                }
+                            );
+                        }
+                    }
+                    assert_eq!(visible(31), matches!(i, 11 | 12));
+                    assert_eq!(visible(36), i == 12);
+                    assert_eq!(visible(CMD_ADD_IP as i32), i == 10);
+                    assert_eq!(visible(CMD_SYNC_NOW as i32), i == 15);
+                    assert_eq!(visible(CMD_CENTRAL as i32), i == 15);
+                    assert!(read(app.child(CMD_MODE_MENU as i32)).contains("Наблюдение"));
                     assert!(read(app.child(40)).contains("Служба подключена"));
                     assert_eq!(
                         app.snap.as_ref().unwrap().status["protocols"]
@@ -2626,7 +2901,7 @@ mod tests {
                             for cid in [31, 32, 36, 33, 34] {
                                 assert_eq!(IsWindowEnabled(app.child(cid)), 0);
                             }
-                            assert_ne!(IsWindowEnabled(app.child(21)), 0);
+                            assert_ne!(IsWindowEnabled(app.child(CMD_MODE_MENU as i32)), 0);
                         }
                     }
                 });
@@ -2644,6 +2919,7 @@ mod tests {
         assert_eq!(mode_from_command(999), None);
 
         assert_eq!(default_csv_filename(Tab::Blocked), "rustguard-blocked.csv");
+        assert_eq!(default_csv_filename(Tab::Cloud), "rustguard-cloud.csv");
         assert_eq!(default_csv_filename(Tab::Allow), "rustguard-allow.csv");
         assert_eq!(default_csv_filename(Tab::Deny), "rustguard-deny.csv");
         assert_eq!(default_csv_filename(Tab::History), "rustguard-history.csv");

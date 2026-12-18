@@ -50,7 +50,7 @@ impl Monitor {
         db.prune(since)?;
         let mut trusted = cfg.trusted;
         trusted.extend(db.lists(now)?.allow);
-        if cfg.central.pull_lists {
+        if cfg.central.enabled && cfg.central.pull_lists {
             trusted.extend(db.central_lists(now)?.allow);
         }
         let mut engine = Engine::new(cfg.policy, trusted);
@@ -284,6 +284,30 @@ fn run_traffic_probe(json_output: bool) -> Result<()> {
     Ok(())
 }
 
+/// Never register LocalSystem to run out of a removable or user-writable ZIP directory.
+fn bootstrap_service(config: std::path::PathBuf) -> Result<()> {
+    let source = std::env::current_exe()?;
+    let dir = std::path::PathBuf::from(
+        std::env::var_os("ProgramFiles").context("ProgramFiles is unavailable")?,
+    )
+    .join("RustGuard");
+    std::fs::create_dir_all(&dir)?;
+    let core = dir.join("guard-core.exe");
+    if source == core {
+        return svc_install(config, false, false, true, None, None, None);
+    }
+    std::fs::copy(&source, &core)?;
+    let status = std::process::Command::new(core)
+        .args(["svc", "install"])
+        .arg(config)
+        .status()?;
+    anyhow::ensure!(
+        status.success(),
+        "GuardObserver installation failed: {status}"
+    );
+    Ok(())
+}
+
 fn svc_install(
     path: std::path::PathBuf,
     manual: bool,
@@ -453,10 +477,10 @@ mod tests {
         let path = dir.join("nested").join("guard.toml");
         local("init", path.clone(), vec![])?;
         assert!(path.exists());
-        assert_eq!(load(&path)?.firewall, config::Mode::Observe);
+        assert_eq!(load(&path)?.firewall, config::Mode::Enforce);
         assert!(local("init", path.clone(), vec![]).is_err());
         local("init-force", path.clone(), vec![])?;
-        assert_eq!(load(&path)?.firewall, config::Mode::Observe);
+        assert_eq!(load(&path)?.firewall, config::Mode::Enforce);
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

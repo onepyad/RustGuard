@@ -676,6 +676,14 @@ function renderAgents() {
     const enabledCount = Array.isArray(a.protocols)
       ? a.protocols.filter(p => p && p.enabled).length
       : 0;
+    const report = a.ban_status;
+    const profile = state.profiles.find(p => p.id === a.profile_id);
+    const issue = !a.last_seen_at ? 'Ожидание подключения'
+      : a.mode !== 'enforce' ? 'Применение выключено'
+      : profile && !profile.share_bans ? 'Обмен запрещён профилем'
+      : report && !report.share_bans ? 'Отправка IP выключена'
+      : report && !report.pull_lists ? 'Приём IP выключен'
+      : !report ? 'Обновите клиент' : '';
     const statusHtml = a.online
       ? '<span class="dot dot-on"></span> <span style="color:var(--green)">Онлайн</span>'
       : '<span class="dot dot-off"></span> <span class="muted">Офлайн</span>';
@@ -686,7 +694,7 @@ function renderAgents() {
           <div class="small muted">${esc(fmtRelative(a.last_seen_at))}</div>
         </td>
         <td>
-          <div style="font-weight:600">${esc(a.name)}</div>
+          <div style="font-weight:600">№${esc(a.id)} · ${esc(a.name)}</div>
           <div class="small muted mono">${esc(a.hostname || 'ожидает подключения')}</div>
         </td>
         <td><span class="badge badge-blue">${esc(a.group_name)}</span></td>
@@ -695,10 +703,14 @@ function renderAgents() {
           <div class="small">${esc(a.os_version || '—')}</div>
           <div class="small muted">${a.agent_version ? 'v' + esc(a.agent_version) : ''}</div>
         </td>
-        <td>${modeBadge(a.mode)}</td>
+        <td>${modeBadge(a.mode)}<div class="small muted">Модулей ${esc(enabledCount)}</div></td>
         <td>
-          <div>Банов: <b>${esc(a.desired_count)}</b></div>
-          <div class="small muted">Модулей вкл.: ${esc(enabledCount)}</div>
+          ${report
+            ? '<div>Мои IP <b>' + esc(report.local_applied) + '</b> · Облачные <b>' + esc(report.cloud_applied) + '</b></div>'
+            : '<div>По правилам <b>' + esc(a.desired_count) + '</b></div>'}
+          ${issue
+            ? '<div class="small" style="color:var(--amber)">' + esc(issue) + '</div>'
+            : '<div class="small muted">На сервере ' + esc(a.published_bans) + '</div>'}
         </td>
         <td>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
@@ -939,12 +951,14 @@ function renderLists() {
   const rows = filtered.map(item => `
     <tr>
       <td class="mono" style="font-weight:600">${esc(item.address)}</td>
-      <td><span class="badge badge-blue">${esc(item.scope)}</span></td>
+      <td><span class="badge badge-blue">${esc(item.scope.startsWith('@agent:') ? 'Все клиенты' : item.scope)}</span></td>
       <td>${item.expires ? esc(fmtTime(item.expires)) : '<span class="badge badge-gray">Бессрочно</span>'}</td>
-      <td class="small muted">${esc(item.source)}</td>
+      <td class="small muted">${esc(item.source.replace(/^shared:/, 'Клиент '))}</td>
       <td class="small">${esc(item.comment || '—')}</td>
       <td class="small muted">${esc(fmtTime(item.created_at))}</td>
-      <td><button class="btn btn-sm btn-danger" onclick="deleteListItem(${item.id})">Удалить</button></td>
+      <td>${item.scope.startsWith('@agent:')
+        ? '<span class="small muted">Снять на клиенте</span>'
+        : '<button class="btn btn-sm btn-danger" onclick="deleteListItem(' + item.id + ')">Удалить</button>'}</td>
     </tr>
   `).join('') || '<tr><td colspan="7" class="muted">Список пуст</td></tr>';
 
@@ -1115,7 +1129,7 @@ function renderProfiles() {
           <div class="field" style="margin-bottom:16px">
             <label class="checkbox-row">
               <input id="pf-share" type="checkbox" ${sel.share_bans ? 'checked' : ''}>
-              <span><b>Распространять локальные баны на весь парк</b> (share_bans — автобаны с любого сервера этого профиля автоматически добавляются в глобальный Deny-список, с учётом Allow-списка)</span>
+              <span><b>Распространять локальные баны на весь парк</b> (share_bans — ручные и автоматические блокировки передаются другим агентам с учётом белого списка)</span>
             </label>
           </div>
 
@@ -1205,10 +1219,10 @@ async function createNewProfile() {
       method: 'POST',
       body: JSON.stringify({
         name: name.trim(),
-        mode: 'observe',
+        mode: 'enforce',
         poll_secs: 2,
         retention_secs: 604800,
-        share_bans: false,
+        share_bans: true,
         protocols: baseProtocols
       })
     });

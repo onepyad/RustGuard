@@ -25,6 +25,10 @@ impl Reconciler {
         Self { applied }
     }
 
+    pub fn is_applied(&self, ip: &IpAddr) -> bool {
+        self.applied.contains(ip)
+    }
+
     /// Apply additions before removals. Each failure leaves the corresponding
     /// cached entry unchanged, so pending differences retry on the next sync.
     pub fn sync<F: Firewall>(

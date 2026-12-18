@@ -6,19 +6,15 @@ use crate::request::Request;
 use serde_json::Value;
 use std::{
     cell::RefCell,
-    ffi::{OsStr, OsString},
+    ffi::OsStr,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    path::{Path, PathBuf},
+    path::PathBuf,
     ptr::{null, null_mut},
     time::{Duration, Instant},
 };
 use windows_service::{
     Error as WinSvcError,
-    service::{
-        ServiceAccess, ServiceAction, ServiceActionType, ServiceErrorControl,
-        ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType,
-        ServiceState, ServiceType,
-    },
+    service::{ServiceAccess, ServiceState},
     service_manager::{ServiceManager, ServiceManagerAccess},
 };
 use windows_sys::{
@@ -42,7 +38,6 @@ use windows_sys::{
             },
         },
         UI::{
-            Controls::Dialogs::*,
             Input::KeyboardAndMouse::EnableWindow,
             Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW, ShellExecuteW},
             WindowsAndMessaging::*,
@@ -52,11 +47,6 @@ use windows_sys::{
 };
 
 const SERVICE_NAME: &str = "GuardObserver";
-const SERVICE_DISPLAY_NAME: &str = "RustGuard Observer Service";
-const SERVICE_DESCRIPTION: &str =
-    "Monitors authentication logs and enforces RustGuard IP blocking rules";
-const DEFAULT_CONFIG_TOML: &str = include_str!("../../guard.example.toml");
-
 const ERROR_ACCESS_DENIED_CODE: i32 = 5;
 const ERROR_SERVICE_DOES_NOT_EXIST_CODE: i32 = 1060;
 const ERROR_CANCELLED_CODE: i32 = 1223;
@@ -346,6 +336,9 @@ pub fn current_rdp_client_ip() -> Option<IpAddr> {
 /// Returns `true` if `ip` is covered by `lists["allow"]`, `lists["trusted_config"]`, or `lists["central_allow"]`.
 pub fn is_ip_trusted(ip: IpAddr, snap: &Snapshot) -> bool {
     for key in ["allow", "trusted_config", "central_allow"] {
+        if key == "central_allow" && snap.status["central"]["pull_lists"] == false {
+            continue;
+        }
         if let Some(arr) = snap.lists[key].as_array() {
             for entry in arr.iter().filter_map(Value::as_str) {
                 if let Ok(net) = entry.trim().parse::<guard_core::Network>()
@@ -669,248 +662,6 @@ impl From<WinSvcError> for ScmOpError {
     }
 }
 
-fn validate_config_path(raw: &str) -> Result<PathBuf, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Укажите путь к файлу конфигурации guard.toml.".into());
-    }
-    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
-        return Err("Сетевой путь не поддерживается. Укажите локальный путь к guard.toml.".into());
-    }
-    let path = PathBuf::from(trimmed);
-    if !path.is_absolute() {
-        return Err("Укажите абсолютный путь к файлу конфигурации (например, C:\\ProgramData\\RustGuard\\guard.toml).".into());
-    }
-    Ok(path)
-}
-
-fn ensure_config_file(path: &Path) -> Result<(), ScmOpError> {
-    if path.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-        && let Err(e) = std::fs::create_dir_all(parent)
-    {
-        if e.raw_os_error() == Some(ERROR_ACCESS_DENIED_CODE) {
-            return Err(ScmOpError::AccessDenied);
-        }
-        return Err(ScmOpError::Message(format!(
-            "Не удалось создать каталог {}: {e}",
-            parent.display()
-        )));
-    }
-    if let Err(e) = std::fs::write(path, DEFAULT_CONFIG_TOML) {
-        if e.raw_os_error() == Some(ERROR_ACCESS_DENIED_CODE) {
-            return Err(ScmOpError::AccessDenied);
-        }
-        return Err(ScmOpError::Message(format!(
-            "Не удалось создать файл конфигурации {}: {e}",
-            path.display()
-        )));
-    }
-    Ok(())
-}
-
-fn install_or_reinstall_direct(
-    config_path: &Path,
-    auto_boot: bool,
-    start_now: bool,
-    reinstall: bool,
-) -> Result<String, ScmOpError> {
-    let exe = find_guard_core_exe().map_err(ScmOpError::Message)?;
-    ensure_config_file(config_path)?;
-    let manager = ServiceManager::local_computer(
-        None::<&str>,
-        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-    )?;
-    let start_type = if auto_boot {
-        ServiceStartType::AutoStart
-    } else {
-        ServiceStartType::OnDemand
-    };
-    let info = ServiceInfo {
-        name: OsString::from(SERVICE_NAME),
-        display_name: OsString::from(SERVICE_DISPLAY_NAME),
-        service_type: ServiceType::OWN_PROCESS,
-        start_type,
-        error_control: ServiceErrorControl::Normal,
-        executable_path: exe,
-        launch_arguments: vec![
-            OsString::from("service"),
-            config_path.as_os_str().to_os_string(),
-        ],
-        dependencies: vec![],
-        account_name: None,
-        account_password: None,
-    };
-
-    let service = if reinstall {
-        match manager.open_service(
-            SERVICE_NAME,
-            ServiceAccess::QUERY_STATUS
-                | ServiceAccess::STOP
-                | ServiceAccess::CHANGE_CONFIG
-                | ServiceAccess::START,
-        ) {
-            Ok(existing) => {
-                if let Ok(st) = existing.query_status()
-                    && st.current_state != ServiceState::Stopped
-                {
-                    let _ = existing.stop();
-                    if !wait_for_state(&existing, ServiceState::Stopped, Duration::from_secs(10)) {
-                        return Err(ScmOpError::Message(
-                            "Не удалось дождаться остановки службы перед переустановкой.".into(),
-                        ));
-                    }
-                }
-                existing.change_config(&info)?;
-                existing
-            }
-            Err(WinSvcError::Winapi(io))
-                if io.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST_CODE) =>
-            {
-                manager.create_service(
-                    &info,
-                    ServiceAccess::CHANGE_CONFIG
-                        | ServiceAccess::START
-                        | ServiceAccess::QUERY_STATUS,
-                )?
-            }
-            Err(e) => return Err(e.into()),
-        }
-    } else {
-        manager.create_service(
-            &info,
-            ServiceAccess::CHANGE_CONFIG | ServiceAccess::START | ServiceAccess::QUERY_STATUS,
-        )?
-    };
-
-    let _ = service.set_description(SERVICE_DESCRIPTION);
-    let failure_actions = ServiceFailureActions {
-        reset_period: ServiceFailureResetPeriod::After(Duration::from_secs(86_400)),
-        reboot_msg: None,
-        command: None,
-        actions: Some(vec![
-            ServiceAction {
-                action_type: ServiceActionType::Restart,
-                delay: Duration::from_secs(5),
-            },
-            ServiceAction {
-                action_type: ServiceActionType::Restart,
-                delay: Duration::from_secs(10),
-            },
-            ServiceAction {
-                action_type: ServiceActionType::Restart,
-                delay: Duration::from_secs(30),
-            },
-        ]),
-    };
-    let _ = service.update_failure_actions(failure_actions);
-    let _ = service.set_failure_actions_on_non_crash_failures(true);
-
-    let mut note = if reinstall {
-        format!(
-            "Служба GuardObserver успешно переустановлена.\r\nКонфигурация: {}",
-            config_path.display()
-        )
-    } else {
-        format!(
-            "Служба GuardObserver успешно установлена.\r\nКонфигурация: {}",
-            config_path.display()
-        )
-    };
-    if start_now {
-        service.start(&[] as &[&OsStr])?;
-        if wait_for_state(&service, ServiceState::Running, Duration::from_secs(6)) {
-            note.push_str("\r\nСостояние: Запущена.");
-        } else {
-            note.push_str("\r\nКоманда запуска отправлена (служба запускается).");
-        }
-    }
-    Ok(note)
-}
-
-fn install_or_reinstall_service(
-    parent: HWND,
-    config_path: &Path,
-    auto_boot: bool,
-    start_now: bool,
-    reinstall: bool,
-) -> Result<String, String> {
-    match install_or_reinstall_direct(config_path, auto_boot, start_now, reinstall) {
-        Ok(msg) => Ok(msg),
-        Err(ScmOpError::Message(e)) => Err(e),
-        Err(ScmOpError::AccessDenied) => {
-            let desc = if reinstall {
-                "Переустановка службы GuardObserver"
-            } else {
-                "Установка службы GuardObserver"
-            };
-            if !confirm_uac_elevation(parent, desc) {
-                return Err("Операция отменена.".into());
-            }
-            let mut args = vec![
-                "svc".to_owned(),
-                if reinstall { "reinstall" } else { "install" }.to_owned(),
-                config_path.to_string_lossy().into_owned(),
-            ];
-            if !auto_boot {
-                args.push("--manual".to_owned());
-            }
-            if !start_now {
-                args.push("--no-start".to_owned());
-            }
-            run_elevated_guard_core(parent, &args)?;
-            let status = query_scm_info();
-            Ok(format!(
-                "{}.\r\nКонфигурация: {}\r\nСостояние: {}",
-                if reinstall {
-                    "Служба GuardObserver переустановлена"
-                } else {
-                    "Служба GuardObserver установлена"
-                },
-                config_path.display(),
-                status.label
-            ))
-        }
-    }
-}
-
-fn uninstall_service_direct() -> Result<String, ScmOpError> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
-    let service = manager.open_service(
-        SERVICE_NAME,
-        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-    )?;
-    if let Ok(st) = service.query_status()
-        && st.current_state != ServiceState::Stopped
-    {
-        let _ = service.stop();
-        if !wait_for_state(&service, ServiceState::Stopped, Duration::from_secs(10)) {
-            return Err(ScmOpError::Message(
-                "Не удалось дождаться остановки службы перед удалением.".into(),
-            ));
-        }
-    }
-    service.delete()?;
-    Ok("Служба GuardObserver удалена из диспетчера служб Windows.".into())
-}
-
-fn uninstall_service(parent: HWND) -> Result<String, String> {
-    match uninstall_service_direct() {
-        Ok(msg) => Ok(msg),
-        Err(ScmOpError::Message(e)) => Err(e),
-        Err(ScmOpError::AccessDenied) => {
-            if !confirm_uac_elevation(parent, "Удаление службы GuardObserver") {
-                return Err("Операция отменена.".into());
-            }
-            run_elevated_guard_core(parent, &["svc".into(), "uninstall".into()])?;
-            Ok("Служба GuardObserver удалена из диспетчера служб Windows.".into())
-        }
-    }
-}
-
 fn start_service_direct() -> Result<String, ScmOpError> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let service = manager.open_service(
@@ -1015,54 +766,33 @@ fn restart_service(parent: HWND) -> Result<String, String> {
     }
 }
 
-/// First-run prompt when the GUI starts and `GuardObserver` is not yet installed.
-/// Installs and starts the service with default settings if confirmed.
-pub fn offer_default_install_if_missing(parent: HWND) -> Vec<Request> {
-    let scm = query_scm_info();
-    if scm.installed {
-        return Vec::new();
+/// Only SCM's explicit "service does not exist" permits first-run registration.
+/// A running console (including an administrator-only pipe) owns monitoring too.
+pub fn ensure_default_service(parent: HWND) -> Result<bool, String> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| scm_error_text(&e))?;
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(_) => return Ok(false),
+        Err(WinSvcError::Winapi(io))
+            if io.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST_CODE) => {}
+        Err(e) => return Err(scm_error_text(&e)),
     }
-    let default_cfg = default_config_path();
-    let msg = format!(
-        "Служба Windows «{SERVICE_NAME}» не установлена.\n\nУстановить и запустить службу по умолчанию сейчас?\nКонфигурация: {}\n\n• Да — установить и запустить по умолчанию\n• Нет — открыть окно настройки службы\n• Отмена — продолжить без установки",
-        default_cfg.display()
-    );
-    let choice = unsafe {
-        MessageBoxW(
-            parent,
-            wide(&msg).as_ptr(),
-            w!("RustGuard — Установка службы"),
-            MB_YESNOCANCEL | MB_ICONQUESTION,
-        )
-    };
-    match choice {
-        IDYES => match install_or_reinstall_service(parent, &default_cfg, true, true, false) {
-            Ok(ok_msg) => {
-                unsafe {
-                    MessageBoxW(
-                        parent,
-                        wide(&ok_msg).as_ptr(),
-                        w!("RustGuard — Служба установлена"),
-                        MB_OK | MB_ICONINFORMATION,
-                    );
-                }
-                vec![Request::Status]
-            }
-            Err(err_msg) => {
-                unsafe {
-                    MessageBoxW(
-                        parent,
-                        wide(&err_msg).as_ptr(),
-                        w!("RustGuard — Установка службы"),
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
-                Vec::new()
-            }
-        },
-        IDNO => show(parent, None, "Служба не установлена."),
-        _ => Vec::new(),
+    match client::call_sync(&Request::Status) {
+        Ok(_) => return Ok(false),
+        Err(e)
+            if e.downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(_) => return Ok(false),
     }
+    run_elevated_guard_core(
+        parent,
+        &[
+            "svc".into(),
+            "bootstrap".into(),
+            default_config_path().to_string_lossy().into_owned(),
+        ],
+    )?;
+    Ok(true)
 }
 
 pub(crate) fn format_telemetry(snap: Option<&Snapshot>, error: &str) -> String {
@@ -1073,7 +803,7 @@ pub(crate) fn format_telemetry(snap: Option<&Snapshot>, error: &str) -> String {
             error.trim()
         };
         return format!(
-            "Подключение IPC: отсутствует\r\nПричина: {detail}\r\n\r\nВы можете установить или запустить службу кнопками выше."
+            "Подключение IPC: отсутствует\r\nПричина: {detail}\r\n\r\nПроверьте состояние службы и права администратора."
         );
     };
     let st = &s.status;
@@ -1163,7 +893,7 @@ pub fn confirm_mode_change(parent: HWND, mode: &str) -> bool {
             MB_ICONWARNING,
         ),
         _ => (
-            "Переключить Windows Firewall в режим «Наблюдение»?\n\nСобытия продолжат регистрироваться без создания новых правил блокировки.",
+            "Переключить Windows Firewall в режим «Наблюдение»?\n\nНовые блокировки, запуск команд и отправка Webhook прекратятся. Старые правила RustGuard останутся в брандмауэре. Чтобы их снять, сначала выберите «Очистка».",
             MB_ICONQUESTION,
         ),
     };
@@ -1180,6 +910,23 @@ pub fn confirm_mode_change(parent: HWND, mode: &str) -> bool {
 /// Confirms switching Firewall mode and guards against RDP self-lockout when enabling `enforce`.
 /// Returns the ordered list of IPC requests to send (empty if cancelled).
 pub fn confirm_mode_switch(parent: HWND, mode: &str, snap: Option<&Snapshot>) -> Vec<Request> {
+    if mode == "observe" && snap.is_some_and(|s| s.status["mode"] == "enforce") {
+        let choice = unsafe {
+            MessageBoxW(
+                parent,
+                w!(
+                    "При переходе в наблюдение снять действующие правила RustGuard?\n\nДа — снять правила блокировки RustGuard и продолжить наблюдение.\nНет — оставить правила в брандмауэре. Они не будут сниматься по таймеру.\nОтмена — сохранить текущий режим.\n\nСписки и история останутся в базе."
+                ),
+                w!("Переход в наблюдение"),
+                MB_YESNOCANCEL | MB_ICONWARNING | MB_DEFBUTTON3,
+            )
+        };
+        return match choice {
+            IDYES => vec![Request::ObserveAfterCleanup],
+            IDNO => vec![Request::SetMode { mode: mode.into() }],
+            _ => Vec::new(),
+        };
+    }
     if mode == "enforce"
         && let Some(s) = snap
         && let Some(my_ip) = current_rdp_client_ip()
@@ -1197,17 +944,7 @@ pub fn confirm_mode_switch(parent: HWND, mode: &str, snap: Option<&Snapshot>) ->
             )
         };
         return match choice {
-            IDYES => vec![
-                Request::Change {
-                    allow: true,
-                    add: true,
-                    value: my_ip.to_string(),
-                    seconds: None,
-                },
-                Request::SetMode {
-                    mode: "enforce".into(),
-                },
-            ],
+            IDYES => vec![Request::EnforceWithTrustedIp { ip: my_ip }],
             IDNO => vec![Request::SetMode {
                 mode: "enforce".into(),
             }],
@@ -1246,39 +983,18 @@ struct Context<'a> {
     snap: Option<&'a Snapshot>,
     error: &'a str,
     font: HFONT,
-    result: RefCell<Vec<Request>>,
     service_touched: RefCell<bool>,
-    installed: RefCell<bool>,
 }
 
-fn read_dlg_text(h: HWND, id: i32) -> String {
-    unsafe {
-        let edit = GetDlgItem(h, id);
-        let len = GetWindowTextLengthW(edit).max(0) as usize;
-        let mut buf = vec![0u16; len + 1];
-        let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
-        String::from_utf16_lossy(&buf[..n.max(0) as usize])
-    }
-}
-
-fn update_scm_controls(h: HWND, c: &Context<'_>) -> ScmInfo {
+fn update_scm_controls(h: HWND) {
     let info = query_scm_info();
-    *c.installed.borrow_mut() = info.installed;
     let status = format!("Служба Windows ({SERVICE_NAME}): {}", info.label);
-    let install_label = if info.installed {
-        "Переустановить службу"
-    } else {
-        "Установить службу"
-    };
     unsafe {
         SetDlgItemTextW(h, 200, wide(&status).as_ptr());
-        SetDlgItemTextW(h, 225, wide(install_label).as_ptr());
-        EnableWindow(GetDlgItem(h, 226), info.installed as i32);
         EnableWindow(GetDlgItem(h, 201), info.installed as i32);
         EnableWindow(GetDlgItem(h, 202), info.installed as i32);
         EnableWindow(GetDlgItem(h, 203), info.installed as i32);
     }
-    info
 }
 
 fn init(h: HWND, c: &Context<'_>) {
@@ -1288,7 +1004,7 @@ fn init(h: HWND, c: &Context<'_>) {
             left: 0,
             top: 0,
             right: px(600),
-            bottom: px(574),
+            bottom: px(342),
         };
         AdjustWindowRectEx(
             &mut rect,
@@ -1309,7 +1025,7 @@ fn init(h: HWND, c: &Context<'_>) {
             height,
             SWP_NOZORDER,
         );
-        SetWindowTextW(h, w!("RustGuard — Управление службой и диагностика"));
+        SetWindowTextW(h, w!("RustGuard — Диагностика службы"));
 
         let control = |id: i32, class: *const u16, label: &str, x, y, w, ht, ex: u32, style: u32| {
             let child = CreateWindowExW(
@@ -1330,239 +1046,74 @@ fn init(h: HWND, c: &Context<'_>) {
             child
         };
 
-        control(200, w!("STATIC"), "", 18, 12, 564, 22, 0, 0);
-
+        control(200, w!("STATIC"), "", 18, 17, 370, 22, 0, 0);
         control(
-            0,
-            w!("STATIC"),
-            "Файл конфигурации службы (создаётся автоматически при отсутствии):",
-            18,
-            38,
-            564,
-            20,
-            0,
-            0,
-        );
-        control(
-            221,
-            w!("EDIT"),
-            "",
-            18,
-            60,
-            462,
-            26,
-            WS_EX_CLIENTEDGE,
-            ES_AUTOHSCROLL as u32 | WS_TABSTOP,
-        );
-        control(222, w!("BUTTON"), "Обзор…", 488, 59, 94, 28, 0, WS_TABSTOP);
-
-        control(
-            223,
-            w!("BUTTON"),
-            "Автозапуск при старте Windows",
-            18,
-            92,
-            260,
-            22,
-            0,
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        );
-        SendDlgItemMessageW(h, 223, BM_SETCHECK, 1, 0);
-        control(
-            224,
-            w!("BUTTON"),
-            "Запустить сразу после установки",
-            288,
-            92,
-            280,
-            22,
-            0,
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        );
-        SendDlgItemMessageW(h, 224, BM_SETCHECK, 1, 0);
-
-        control(
-            225,
-            w!("BUTTON"),
-            "Установить службу",
-            18,
-            122,
-            190,
-            28,
-            0,
-            WS_TABSTOP,
-        );
-        control(
-            226,
-            w!("BUTTON"),
-            "Удалить службу",
-            216,
-            122,
-            150,
-            28,
-            0,
-            WS_TABSTOP,
-        );
-        let audit_btn = control(
             204,
             w!("BUTTON"),
             "Аудит Firewall",
-            374,
-            122,
-            208,
-            28,
-            0,
-            WS_TABSTOP,
-        );
-
-        control(201, w!("BUTTON"), "Запустить", 18, 158, 180, 28, 0, WS_TABSTOP);
-        control(202, w!("BUTTON"), "Остановить", 206, 158, 180, 28, 0, WS_TABSTOP);
-        control(
-            203,
-            w!("BUTTON"),
-            "Перезапустить",
             394,
-            158,
+            12,
             188,
             28,
             0,
             WS_TABSTOP,
         );
-
-        let scm = update_scm_controls(h, c);
-        let initial_cfg = scm
-            .configured_path
-            .unwrap_or_else(|| default_config_path().to_string_lossy().into_owned());
-        SetDlgItemTextW(h, 221, wide(&initial_cfg).as_ptr());
-
         control(
-            0,
-            w!("STATIC"),
-            "Телеметрия и диагностика службы:",
+            201,
+            w!("BUTTON"),
+            "Запустить",
             18,
-            198,
-            564,
-            20,
+            50,
+            180,
+            28,
             0,
-            0,
+            WS_TABSTOP,
         );
+        control(
+            202,
+            w!("BUTTON"),
+            "Остановить",
+            206,
+            50,
+            180,
+            28,
+            0,
+            WS_TABSTOP,
+        );
+        control(
+            203,
+            w!("BUTTON"),
+            "Перезапустить",
+            394,
+            50,
+            188,
+            28,
+            0,
+            WS_TABSTOP,
+        );
+        update_scm_controls(h);
         control(
             205,
             w!("EDIT"),
             &format_telemetry(c.snap, c.error),
             18,
-            220,
+            90,
             564,
-            182,
+            192,
             WS_EX_CLIENTEDGE,
             (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32 | WS_VSCROLL | WS_TABSTOP,
-        );
-
-        control(
-            0,
-            w!("STATIC"),
-            "Режим работы Windows Firewall (переключается без перезапуска службы):",
-            18,
-            414,
-            564,
-            20,
-            0,
-            0,
-        );
-        control(
-            210,
-            w!("BUTTON"),
-            "Наблюдение",
-            18,
-            438,
-            150,
-            24,
-            0,
-            BS_AUTORADIOBUTTON as u32 | WS_GROUP | WS_TABSTOP,
-        );
-        control(
-            211,
-            w!("BUTTON"),
-            "Применение",
-            184,
-            438,
-            150,
-            24,
-            0,
-            BS_AUTORADIOBUTTON as u32 | WS_TABSTOP,
-        );
-        control(
-            212,
-            w!("BUTTON"),
-            "Очистка",
-            350,
-            438,
-            150,
-            24,
-            0,
-            BS_AUTORADIOBUTTON as u32 | WS_TABSTOP,
-        );
-        let current_mode = c.snap.and_then(|s| s.status["mode"].as_str());
-        let active_radio = match current_mode {
-            Some("enforce") => 211,
-            Some("cleanup") => 212,
-            _ => 210,
-        };
-        SendDlgItemMessageW(h, active_radio, BM_SETCHECK, 1, 0);
-
-        control(
-            0,
-            w!("STATIC"),
-            "Перед включением режима «Применение» убедитесь, что ваши доверенные адреса добавлены в белый список.",
-            18,
-            468,
-            564,
-            34,
-            0,
-            0,
-        );
-
-        let apply_btn = control(
-            213,
-            w!("BUTTON"),
-            "Применить режим",
-            18,
-            522,
-            165,
-            30,
-            0,
-            WS_TABSTOP,
         );
         control(
             IDCANCEL,
             w!("BUTTON"),
             "Закрыть",
             462,
-            522,
+            296,
             120,
             30,
             0,
-            BS_DEFPUSHBUTTON as u32 | WS_TABSTOP,
+            WS_TABSTOP,
         );
-
-        let connected = c.snap.is_some();
-        EnableWindow(audit_btn, connected as i32);
-        EnableWindow(apply_btn, connected as i32);
-        for id in [210, 211, 212] {
-            EnableWindow(GetDlgItem(h, id), connected as i32);
-        }
-    }
-}
-
-fn selected_mode(h: HWND) -> &'static str {
-    unsafe {
-        if SendDlgItemMessageW(h, 211, BM_GETCHECK, 0, 0) == 1 {
-            "enforce"
-        } else if SendDlgItemMessageW(h, 212, BM_GETCHECK, 0, 0) == 1 {
-            "cleanup"
-        } else {
-            "observe"
-        }
     }
 }
 
@@ -1590,111 +1141,6 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
             IDCANCEL => {
                 EndDialog(h, 0);
             }
-            222 => {
-                let mut buf = vec![0u16; 32768];
-                let current = read_dlg_text(h, 221);
-                let init_w: Vec<u16> = current.encode_utf16().collect();
-                if init_w.len() < buf.len() {
-                    buf[..init_w.len()].copy_from_slice(&init_w);
-                }
-                let filter: Vec<u16> = "TOML конфигурация (*.toml)\0*.toml\0Все файлы\0*.*\0\0"
-                    .encode_utf16()
-                    .collect();
-                let def_ext = wide("toml");
-                let mut ofn = OPENFILENAMEW {
-                    lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-                    hwndOwner: h,
-                    lpstrFilter: filter.as_ptr(),
-                    lpstrFile: buf.as_mut_ptr(),
-                    nMaxFile: buf.len() as u32,
-                    lpstrDefExt: def_ext.as_ptr(),
-                    Flags: OFN_NOCHANGEDIR,
-                    ..Default::default()
-                };
-                if GetSaveFileNameW(&mut ofn) != 0 {
-                    SetDlgItemTextW(h, 221, buf.as_ptr());
-                }
-            }
-            225 => {
-                let cfg_path = match validate_config_path(&read_dlg_text(h, 221)) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        MessageBoxW(
-                            h,
-                            wide(&err).as_ptr(),
-                            w!("Проверьте путь"),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                        return 1;
-                    }
-                };
-                let reinstall = *c.installed.borrow();
-                let auto_boot = SendDlgItemMessageW(h, 223, BM_GETCHECK, 0, 0) == 1;
-                let start_now = SendDlgItemMessageW(h, 224, BM_GETCHECK, 0, 0) == 1;
-                let prompt = format!(
-                    "{} службу Windows «{SERVICE_NAME}»?\n\nКонфигурация: {}\nАвтозапуск: {}\nЗапуск после установки: {}",
-                    if reinstall {
-                        "Переустановить"
-                    } else {
-                        "Установить"
-                    },
-                    cfg_path.display(),
-                    if auto_boot { "Да" } else { "Нет (вручную)" },
-                    if start_now { "Да" } else { "Нет" }
-                );
-                if MessageBoxW(
-                    h,
-                    wide(&prompt).as_ptr(),
-                    w!("Установка службы"),
-                    MB_YESNO | MB_ICONQUESTION,
-                ) != IDYES
-                {
-                    return 1;
-                }
-                let res = install_or_reinstall_service(h, &cfg_path, auto_boot, start_now, reinstall);
-                update_scm_controls(h, c);
-                match res {
-                    Ok(ok_msg) => {
-                        *c.service_touched.borrow_mut() = true;
-                        SetDlgItemTextW(h, 205, wide(&ok_msg).as_ptr());
-                    }
-                    Err(err_msg) => {
-                        MessageBoxW(
-                            h,
-                            wide(&err_msg).as_ptr(),
-                            w!("Установка службы"),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                }
-            }
-            226 => {
-                if MessageBoxW(
-                    h,
-                    w!("Остановить и удалить службу Windows «GuardObserver»?\n\nФайл конфигурации и база SQLite сохранятся на диске."),
-                    w!("Удаление службы"),
-                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
-                ) != IDYES
-                {
-                    return 1;
-                }
-                let res = uninstall_service(h);
-                update_scm_controls(h, c);
-                match res {
-                    Ok(ok_msg) => {
-                        *c.service_touched.borrow_mut() = true;
-                        SetDlgItemTextW(h, 205, wide(&ok_msg).as_ptr());
-                    }
-                    Err(err_msg) => {
-                        MessageBoxW(
-                            h,
-                            wide(&err_msg).as_ptr(),
-                            w!("Удаление службы"),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                }
-            }
             201..=203 => {
                 let cmd = (wp & 0xffff) as i32;
                 let prompt = match cmd {
@@ -1705,7 +1151,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 if MessageBoxW(
                     h,
                     wide(prompt).as_ptr(),
-                    w!("Управление службой"),
+                    w!("Диагностика службы"),
                     MB_YESNO | MB_DEFBUTTON2 | MB_ICONQUESTION,
                 ) != IDYES
                 {
@@ -1716,7 +1162,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     202 => stop_service(h),
                     _ => restart_service(h),
                 };
-                update_scm_controls(h, c);
+                update_scm_controls(h);
                 match res {
                     Ok(ok_msg) => {
                         *c.service_touched.borrow_mut() = true;
@@ -1726,7 +1172,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                         MessageBoxW(
                             h,
                             wide(&err_msg).as_ptr(),
-                            w!("Управление службой"),
+                            w!("Диагностика службы"),
                             MB_OK | MB_ICONWARNING,
                         );
                     }
@@ -1742,14 +1188,6 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     SetDlgItemTextW(h, 205, wide(&msg).as_ptr());
                 }
             },
-            213 => {
-                let mode = selected_mode(h);
-                let reqs = confirm_mode_switch(h, mode, c.snap);
-                if !reqs.is_empty() {
-                    c.result.replace(reqs);
-                    EndDialog(h, 1);
-                }
-            }
             _ => return 0,
         }
         1
@@ -1757,7 +1195,7 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
 }
 
 /// Shows the modal Service & Diagnostics dialog.
-/// Returns queued IPC requests for the main window (`Change`/`SetMode` or `Status` refresh).
+/// Refreshes the main window after an SCM operation.
 pub fn show(parent: HWND, snap: Option<&Snapshot>, error: &str) -> Vec<Request> {
     let mut template = [0u32; 8];
     template[0] = WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_MODALFRAME as u32;
@@ -1782,9 +1220,7 @@ pub fn show(parent: HWND, snap: Option<&Snapshot>, error: &str) -> Vec<Request> 
             snap,
             error,
             font,
-            result: RefCell::new(Vec::new()),
             service_touched: RefCell::new(false),
-            installed: RefCell::new(false),
         };
         let code = DialogBoxIndirectParamW(
             GetModuleHandleW(null()),
@@ -1797,17 +1233,16 @@ pub fn show(parent: HWND, snap: Option<&Snapshot>, error: &str) -> Vec<Request> 
         if code == -1 {
             MessageBoxW(
                 parent,
-                w!("Не удалось открыть окно управления службой."),
+                w!("Не удалось открыть окно диагностики службы."),
                 w!("RustGuard"),
                 MB_ICONERROR,
             );
         }
-        let touched = *ctx.service_touched.borrow();
-        let mut reqs = ctx.result.into_inner();
-        if reqs.is_empty() && touched {
-            reqs.push(Request::Status);
+        if ctx.service_touched.into_inner() {
+            vec![Request::Status]
+        } else {
+            vec![]
         }
-        reqs
     }
 }
 
@@ -1894,11 +1329,7 @@ mod tests {
     }
 
     #[test]
-    fn validates_config_paths_and_default_path() {
-        assert!(validate_config_path(r"C:\ProgramData\RustGuard\guard.toml").is_ok());
-        assert!(validate_config_path("").is_err());
-        assert!(validate_config_path("guard.toml").is_err());
-        assert!(validate_config_path(r"\\server\share\guard.toml").is_err());
+    fn default_config_is_absolute() {
         assert!(default_config_path().is_absolute());
     }
 
@@ -1935,7 +1366,7 @@ mod tests {
 
     #[test]
     fn checks_trusted_ip_against_allow_and_config() {
-        let snap = Snapshot {
+        let mut snap = Snapshot {
             status: json!({}),
             blocked: json!({}),
             lists: json!({
@@ -1950,6 +1381,11 @@ mod tests {
         assert!(is_ip_trusted("10.20.5.7".parse().unwrap(), &snap));
         assert!(!is_ip_trusted("198.51.100.11".parse().unwrap(), &snap));
         assert!(!is_ip_trusted("203.0.113.1".parse().unwrap(), &snap));
+        snap.lists["central_allow"] = json!(["203.0.113.0/24"]);
+        snap.status["central"] = json!({"pull_lists": false});
+        assert!(!is_ip_trusted("203.0.113.1".parse().unwrap(), &snap));
+        snap.status["central"]["pull_lists"] = json!(true);
+        assert!(is_ip_trusted("203.0.113.1".parse().unwrap(), &snap));
     }
 
     #[test]

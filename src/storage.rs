@@ -15,6 +15,7 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CentralSyncState {
+    pub origins: BTreeMap<IpAddr, Vec<u64>>,
     pub lists_revision: u64,
     pub policy_revision: u64,
     pub last_event_seq: u64,
@@ -938,6 +939,7 @@ mod tests {
         // Central sync state default & round-trip
         assert_eq!(db.get_central_sync_state()?, CentralSyncState::default());
         let state = CentralSyncState {
+            origins: BTreeMap::new(),
             lists_revision: 7,
             policy_revision: 3,
             last_event_seq: 42,

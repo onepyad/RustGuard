@@ -69,7 +69,7 @@ fn init_and_check_roundtrip() {
         .unwrap();
     assert!(check_ok.status.success(), "{check_ok:?}");
     let stdout = String::from_utf8(check_ok.stdout).unwrap();
-    assert!(stdout.contains("OK firewall=Observe"), "{stdout}");
+    assert!(stdout.contains("OK firewall=Enforce"), "{stdout}");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -412,5 +412,89 @@ fn central_server_binary_e2e_login_agent_list_and_sync() {
         sync_json["lists"]["deny"].get(deny_ip).is_some(),
         "expected centralized deny IP {deny_ip} in sync response: {sync_json}"
     );
+    // Three distinct agents exercise the actual HTTP and SQLite exchange. A
+    // publishes both kinds, B independently bans the same IP, C downloads both.
+    let new_agent = |name| {
+        let response = http_request(
+            addr,
+            "POST",
+            "/api/v1/admin/agents",
+            &auth_hdr,
+            Some(&json!({"name": name, "group_name": "qa"}).to_string()),
+        )
+        .unwrap();
+        assert_eq!(response.status, 201);
+        format!("Bearer {}", response.json()["token"].as_str().unwrap())
+    };
+    let b = new_agent("WIN-E2E-02");
+    let c = new_agent("WIN-E2E-03");
+    let post = |token: &str, body: Value| {
+        let response = http_request(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[("Authorization", token)],
+            Some(&body.to_string()),
+        )
+        .unwrap();
+        assert_eq!(response.status, 200, "{}", response.body);
+        response.json()
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let empty = json!({"mode":"enforce","ban_page":{"manual":{}}});
+    let a_payload = json!({
+        "mode": "enforce",
+        "shared_bans": [{"ip":"198.51.100.1","protocol":"rdp","until":now+120}],
+        "ban_page": {"manual":{"198.51.100.2":null,"2001:db8::5":now+300}},
+        "ban_status": {"share_bans":true,"pull_lists":true,"local_applied":3,"cloud_applied":0}
+    });
+    let a = post(&bearer, a_payload.clone());
+    assert_eq!(a["published_bans"], 3);
+    assert_eq!(a["share_bans"], true);
+    assert_eq!(a["lists"]["deny"].as_object().unwrap().len(), 1);
+    assert!(a["lists"]["deny"].get(deny_ip).is_some());
+    let revision = &a["lists_revision"];
+    let mut again = a_payload;
+    again["lists_revision"] = revision.clone();
+    assert!(post(&bearer, again)["lists"].is_null());
+    let peers = http_request(addr, "GET", "/api/v1/admin/agents", &auth_hdr, None)
+        .unwrap()
+        .json();
+    assert_eq!(peers["agents"][0]["published_bans"], 3);
+    assert_eq!(peers["agents"][0]["ban_status"]["local_applied"], 3);
+
+    for token in [&b, &c] {
+        let received = post(token, empty.clone());
+        assert_eq!(received["published_bans"], 0);
+        let deny = &received["lists"]["deny"];
+        assert_eq!(deny["198.51.100.1"], now + 120);
+        assert_eq!(deny.get("198.51.100.2"), Some(&Value::Null));
+        assert_eq!(deny["2001:db8::5"], now + 300);
+        assert!(deny.get(deny_ip).is_some());
+    }
+    let overlap = post(
+        &b,
+        json!({
+            "mode":"enforce", "ban_page":{"manual":{"198.51.100.2":now+600}}
+        }),
+    );
+    assert_eq!(overlap["published_bans"], 1);
+    assert_eq!(
+        post(&c, empty.clone())["lists"]["deny"].get("198.51.100.2"),
+        Some(&Value::Null)
+    );
+    let after_removal = post(&bearer, empty.clone());
+    assert_eq!(after_removal["published_bans"], 0);
+    assert_eq!(after_removal["lists"]["deny"]["198.51.100.2"], now + 600);
+    let remaining = post(&c, empty.clone());
+    assert_eq!(remaining["lists"]["deny"]["198.51.100.2"], now + 600);
+    assert!(remaining["lists"]["deny"].get("198.51.100.1").is_none());
+    post(&b, empty.clone());
+    let final_state = post(&c, empty);
+    assert_eq!(final_state["lists"]["deny"].as_object().unwrap().len(), 1);
+    assert!(final_state["lists"]["deny"].get(deny_ip).is_some());
     // ChildServerGuard drops here, killing rustguard-server and cleaning up temp_dir.
 }

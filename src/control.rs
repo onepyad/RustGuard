@@ -16,6 +16,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+struct PendingSync {
+    worker: std::thread::JoinHandle<Result<Value>>,
+    max_seq: Option<u64>,
+    pushed_count: usize,
+    next_ban: Option<IpAddr>,
+    obsolete: bool,
+    manual: bool,
+}
+
 pub struct Control {
     mode: Mode,
     mode_overridden: bool,
@@ -39,7 +48,13 @@ pub struct Control {
     central_state: CentralSyncState,
     central_allow_count: usize,
     central_deny_count: usize,
+    server_sharing: Option<bool>,
+    published_bans: Option<u64>,
     last_sync_attempt: Option<Instant>,
+    pending_sync: Option<PendingSync>,
+    sync_id: u64,
+    sync_result: Option<(u64, Value)>,
+    ban_cursor: Option<IpAddr>,
     blocking_rules: guard_core::BlockingRules,
     geoip_cfg: crate::geoip::GeoIpConfig,
     geoip: crate::geoip::GeoIpResolver,
@@ -116,7 +131,13 @@ impl Control {
             central_state: CentralSyncState::default(),
             central_allow_count: 0,
             central_deny_count: 0,
+            server_sharing: None,
+            published_bans: None,
             last_sync_attempt: None,
+            pending_sync: None,
+            sync_id: 0,
+            sync_result: None,
+            ban_cursor: None,
             blocking_rules: cfg.blocking_rules.clone(),
             geoip_cfg: cfg.geoip.clone(),
             geoip: crate::geoip::GeoIpResolver::from_config(&cfg.geoip),
@@ -319,7 +340,7 @@ impl Control {
                     "ban_triggered protocol={proto} ip={}{cc_tag} until={until}",
                     outcome.ip
                 ));
-                if self.actions_cfg.enabled {
+                if self.actions_enabled() {
                     crate::actions::dispatch_async(
                         &self.actions_cfg,
                         crate::actions::ActionEvent {
@@ -352,11 +373,18 @@ impl Control {
         }
     }
 
+    fn actions_enabled(&self) -> bool {
+        self.mode == Mode::Enforce && self.actions_cfg.enabled
+    }
+
     pub fn is_cleanup(&self) -> bool {
         self.mode == Mode::Cleanup
     }
 
     pub fn central_sync_due(&self) -> bool {
+        if let Some(sync) = &self.pending_sync {
+            return sync.worker.is_finished();
+        }
         if !self.central.enabled {
             return false;
         }
@@ -370,12 +398,31 @@ impl Control {
         if !self.central_sync_due() {
             return;
         }
-        if let Err(e) = self.sync_central_now(m, now) {
-            let err_str = format!("{e:#}");
-            self.central_state.last_error = Some(err_str.clone());
-            let _ = m.db.set_central_sync_state(&self.central_state);
-            self.audit(&format!("central_sync_error error={err_str}"));
+        if let Some(sync) = self.pending_sync.take() {
+            // Only join a finished worker. SQLite, COM and policy changes stay
+            // on the service thread. Never apply a previous endpoint's response.
+            let manual = sync.manual;
+            let result = if sync.obsolete {
+                Ok(json!({"synced": false, "last_error": "Настройки сервера изменились"}))
+            } else {
+                self.finish_sync(m, now, sync)
+            };
+            let value = result.unwrap_or_else(|e| self.sync_failure(m, e));
+            // Automatic pages may finish before a manual IPC caller polls.
+            if manual {
+                self.sync_result = Some((self.sync_id, value));
+            }
+        } else if let Err(e) = self.start_sync(m, now, false) {
+            self.sync_failure(m, e);
         }
+    }
+
+    fn sync_failure(&mut self, m: &mut Monitor, error: anyhow::Error) -> Value {
+        let message = format!("{error:#}");
+        self.central_state.last_error = Some(message.clone());
+        let _ = m.db.set_central_sync_state(&self.central_state);
+        self.audit(&format!("central_sync_error error={message}"));
+        json!({"synced": false, "last_sync_at": self.central_state.last_sync_at, "last_error": message})
     }
 
     fn apply_mode(&mut self, m: &mut Monitor, next_mode: Mode) -> Result<()> {
@@ -392,6 +439,11 @@ impl Control {
         } else if let Some(fw) = next_fw {
             self.firewall = Some(fw);
         }
+        if let Some(sync) = &mut self.pending_sync {
+            sync.obsolete = true;
+        }
+        self.ban_cursor = None;
+        self.last_sync_attempt = None;
         self.mode = next_mode;
         self.mode_overridden = true;
         self.sources.config.firewall = next_mode;
@@ -421,7 +473,7 @@ impl Control {
         resp: &Value,
         max_seq: Option<u64>,
     ) -> Result<()> {
-        if resp.get("ok").and_then(Value::as_bool) == Some(false) {
+        if resp.get("ok").and_then(Value::as_bool) != Some(true) {
             let msg = resp
                 .get("error")
                 .and_then(Value::as_str)
@@ -429,6 +481,8 @@ impl Control {
             anyhow::bail!("{msg}");
         }
 
+        self.server_sharing = resp["share_bans"].as_bool();
+        self.published_bans = resp["published_bans"].as_u64();
         if let Some(seq) = max_seq {
             self.central_state.last_event_seq = self.central_state.last_event_seq.max(seq);
         }
@@ -459,6 +513,10 @@ impl Control {
                     }
                 }
                 m.db.replace_central_lists(&allow, &deny)?;
+                self.central_state.origins = lists_obj
+                    .get("origins")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
             }
             if let Some(rev) = resp.get("lists_revision").and_then(Value::as_u64) {
                 self.central_state.lists_revision = rev;
@@ -625,7 +683,58 @@ impl Control {
         Ok(())
     }
 
-    pub fn sync_central_now(&mut self, m: &mut Monitor, now: u64) -> Result<Value> {
+    fn shared_ban_page(
+        &self,
+        bans: &BTreeMap<IpAddr, guard_core::BanInfo>,
+        manual: &BTreeMap<IpAddr, Option<u64>>,
+        now: u64,
+    ) -> (Vec<Value>, BTreeMap<IpAddr, Option<u64>>, Option<IpAddr>) {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut automatic = Vec::new();
+        let mut local = BTreeMap::new();
+        if self.mode != Mode::Enforce || !self.central.share_bans {
+            return (automatic, local, None);
+        }
+        let start = self.ban_cursor.map_or(Unbounded, Excluded);
+        let mut last = None;
+        for ip in self.desired.range((start, Unbounded)) {
+            if !self.reconciler.is_applied(ip) {
+                continue;
+            }
+            // Never upload a downloaded address just because the firewall applied it.
+            let auto = bans.get(ip).filter(|info| info.until > now);
+            let deny = manual
+                .get(ip)
+                .copied()
+                .filter(|t| t.is_none_or(|t| t > now));
+            if auto.is_none() && deny.is_none() {
+                continue;
+            }
+            if automatic.len() + local.len() == guard_core::MAX_SYNC_BATCH {
+                return (automatic, local, last);
+            }
+            if let Some(expiry) = deny
+                && expiry.is_none_or(|t| auto.is_none_or(|info| t >= info.until))
+            {
+                local.insert(*ip, expiry);
+            } else if let Some(info) = auto {
+                automatic.push(json!({
+                    "ip": ip,
+                    "protocol": info.protocol.map(crate::storage::label).unwrap_or(""),
+                    "until": info.until,
+                }));
+            }
+            last = Some(*ip);
+        }
+        (automatic, local, None)
+    }
+
+    fn start_sync(&mut self, m: &mut Monitor, now: u64, manual: bool) -> Result<Value> {
+        if let Some(sync) = &mut self.pending_sync {
+            ensure!(!sync.obsolete, "Предыдущая синхронизация ещё завершается");
+            sync.manual |= manual;
+            return Ok(json!({"pending": self.sync_id}));
+        }
         self.last_sync_attempt = Some(Instant::now());
         if !self.central.enabled {
             return Ok(json!({
@@ -644,22 +753,26 @@ impl Control {
         let max_seq = pending_events.last().map(|(seq, _)| *seq);
         let recent_events: Vec<Value> = pending_events.into_iter().map(|(_, v)| v).collect();
 
-        let shared_bans: Vec<Value> = if self.central.share_bans {
-            m.engine
-                .ban_details()
+        let local = m.db.lists(now)?;
+        let cloud = m.db.central_lists(now)?;
+        let (shared_bans, manual_bans, next_ban) =
+            self.shared_ban_page(m.engine.ban_details(), &local.deny, now);
+        let mut local_applied = 0usize;
+        let mut cloud_applied = 0usize;
+        if self.mode == Mode::Enforce {
+            for ip in self
+                .desired
                 .iter()
-                .filter(|(_, info)| info.until > now)
-                .map(|(ip, info)| {
-                    json!({
-                        "ip": ip.to_string(),
-                        "protocol": info.protocol.map(crate::storage::label).unwrap_or(""),
-                        "until": info.until,
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+                .filter(|ip| self.reconciler.is_applied(ip))
+            {
+                if local.deny.contains_key(ip) || m.engine.ban_details().contains_key(ip) {
+                    local_applied += 1;
+                }
+                if self.central.pull_lists && cloud.deny.contains_key(ip) {
+                    cloud_applied += 1;
+                }
+            }
+        }
 
         let host = crate::central::hostname();
         let agent_name = self
@@ -681,43 +794,60 @@ impl Control {
             "protocols": self.sources.status(),
             "recent_events": recent_events,
             "shared_bans": shared_bans,
+            "ban_status": {
+                "share_bans": self.central.share_bans,
+                "pull_lists": self.central.pull_lists,
+                "local_applied": local_applied,
+                "cloud_applied": cloud_applied,
+            },
+            "ban_page": {"after": self.ban_cursor, "through": next_ban, "manual": manual_bans},
         });
 
-        let sync_result = crate::central::post_sync(&self.central, &payload)
-            .and_then(|resp| self.apply_central_response(m, &resp, max_seq));
+        let cfg = self.central.clone();
+        let worker = std::thread::Builder::new()
+            .name("rustguard-central".into())
+            .spawn(move || crate::central::post_sync(&cfg, &payload))?;
+        self.sync_id += 1;
+        self.pending_sync = Some(PendingSync {
+            worker,
+            max_seq,
+            pushed_count,
+            next_ban,
+            obsolete: false,
+            manual,
+        });
+        Ok(json!({"pending": self.sync_id}))
+    }
 
-        match sync_result {
-            Err(e) => {
-                let err_str = format!("{e:#}");
-                self.central_state.last_error = Some(err_str.clone());
-                let _ = m.db.set_central_sync_state(&self.central_state);
-                self.audit(&format!("central_sync_error error={err_str}"));
-                Ok(json!({
-                    "synced": false,
-                    "last_sync_at": self.central_state.last_sync_at,
-                    "last_error": err_str,
-                }))
-            }
-            Ok(()) => {
-                self.central_state.last_sync_at = Some(now);
-                self.central_state.last_error = None;
-                m.db.set_central_sync_state(&self.central_state)?;
-                self.update(m, now, true)?;
-                self.audit(&format!(
-                    "central_sync ok lists_rev={} policy_rev={} events={}",
-                    self.central_state.lists_revision,
-                    self.central_state.policy_revision,
-                    pushed_count
-                ));
-                Ok(json!({
-                    "synced": true,
-                    "last_sync_at": now,
-                    "last_error": Value::Null,
-                    "lists_revision": self.central_state.lists_revision,
-                    "policy_revision": self.central_state.policy_revision,
-                }))
+    fn finish_sync(&mut self, m: &mut Monitor, now: u64, sync: PendingSync) -> Result<Value> {
+        let response = sync
+            .worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("central worker failed"))??;
+        self.apply_central_response(m, &response, sync.max_seq)?;
+        self.update(m, now, true)?;
+        self.central_state.last_sync_at = Some(now);
+        self.central_state.last_error = None;
+        m.db.set_central_sync_state(&self.central_state)?;
+        if self.mode == Mode::Enforce {
+            self.ban_cursor = sync.next_ban;
+            if self.ban_cursor.is_some() {
+                self.last_sync_attempt = None;
             }
         }
+        self.audit(&format!(
+            "central_sync ok lists_rev={} policy_rev={} events={}",
+            self.central_state.lists_revision,
+            self.central_state.policy_revision,
+            sync.pushed_count
+        ));
+        Ok(json!({
+            "synced": true,
+            "last_sync_at": now,
+            "last_error": Value::Null,
+            "lists_revision": self.central_state.lists_revision,
+            "policy_revision": self.central_state.policy_revision,
+        }))
     }
 
     pub fn discover_services(
@@ -820,7 +950,7 @@ impl Control {
                         "geoip_ban protocol={} ip={ip} [{cc}] until={until}",
                         crate::storage::label(proto)
                     ));
-                    if self.actions_cfg.enabled {
+                    if self.actions_enabled() {
                         crate::actions::dispatch_async(
                             &self.actions_cfg,
                             crate::actions::ActionEvent {
@@ -854,10 +984,10 @@ impl Control {
         self.central_deny_count = central_lists.deny.len();
         let mut trusted = self.trusted.clone();
         trusted.extend(lists.allow);
-        if self.central.pull_lists {
+        if self.central.enabled && self.central.pull_lists {
             trusted.extend(central_lists.allow);
         }
-        let central_deny = if self.central.pull_lists {
+        let central_deny = if self.central.enabled && self.central.pull_lists {
             Some(central_lists.deny.keys())
         } else {
             None
@@ -969,6 +1099,8 @@ impl Control {
                 "pull_lists": self.central.pull_lists,
                 "push_events": self.central.push_events,
                 "share_bans": self.central.share_bans,
+                "server_sharing": self.server_sharing,
+                "published_bans": self.published_bans,
                 "last_sync_at": self.central_state.last_sync_at,
                 "last_error": self.central_state.last_error,
                 "lists_revision": self.central_state.lists_revision,
@@ -990,41 +1122,34 @@ impl Control {
             .iter()
             .map(|ip| {
                 let country = self.geoip.lookup(*ip);
-                if let Some(&until) = lists.deny.get(ip) {
-                    json!({
-                        "ip": ip.to_string(),
-                        "country": country,
-                        "source": "deny",
-                        "until": until,
-                        "protocol": Value::Null,
-                    })
-                } else if self.central.pull_lists
-                    && let Some(&until) = central.deny.get(ip)
-                {
-                    json!({
-                        "ip": ip.to_string(),
-                        "country": country,
-                        "source": "central_deny",
-                        "until": until,
-                        "protocol": Value::Null,
-                    })
-                } else if let Some(info) = m.engine.ban_details().get(ip) {
-                    json!({
-                        "ip": ip.to_string(),
-                        "country": country,
-                        "source": "auto",
-                        "until": info.until,
-                        "protocol": info.protocol.map(crate::storage::label),
-                    })
+                let local = lists.deny.get(ip).copied();
+                let automatic = m.engine.ban_details().get(ip);
+                let cloud = self.central.enabled
+                    && self.central.pull_lists
+                    && central.deny.contains_key(ip);
+                let (source, until, protocol) = if let Some(until) = local {
+                    ("deny", until, None)
+                } else if let Some(info) = automatic {
+                    (
+                        "auto",
+                        Some(info.until),
+                        info.protocol.map(crate::storage::label),
+                    )
+                } else if cloud {
+                    ("central_deny", central.deny[ip], None)
                 } else {
-                    json!({
-                        "ip": ip.to_string(),
-                        "country": country,
-                        "source": "auto",
-                        "until": Value::Null,
-                        "protocol": Value::Null,
-                    })
-                }
+                    ("auto", None, None)
+                };
+                json!({
+                    "ip": ip,
+                    "country": country,
+                    "source": source,
+                    "until": until,
+                    "protocol": protocol,
+                    "cloud": cloud,
+                    "origins": self.central_state.origins.get(ip).filter(|_| cloud),
+                    "applied": self.mode == Mode::Enforce && self.reconciler.is_applied(ip),
+                })
             })
             .collect();
         json!({
@@ -1173,6 +1298,37 @@ impl Control {
                     "service_log": self.read_service_log(200),
                 }));
             }
+            Request::ObserveAfterCleanup => {
+                // Stay in cleanup on failure so the next reconciliation retries
+                // removals instead of reporting success with orphaned rules.
+                self.apply_mode(m, Mode::Cleanup)?;
+                self.update(m, now, true)?;
+                ensure!(
+                    self.errors.is_empty(),
+                    "Не все правила сняты: {:?}",
+                    self.errors
+                );
+                ensure!(
+                    self.firewall
+                        .as_ref()
+                        .context("Firewall unavailable")?
+                        .all_managed_ips()?
+                        .is_empty(),
+                    "В брандмауэре остались правила RustGuard"
+                );
+                self.apply_mode(m, Mode::Observe)?;
+            }
+            Request::EnforceWithTrustedIp { ip } => {
+                // Never send an independent mode change after a failed allow.
+                let ip = guard_core::normalize(ip);
+                m.db.change(true, true, &ip.to_string(), None)?;
+                ensure!(
+                    m.db.lists(now)?.allow.iter().any(|net| net.contains(ip)),
+                    "Не удалось добавить адрес RDP в белый список"
+                );
+                self.audit(&format!("rdp_trusted ip={ip}"));
+                self.apply_mode(m, Mode::Enforce)?;
+            }
             Request::SetMode { mode } => {
                 let next_mode = crate::config::parse_mode(&mode).map_err(anyhow::Error::msg)?;
                 self.apply_mode(m, next_mode)?;
@@ -1228,6 +1384,7 @@ impl Control {
                     "invalid duration"
                 );
                 m.db.change(allow, add, &value, seconds.map(|s| now.saturating_add(s)))?;
+                self.last_sync_attempt = None;
                 if !allow
                     && !add
                     && let Ok(ip) = value.trim().parse::<IpAddr>()
@@ -1253,6 +1410,7 @@ impl Control {
                 tx.execute("INSERT OR REPLACE INTO reset_log(ip,through_seq) SELECT ip,MAX(seq) FROM failures WHERE ip=?1 GROUP BY ip",[ip.to_string()])?;
                 tx.commit()?;
                 m.engine.clear(ip);
+                self.last_sync_attempt = None;
                 let _ = m.db.record_unblock(now, ip, proto, "unblocked");
                 self.log_debug(&format!("ipc_mutation action=unblock ip={ip}"));
             }
@@ -1296,6 +1454,7 @@ impl Control {
                     "firewall synchronization incomplete: {:?}",
                     self.errors
                 );
+                self.last_sync_attempt = None;
                 self.audit(&format!(
                     "import_list list={} added={} invalid={}",
                     if allow { "allow" } else { "deny" },
@@ -1311,9 +1470,13 @@ impl Control {
                 }));
             }
             Request::UnblockAll => {
+                let local = m.db.lists(now)?;
                 let unblocked_ips: Vec<(IpAddr, Option<Protocol>)> = self
                     .desired
                     .iter()
+                    .filter(|ip| {
+                        local.deny.contains_key(ip) || m.engine.ban_details().contains_key(ip)
+                    })
                     .map(|&ip| {
                         let proto = m.engine.ban_details().get(&ip).and_then(|i| i.protocol);
                         (ip, proto)
@@ -1327,6 +1490,7 @@ impl Control {
                 )?;
                 tx.commit()?;
                 m.engine.clear_all();
+                self.last_sync_attempt = None;
                 for (ip, proto) in unblocked_ips {
                     let _ = m.db.record_unblock(now, ip, proto, "unblocked");
                 }
@@ -1375,7 +1539,8 @@ impl Control {
             } => {
                 let resolved_token = match token {
                     Some(t) if !t.trim().is_empty() => t.trim().to_owned(),
-                    _ => self.central.token.clone(),
+                    _ if self.central.url == url.trim() => self.central.token.clone(),
+                    _ => String::new(),
                 };
                 let resolved_name = agent_name
                     .map(|s| s.trim().to_owned())
@@ -1393,10 +1558,24 @@ impl Control {
                 };
                 next.validate().map_err(anyhow::Error::msg)?;
                 m.db.set_central_override(&next)?;
-                let url_changed = self.central.url != next.url;
+                let identity_changed =
+                    self.central.url != next.url || self.central.token != next.token;
+                if self.central != next {
+                    if let Some(sync) = &mut self.pending_sync {
+                        sync.obsolete = true;
+                    }
+                    self.ban_cursor = None;
+                }
                 self.central = next.clone();
                 self.sources.config.central = next;
-                if url_changed {
+                if identity_changed {
+                    // A snapshot from the previous tenant must not be used by the new one.
+                    m.db.replace_central_lists(&[], &BTreeMap::new())?;
+                    self.central_state.origins.clear();
+                    self.server_sharing = None;
+                    self.published_bans = None;
+                    self.central_state.last_error = None;
+                    self.central_state.last_sync_at = None;
                     self.central_state.lists_revision = 0;
                     self.central_state.policy_revision = 0;
                     m.db.set_central_sync_state(&self.central_state)?;
@@ -1419,7 +1598,19 @@ impl Control {
                 }));
             }
             Request::CentralSyncNow => {
-                return self.sync_central_now(m, now);
+                return self.start_sync(m, now, true);
+            }
+            Request::CentralSyncResult { id } => {
+                if let Some((completed, result)) = &self.sync_result
+                    && *completed == id
+                {
+                    return Ok(result.clone());
+                }
+                ensure!(
+                    id == self.sync_id && self.pending_sync.is_some(),
+                    "Синхронизация прервана"
+                );
+                return Ok(json!({"pending": id}));
             }
             Request::DiscoverServices { apply } => {
                 return self.discover_services(m, apply, false);
@@ -1473,11 +1664,17 @@ impl Control {
                 ));
                 return Ok(json!({ "saved": true }));
             }
-            Request::EnableFirewallSafely => {
-                crate::firewall::enable_safely_allow_default()?;
+            Request::EnableFirewallPreservePolicy => {
+                crate::firewall::enable_profiles()?;
                 self.fw_profiles_cache = None;
                 let profiles = self.query_fw_profiles();
-                self.audit("firewall_enabled_safely policy=allowinbound,allowoutbound");
+                self.audit(&format!(
+                    "firewall_enable policy=unchanged profiles={profiles:?}"
+                ));
+                ensure!(
+                    profiles == Some((true, true, true)),
+                    "Не удалось подтвердить включение всех профилей Windows Firewall"
+                );
                 self.update(m, now, true)?;
                 return Ok(json!({
                     "enabled": true,
@@ -1548,9 +1745,16 @@ impl Control {
 mod tests {
     use super::*;
     use crate::{Store, events::Event};
+    // Tests must never create live Windows Firewall rules, regardless of the shipping default.
+    pub(super) fn observer_config() -> Result<Config> {
+        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        cfg.firewall = Mode::Observe;
+        Ok(cfg)
+    }
+
     #[test]
     fn managed_policy() -> Result<()> {
-        let cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let cfg = observer_config()?;
         let mut c = Control::new(&cfg)?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
@@ -1627,7 +1831,7 @@ mod tests {
 
     #[test]
     fn snapshot_blocked_details_and_mode_override_persistence() -> Result<()> {
-        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -1719,10 +1923,7 @@ mod tests {
         assert_eq!(c.handle(&mut m, 106, Request::Status)?["mode_overridden"], true);
 
         // Even if TOML specifies enforce, persisted observe override wins on startup.
-        let mut enforce_cfg = crate::config::Config::parse(
-            &crate::config::default_toml().replace("firewall = \"observe\"", "firewall = \"enforce\""),
-        )
-        .map_err(anyhow::Error::msg)?;
+        let mut enforce_cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
         assert_eq!(enforce_cfg.firewall, Mode::Enforce);
         let restored = Control::from_config_and_store(&mut enforce_cfg, &m.db)?;
         assert_eq!(enforce_cfg.firewall, Mode::Observe);
@@ -1734,7 +1935,7 @@ mod tests {
 
     #[test]
     fn reset_protocol_and_test_pattern_direct() -> Result<()> {
-        let cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -1804,7 +2005,7 @@ mod tests {
         let db_path = dir.join("guard.sqlite3");
         let log_path = dir.join("guard.log");
 
-        let cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -2044,11 +2245,204 @@ mod tests {
     }
 
     #[test]
+    fn external_actions_require_enforcement_and_explicit_opt_in() -> Result<()> {
+        let cfg = observer_config()?;
+        let mut c = Control::new(&cfg)?;
+        for mode in [Mode::Observe, Mode::Cleanup, Mode::Enforce] {
+            c.mode = mode;
+            c.actions_cfg.enabled = false;
+            assert!(!c.actions_enabled());
+            c.actions_cfg.enabled = true;
+            assert_eq!(c.actions_enabled(), mode == Mode::Enforce);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn discarded_sync_cannot_change_policy_or_advance_events() -> Result<()> {
+        let cfg = observer_config()?;
+        let mut c = Control::new(&cfg)?;
+        let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg, 10)?;
+        c.central.enabled = true;
+        c.central.url = "https://old.example.com".into();
+        c.central.token = "old-test-token".into();
+        let change_server = |token| Request::ConfigureCentral {
+            enabled: true,
+            url: "https://new.example.com".into(),
+            token,
+            agent_name: None,
+            sync_secs: 15,
+            pull_settings: true,
+            pull_lists: true,
+            push_events: true,
+            share_bans: true,
+        };
+        assert!(c.handle(&mut m, 10, change_server(None)).is_err());
+        let (tx, rx) = std::sync::mpsc::channel();
+        c.sync_id = 1;
+        c.pending_sync = Some(PendingSync {
+            worker: std::thread::spawn(move || {
+                rx.recv()?;
+                Ok(json!({"ok":true, "policy_revision":75, "lists_revision":90}))
+            }),
+            max_seq: Some(12),
+            pushed_count: 1,
+            next_ban: None,
+            obsolete: false,
+            manual: true,
+        });
+        c.maybe_sync_central(&mut m, 10);
+        assert!(c.handle(&mut m, 10, Request::Status)?.is_object());
+        c.handle(&mut m, 10, change_server(Some("new-test-token".into())))?;
+        tx.send(())?;
+        let start = Instant::now();
+        while !c.central_sync_due() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        c.maybe_sync_central(&mut m, 11);
+        assert_eq!(c.central_state.last_event_seq, 0);
+        assert_eq!(c.central_state.policy_revision, 0);
+        assert_eq!(c.central_state.lists_revision, 0);
+        assert_eq!(
+            c.handle(&mut m, 11, Request::CentralSyncResult { id: 1 })?["synced"],
+            false
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn shares_only_applied_bans_in_acknowledged_pages() -> Result<()> {
+        let mut c = Control::new(&observer_config()?)?;
+        let manual = BTreeMap::new();
+        c.central.share_bans = true;
+        let bans: BTreeMap<_, _> = (1..=503u32)
+            .map(|n| {
+                (
+                    IpAddr::from((0xc0000000 + n).to_be_bytes()),
+                    guard_core::BanInfo {
+                        until: 200,
+                        protocol: None,
+                    },
+                )
+            })
+            .collect();
+        c.desired = bans.keys().copied().collect();
+        let mut applied = c.desired.clone();
+        applied.pop_last();
+        c.desired.pop_first();
+        c.reconciler = Reconciler::from_applied(applied);
+        for mode in [Mode::Observe, Mode::Cleanup] {
+            c.mode = mode;
+            assert!(c.shared_ban_page(&bans, &manual, 100).0.is_empty());
+        }
+        c.mode = Mode::Enforce;
+        let (first, _, cursor) = c.shared_ban_page(&bans, &manual, 100);
+        assert_eq!(first.len(), 500);
+        assert_eq!(c.shared_ban_page(&bans, &manual, 100).0, first);
+        c.ban_cursor = cursor;
+        let (second, _, end) = c.shared_ban_page(&bans, &manual, 100);
+        assert_eq!(second.len(), 1);
+        assert!(!first.contains(&second[0]));
+        assert!(end.is_none());
+        assert!(c.shared_ban_page(&bans, &manual, 200).0.is_empty());
+        c.central.share_bans = false;
+        assert!(c.shared_ban_page(&bans, &manual, 100).0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn applies_local_and_cloud_rules_without_republishing_downloads() -> Result<()> {
+        #[derive(Default)]
+        struct TestFirewall(BTreeSet<IpAddr>);
+        impl guard_core::Firewall for TestFirewall {
+            type Error = ();
+            fn block(&mut self, ip: IpAddr) -> Result<(), ()> {
+                self.0.insert(ip);
+                Ok(())
+            }
+            fn unblock(&mut self, ip: IpAddr) -> Result<(), ()> {
+                self.0.remove(&ip);
+                Ok(())
+            }
+        }
+        let cfg = observer_config()?;
+        let mut c = Control::new(&cfg)?;
+        let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg, 100)?;
+        // Simulate acknowledgement without ever constructing the Windows adapter.
+        let mut fw = TestFirewall::default();
+        c.mode = Mode::Enforce;
+        c.central.enabled = true;
+        let local: IpAddr = "198.51.100.7".parse()?;
+        let auto: IpAddr = "198.51.100.8".parse()?;
+        let remote: IpAddr = "2001:db8::1".parse()?;
+        m.db.change(false, true, &local.to_string(), None)?;
+        m.db.change(true, true, "192.0.2.0/24", None)?;
+        for record in 1..=3 {
+            m.process(
+                Event {
+                    ip: Some(auto),
+                    at: 100 + record,
+                    record,
+                    username: None,
+                },
+                100 + record,
+            )?;
+        }
+        c.apply_central_response(
+            &mut m,
+            &json!({
+                "ok": true, "lists_revision": 5, "share_bans": true,
+                "lists": {"allow": [], "origins": {"2001:db8::1":[2,3]}, "deny": {
+                    "192.0.2.42": null, "198.51.100.7": 200,
+                    "198.51.100.8": null, "2001:db8::1": 150
+                }}
+            }),
+            None,
+        )?;
+        c.update(&mut m, 104, false)?;
+        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, BTreeSet::from([local, auto, remote]));
+        let snapshot = c.handle(&mut m, 104, Request::Blocked)?;
+        let entries = snapshot["details"].as_array().unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(
+            entries
+                .iter()
+                .all(|v| v["applied"] == true && v["cloud"] == true)
+        );
+        assert_eq!(entries[0]["source"], "deny");
+        assert_eq!(entries[1]["source"], "auto");
+        assert_eq!(entries[2]["source"], "central_deny");
+        assert_eq!(entries[2]["origins"], json!([2, 3]));
+
+        let (automatic, manual, end) =
+            c.shared_ban_page(m.engine.ban_details(), &m.db.lists(104)?.deny, 104);
+        assert!(end.is_none());
+        assert_eq!(manual, BTreeMap::from([(local, None)]));
+        assert_eq!(automatic.len(), 1);
+        assert_eq!(automatic[0]["ip"], auto.to_string());
+        assert_ne!(automatic[0]["until"], Value::Null);
+
+        m.db.change(false, false, &local.to_string(), None)?;
+        c.update(&mut m, 150, false)?;
+        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, BTreeSet::from([local, auto]));
+        let (_, outgoing, _) =
+            c.shared_ban_page(m.engine.ban_details(), &m.db.lists(150)?.deny, 150);
+        assert!(outgoing.is_empty());
+        c.update(&mut m, 200, false)?;
+        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, BTreeSet::from([auto]));
+        Ok(())
+    }
+
+    #[test]
     fn configure_central_sync_lists_priority_policy_and_offline_resilience() -> Result<()> {
         use std::io::{Read, Write};
         use std::net::TcpListener;
 
-        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -2208,17 +2602,35 @@ mod tests {
         assert!(st_before["central"].get("token").is_none());
         assert!(!st_before.to_string().contains("super-secret-tok"));
 
+        // Both scheduled and manual sync use the same nonblocking worker.
+        fn wait_for_sync(
+            c: &mut Control,
+            m: &mut Monitor,
+            now: u64,
+            ticket: Value,
+        ) -> Result<Value> {
+            let id = ticket["pending"].as_u64().unwrap();
+            let start = Instant::now();
+            while !c.central_sync_due() {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            c.maybe_sync_central(m, now);
+            c.handle(m, now, Request::CentralSyncResult { id })
+        }
         // Perform live sync against mock server.
         let sync_res = c.handle(&mut m, 1_010, Request::CentralSyncNow)?;
+        assert_eq!(sync_res, c.handle(&mut m, 1_010, Request::CentralSyncNow)?);
+        assert!(c.handle(&mut m, 1_010, Request::Status)?.is_object());
+        let sync_res = wait_for_sync(&mut c, &mut m, 1_010, sync_res)?;
         let req_payload = server.join().unwrap();
         assert_eq!(sync_res["synced"], true);
         assert_eq!(sync_res["lists_revision"], 5);
         assert_eq!(sync_res["policy_revision"], 3);
         assert_eq!(req_payload["agent_name"], "win-edge-01");
         assert_eq!(req_payload["recent_events"].as_array().unwrap().len(), 3);
-        assert_eq!(req_payload["shared_bans"].as_array().unwrap().len(), 1);
-        assert_eq!(req_payload["shared_bans"][0]["ip"], auto_ip.to_string());
-        assert_eq!(req_payload["shared_bans"][0]["protocol"], "rdp");
+        assert_eq!(req_payload["mode"], "observe");
+        assert_eq!(req_payload["shared_bans"], json!([]));
 
         // Verify central lists priority: local allow overrides central deny for 203.0.113.50,
         // while 203.0.113.99 is enforced as central_deny.
@@ -2257,6 +2669,7 @@ mod tests {
         // Offline resilience: mock server is now closed; sync records last_error without crashing
         // and preserves previously cached central lists.
         let offline = c.handle(&mut m, 1_050, Request::CentralSyncNow)?;
+        let offline = wait_for_sync(&mut c, &mut m, 1_050, offline)?;
         assert_eq!(offline["synced"], false);
         assert!(offline["last_error"].as_str().is_some());
         assert_eq!(offline["last_sync_at"], 1_010);
@@ -2264,7 +2677,7 @@ mod tests {
         assert!(c.desired.contains(&central_blocked_ip));
 
         // Startup restore from DB preserves persisted central override and sync state.
-        let mut fresh_cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut fresh_cfg = observer_config()?;
         let restored = Control::from_config_and_store(&mut fresh_cfg, &m.db)?;
         assert!(restored.central.enabled);
         assert_eq!(restored.central.agent_name.as_deref(), Some("win-edge-01"));
@@ -2289,7 +2702,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let log_path = dir.join("guard.log");
 
-        let cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -2446,7 +2859,7 @@ mod tests {
         std::fs::create_dir_all(&dir)?;
         let log_path = dir.join("guard.log");
 
-        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut cfg = observer_config()?;
         let mut m = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -2487,7 +2900,7 @@ mod tests {
         assert!(snap_lines.iter().any(|l| l.as_str().unwrap_or("").contains("debug_mode enabled=true")));
 
         // Persisted debug flag survives Control::from_config_and_store restart.
-        let mut fresh_cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut fresh_cfg = observer_config()?;
         let restored = Control::from_config_and_store(&mut fresh_cfg, &m.db)?;
         assert!(restored.is_debug());
 
@@ -2504,13 +2917,13 @@ mod tests {
 
 #[cfg(test)]
 mod integration {
-    use super::*;
+    use super::{tests::observer_config, *};
     use crate::{Store, ipc::pipe};
     #[test]
     fn configuration_pipe_roundtrip() -> Result<()> {
         let name = format!(r"\\.\pipe\rustguard-config-{}", std::process::id());
         let mut server = pipe::Server::bind(&name, "D:P(A;;GA;;;OW)(A;;GA;;;SY)(A;;GA;;;BA)")?;
-        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
+        let mut cfg = observer_config()?;
         let mut monitor = Monitor::restore(
             Store::open(std::path::Path::new(":memory:"))?,
             cfg.clone(),
@@ -2584,8 +2997,12 @@ mod integration {
 
     #[test]
     fn auto_whitelists_detected_external_ip_once_and_updates_on_change() -> Result<()> {
-        let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
-        let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg.clone(), 100)?;
+        let mut cfg = observer_config()?;
+        let mut m = Monitor::restore(
+            Store::open(std::path::Path::new(":memory:"))?,
+            cfg.clone(),
+            100,
+        )?;
         let mut c = Control::from_config_and_store(&mut cfg, &m.db)?;
 
         let pub1: IpAddr = "203.0.113.10".parse()?;

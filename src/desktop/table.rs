@@ -16,6 +16,7 @@ pub const SOURCE_CENTRAL: &str = "Центральный сервер";
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Tab {
     Blocked,
+    Cloud,
     Allow,
     Deny,
     History,
@@ -26,17 +27,33 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
     match (tab, local) {
         (Tab::Blocked, false) => &[
             ("IP-адрес", 165),
-            ("Страна", 64),
+            ("Страна", 82),
             ("Источник", 175),
-            ("До (UTC)", 155),
-            ("Режим", 115),
+            ("До (UTC)", 172),
+            ("Протокол", 98),
+            ("Правило Firewall", 128),
         ],
         (Tab::Blocked, true) => &[
             ("IP-адрес", 165),
-            ("Страна", 64),
+            ("Страна", 82),
             ("Источник", 175),
-            ("До (местн.)", 155),
-            ("Режим", 115),
+            ("До (местн.)", 172),
+            ("Протокол", 98),
+            ("Правило Firewall", 128),
+        ],
+        (Tab::Cloud, false) => &[
+            ("IP-адрес", 196),
+            ("Страна", 92),
+            ("Источник", 218),
+            ("До (UTC)", 180),
+            ("Правило Firewall", 136),
+        ],
+        (Tab::Cloud, true) => &[
+            ("IP-адрес", 196),
+            ("Страна", 92),
+            ("Источник", 218),
+            ("До (местн.)", 180),
+            ("Правило Firewall", 136),
         ],
         (Tab::Allow, _) => &[("IP-адрес или сеть", 270), ("Источник", 220)],
         (Tab::Deny, false) => &[
@@ -52,7 +69,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
         (Tab::History, false) => &[
             ("№", 64),
             ("IP-адрес", 145),
-            ("Страна", 64),
+            ("Страна", 82),
             ("Пользователь", 120),
             ("Дата (UTC)", 150),
             ("Протокол", 78),
@@ -62,7 +79,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
         (Tab::History, true) => &[
             ("№", 64),
             ("IP-адрес", 145),
-            ("Страна", 64),
+            ("Страна", 82),
             ("Пользователь", 120),
             ("Дата (местн.)", 150),
             ("Протокол", 78),
@@ -184,7 +201,10 @@ pub(crate) fn sort_rows(tab: Tab, rows: &mut [Vec<String>], col: usize, asc: boo
     let is_numeric = matches!((tab, col), (Tab::History, 0));
     let is_date = matches!(
         (tab, col),
-        (Tab::Blocked, 3) | (Tab::Deny, 1) | (Tab::History, 4 | 7) | (Tab::ServiceLog, 0)
+        (Tab::Blocked | Tab::Cloud, 3)
+            | (Tab::Deny, 1)
+            | (Tab::History, 4 | 7)
+            | (Tab::ServiceLog, 0)
     );
     rows.sort_by(|a, b| {
         let ca = a.get(col).map(String::as_str).unwrap_or("");
@@ -272,21 +292,86 @@ fn country_cell(country: Option<&str>) -> String {
     }
 }
 
+fn cloud_source(item: &Value) -> String {
+    let labels: Vec<_> = item["origins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .map(|id| {
+            if id == 0 {
+                SOURCE_CENTRAL.to_owned()
+            } else {
+                format!("Клиент №{id}")
+            }
+        })
+        .collect();
+    if labels.is_empty() {
+        SOURCE_CENTRAL.to_owned()
+    } else {
+        labels.join(", ")
+    }
+}
+
+pub fn block_counts(s: &Snapshot) -> (usize, usize) {
+    if let Some(items) = s.blocked["details"].as_array() {
+        let local = items
+            .iter()
+            .filter(|v| v["source"] != "central_deny")
+            .count();
+        let cloud = items
+            .iter()
+            .filter(|v| v["cloud"] == true || v["source"] == "central_deny")
+            .count();
+        (local, cloud)
+    } else {
+        let ips = s.blocked["desired"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str);
+        let mut counts = (0, 0);
+        for ip in ips {
+            let cloud = s.lists["central_deny"].get(ip).is_some();
+            counts.0 += usize::from(!cloud || s.lists["deny"].get(ip).is_some());
+            counts.1 += usize::from(cloud);
+        }
+        counts
+    }
+}
+
 fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<String>> {
     let mut out = vec![];
     let deny = &s.lists["deny"];
     match tab {
-        Tab::Blocked => {
-            let mode = match s.status["mode"].as_str() {
-                Some("observe") => "Наблюдение",
-                Some("enforce") => "Применение",
-                Some("cleanup") => "Очистка",
-                _ => "—",
-            };
+        Tab::Blocked | Tab::Cloud => {
+            let cloud = tab == Tab::Cloud;
             if let Some(details) = s.blocked["details"].as_array() {
                 for item in details {
                     let ip = item["ip"].as_str().unwrap_or("—").to_owned();
+                    let remote = item["source"] == "central_deny";
+                    if (cloud && !remote && item["cloud"] != true) || (!cloud && remote) {
+                        continue;
+                    }
+                    let state = match (s.status["mode"].as_str(), item["applied"].as_bool()) {
+                        (Some("observe"), _) => "Наблюдение",
+                        (Some("cleanup"), _) => "Очистка",
+                        (_, Some(true)) => "Применено",
+                        (_, Some(false)) => "Не применено",
+                        _ => "—",
+                    };
                     let country = country_cell(item["country"].as_str());
+                    if cloud {
+                        let until = s.lists["central_deny"].get(&ip).unwrap_or(&item["until"]);
+                        out.push(vec![
+                            ip,
+                            country,
+                            cloud_source(item),
+                            expiry(until, local),
+                            state.into(),
+                        ]);
+                        continue;
+                    }
                     let proto = item["protocol"]
                         .as_str()
                         .filter(|p| !p.trim().is_empty())
@@ -295,10 +380,7 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     let source = match src_kind {
                         Some("deny") => "Чёрный список".to_owned(),
                         Some("central_deny") => SOURCE_CENTRAL.to_owned(),
-                        Some("auto") | None => match proto {
-                            Some(p) => format!("Автоматически ({p})"),
-                            None => "Автоматически".to_owned(),
-                        },
+                        Some("auto") | None => "Автоматически".to_owned(),
                         Some(other) => other.to_owned(),
                     };
                     let until = if matches!(src_kind, Some("deny" | "central_deny")) {
@@ -308,7 +390,14 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     } else {
                         date(&item["until"], local)
                     };
-                    out.push(vec![ip, country, source, until, mode.into()]);
+                    out.push(vec![
+                        ip,
+                        country,
+                        source,
+                        until,
+                        proto.unwrap_or_else(|| "—".into()),
+                        state.into(),
+                    ]);
                 }
             } else {
                 let central_deny = &s.lists["central_deny"];
@@ -318,14 +407,33 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                     .flatten()
                     .filter_map(Value::as_str)
                 {
-                    let (source, until) = match deny.get(ip) {
-                        Some(t) => ("Чёрный список", expiry(t, local)),
-                        None => match central_deny.get(ip) {
-                            Some(t) => (SOURCE_CENTRAL, expiry(t, local)),
-                            None => ("Автоматически", "—".into()),
-                        },
+                    let (source, until) = if cloud {
+                        let Some(t) = central_deny.get(ip) else {
+                            continue;
+                        };
+                        out.push(vec![
+                            ip.into(),
+                            "—".into(),
+                            SOURCE_CENTRAL.into(),
+                            expiry(t, local),
+                            "—".into(),
+                        ]);
+                        continue;
+                    } else if let Some(t) = deny.get(ip) {
+                        ("Чёрный список", expiry(t, local))
+                    } else if central_deny.get(ip).is_some() {
+                        continue;
+                    } else {
+                        ("Автоматически", "—".into())
                     };
-                    out.push(vec![ip.into(), "—".into(), source.into(), until, mode.into()]);
+                    out.push(vec![
+                        ip.into(),
+                        "—".into(),
+                        source.into(),
+                        until,
+                        "—".into(),
+                        "—".into(),
+                    ]);
                 }
             }
         }
@@ -510,8 +618,29 @@ impl Table {
     pub fn resize(&self, x: i32, y: i32, w: i32, h: i32) {
         unsafe {
             MoveWindow(self.hwnd, x, y, w.max(1), h.max(1), 1);
+            self.fit_columns();
         }
     }
+    fn fit_columns(&self) {
+        let Some(tab) = self.tab else { return };
+        let cols = columns(tab, self.use_local_time);
+        let mut area = windows_sys::Win32::Foundation::RECT::default();
+        unsafe {
+            GetClientRect(self.hwnd, &mut area);
+            let total: i32 = cols.iter().map(|(_, width)| width).sum();
+            let available = (area.right - GetSystemMetrics(SM_CXVSCROLL))
+                .max((total as f32 * self.scale).round() as i32);
+            let mut used = 0;
+            let mut acc = 0;
+            for (i, (_, width)) in cols.iter().enumerate() {
+                acc += width;
+                let end = available * acc / total;
+                SendMessageW(self.hwnd, LVM_SETCOLUMNWIDTH, i, (end - used) as isize);
+                used = end;
+            }
+        }
+    }
+
     fn selected_row(&self) -> Option<&Vec<String>> {
         let i = unsafe {
             SendMessageW(
@@ -549,7 +678,7 @@ impl Table {
     pub fn selected_source(&self) -> Option<&str> {
         let row = self.selected_row()?;
         match self.tab? {
-            Tab::Blocked | Tab::Deny => row.get(2).map(String::as_str),
+            Tab::Blocked | Tab::Cloud | Tab::Deny => row.get(2).map(String::as_str),
             Tab::Allow => row.get(1).map(String::as_str),
             Tab::History | Tab::ServiceLog => None,
         }
@@ -589,7 +718,7 @@ impl Table {
             self.selected_row().and_then(|old| {
                 next.iter().position(|r| {
                     r == old
-                        || (tab == Tab::Blocked && r[0] == old[0])
+                        || (matches!(tab, Tab::Blocked | Tab::Cloud) && r[0] == old[0])
                         || (tab == Tab::Deny && r[0] == old[0] && r.get(2) == old.get(2))
                 })
             })
@@ -668,6 +797,9 @@ impl Table {
             InvalidateRect(h, null(), 1);
         }
         self.tab = Some(tab);
+        if changed {
+            self.fit_columns();
+        }
         self.rows = next;
     }
 }
@@ -761,14 +893,15 @@ mod tests {
             vec![
                 "198.51.100.10",
                 "US",
-                "Автоматически (RDP)",
+                "Автоматически",
                 "01.01.1970 01:00:00",
-                "Применение"
+                "RDP",
+                "—"
             ]
         );
         assert_eq!(
             all[1],
-            vec!["203.0.113.5", "—", "Чёрный список", "Бессрочно", "Применение"]
+            vec!["203.0.113.5", "—", "Чёрный список", "Бессрочно", "—", "—"]
         );
         assert_eq!(
             all[2],
@@ -777,7 +910,8 @@ mod tests {
                 "—",
                 "Чёрный список",
                 "01.01.1970 02:00:00",
-                "Применение"
+                "—",
+                "—"
             ]
         );
         assert_eq!(rows(Tab::Blocked, &s, "rdp").len(), 1);
@@ -896,6 +1030,29 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_sources_keep_separate_expiry_and_rule_status() {
+        let s = Snapshot {
+            status: json!({"mode":"enforce"}),
+            blocked: json!({"details":[
+                {"ip":"198.51.100.5","source":"deny","until":null,"cloud":true,"applied":true,"origins":[2,3]},
+                {"ip":"198.51.100.6","source":"central_deny","until":null,"cloud":true,"applied":false}
+            ]}),
+            lists: json!({"central_deny":{"198.51.100.5":3600,"198.51.100.6":null}}),
+            history: json!([]),
+            service_log: json!([]),
+        };
+        assert_eq!(block_counts(&s), (1, 2));
+        let local = rows(Tab::Blocked, &s, "");
+        let cloud = rows(Tab::Cloud, &s, "");
+        assert_eq!(local[0][3], "Бессрочно");
+        assert_eq!(cloud[0][3], "01.01.1970 01:00:00");
+        assert_eq!(cloud[0][2], "Клиент №2, Клиент №3");
+        assert_eq!(cloud[0][4], "Применено");
+        assert_eq!(cloud[1][4], "Не применено");
+        assert_eq!(rows(Tab::Cloud, &s, "100.6").len(), 1);
+    }
+
+    #[test]
     fn displays_central_allow_deny_and_blocked_entries() {
         let s = Snapshot {
             status: json!({"mode": "enforce"}),
@@ -915,15 +1072,16 @@ mod tests {
             history: json!([]),
             service_log: json!([]),
         };
-        let blocked = rows(Tab::Blocked, &s, "");
+        assert!(rows(Tab::Blocked, &s, "").is_empty());
+        assert_eq!(block_counts(&s), (0, 1));
         assert_eq!(
-            blocked,
+            rows(Tab::Cloud, &s, ""),
             vec![vec![
                 "198.51.100.77",
                 "—",
                 SOURCE_CENTRAL,
-                "Бессрочно",
-                "Применение"
+                "01.01.1970 01:00:00",
+                "—"
             ]]
         );
         let allow = rows(Tab::Allow, &s, "");

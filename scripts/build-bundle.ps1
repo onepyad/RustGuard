@@ -1,12 +1,14 @@
 ﻿<#
 .SYNOPSIS
     Собирает release-сборку RustGuard (guard-core.exe + RustGuard.exe), проверяет таблицу импортов PE
-    на совместимость с Windows 7 / Server 2008 R2 и упаковывает dist\RustGuard-win-x64.zip + SHA256SUMS.txt.
+    и упаковывает dist\RustGuard-win-x64.zip + SHA256SUMS.txt.
+    Для Windows 7 / Server 2008 R2 используйте -Win7 (nightly с компонентом rust-src).
 #>
 [CmdletBinding()]
 param(
     [string]$OutputDir = "",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [switch]$Win7
 )
 
 Set-StrictMode -Version Latest
@@ -152,18 +154,24 @@ function Get-PeImports {
     }
 }
 
-function Assert-PeWin7Compatible {
+function Test-RustGuardImports {
     param([Parameter(Mandatory = $true)][string]$FilePath)
 
     $imports = Get-PeImports -FilePath $FilePath
     $violations = New-Object System.Collections.Generic.List[string]
 
     foreach ($dll in $imports.Dlls) {
+        if ($Win7 -and $dll -match '^(api-ms-win-core-synch-l1-2-0|bcryptprimitives)\.dll$') {
+            $violations.Add("Недопустимый импорт для Windows 7: $dll")
+        }
         if ($dll -match '(?i)^combase\.dll$|winrt') {
             $violations.Add("Запрещённая DLL: $dll")
         }
     }
     foreach ($fn in $imports.Functions) {
+        if ($Win7 -and $fn -match '^(WaitOnAddress|WakeByAddressAll|WakeByAddressSingle|ProcessPrng)$') {
+            $violations.Add("Недопустимый импорт для Windows 7: $fn")
+        }
         if ($fn -match '(?i)^GetDpiFor|^SetProcessDpiAwarenessContext$') {
             $violations.Add("Запрещённый Win8.1+/Win10+ API: $fn")
         }
@@ -174,7 +182,7 @@ function Assert-PeWin7Compatible {
         throw "Аудит PE-импортов НЕ ПРОЙДЕН для ${FilePath}: $details"
     }
 
-    Write-Host ("  [OK] PE-аудит {0}: {1} DLL, {2} импортов (совместимо с Win7/2008 R2)" -f (Split-Path $FilePath -Leaf), $imports.Dlls.Count, $imports.Functions.Count) -ForegroundColor Green
+    Write-Host ("  [OK] PE-аудит {0}: {1} DLL, {2} импортов" -f (Split-Path $FilePath -Leaf), $imports.Dlls.Count, $imports.Functions.Count) -ForegroundColor Green
 }
 
 function Get-FileSha256Hex {
@@ -192,15 +200,31 @@ function Get-FileSha256Hex {
 
 Push-Location $repoRoot
 try {
+    $target = "x86_64-win7-windows-msvc"
+    $releaseDir = Join-Path $repoRoot "target\release"
+    if ($Win7) {
+        $releaseDir = Join-Path $repoRoot "target\$target\release"
+    } else {
+        Write-Warning "Сборка для текущей платформы. Для Windows 7 / Server 2008 R2 требуется -Win7."
+    }
     if (-not $SkipBuild) {
         Write-Host "Сборка release-бинарников guard-core.exe и RustGuard.exe..."
-        & cargo build --locked --release --bin guard-core --bin RustGuard
+        if ($Win7) {
+            $savedFlags = $env:RUSTFLAGS
+            try {
+                $env:RUSTFLAGS = "$savedFlags -C target-feature=+crt-static".Trim()
+                & cargo +nightly build -Z build-std=std,panic_abort --target $target --locked --release --bin guard-core --bin RustGuard
+            } finally {
+                $env:RUSTFLAGS = $savedFlags
+            }
+        } else {
+            & cargo build --locked --release --bin guard-core --bin RustGuard
+        }
         if ($LASTEXITCODE -ne 0) {
             throw "Сборка cargo build завершилась с ошибкой (код выхода: $LASTEXITCODE)."
         }
     }
 
-    $releaseDir = Join-Path $repoRoot "target\release"
     $coreBin = Join-Path $releaseDir "guard-core.exe"
     $guiBin = Join-Path $releaseDir "RustGuard.exe"
     foreach ($bin in @($coreBin, $guiBin)) {
@@ -210,8 +234,8 @@ try {
     }
 
     Write-Host "Выполнение аудита таблицы импортов PE..."
-    Assert-PeWin7Compatible -FilePath $coreBin
-    Assert-PeWin7Compatible -FilePath $guiBin
+    Test-RustGuardImports -FilePath $coreBin
+    Test-RustGuardImports -FilePath $guiBin
 
     New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
     $stageDir = Join-Path $OutputDir "stage-win-x64"
@@ -224,6 +248,9 @@ try {
         Copy-Item -LiteralPath $coreBin -Destination (Join-Path $stageDir "guard-core.exe") -Force
         Copy-Item -LiteralPath $guiBin -Destination (Join-Path $stageDir "RustGuard.exe") -Force
         Copy-Item -LiteralPath (Join-Path $repoRoot "scripts\install.ps1") -Destination (Join-Path $stageDir "install.ps1") -Force
+        # Windows PowerShell 5.1 needs a BOM to read the Russian messages in a local script.
+        $online = [System.IO.File]::ReadAllText((Join-Path $repoRoot "scripts\install-online.ps1"))
+        [System.IO.File]::WriteAllText((Join-Path $stageDir "install-online.ps1"), $online, (New-Object System.Text.UTF8Encoding($true)))
         Copy-Item -LiteralPath (Join-Path $repoRoot "scripts\uninstall.ps1") -Destination (Join-Path $stageDir "uninstall.ps1") -Force
         Copy-Item -LiteralPath (Join-Path $repoRoot "guard.example.toml") -Destination (Join-Path $stageDir "guard.example.toml") -Force
 

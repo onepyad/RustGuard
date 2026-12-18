@@ -79,6 +79,10 @@ const ID_EXCLUSIONS: i32 = 34;
 const ID_WINDOW_UNIT: i32 = 35;
 const ID_DURATION_UNIT: i32 = 36;
 
+const PAGE_RULES: i32 = 41;
+const PAGE_LOGS: i32 = 42;
+const PAGE_TRAFFIC: i32 = 43;
+
 const MAX_PORTS: usize = 16;
 const MAX_EXCLUSIONS: usize = 128;
 
@@ -493,6 +497,7 @@ impl Form {
 struct Context<'a> {
     index: usize,
     module: &'a Value,
+    pages: RefCell<Vec<(i32, HWND)>>,
     result: RefCell<Option<SettingsAction>>,
     font: HFONT,
 }
@@ -644,7 +649,20 @@ fn update_control_states(h: HWND, index: usize) {
     }
 }
 
+fn select_page(h: HWND, c: &Context<'_>, page: i32) {
+    // All pages live for the lifetime of the dialog, including unsaved edits.
+    unsafe {
+        for id in PAGE_RULES..=PAGE_TRAFFIC {
+            SendDlgItemMessageW(h, id, BM_SETCHECK, (page == id) as usize, 0);
+        }
+        for &(owner, child) in c.pages.borrow().iter() {
+            ShowWindow(child, if owner == page { SW_SHOWNA } else { SW_HIDE });
+        }
+    }
+}
+
 fn init(h: HWND, c: &Context<'_>) {
+    let page = std::cell::Cell::new(0);
     unsafe {
         let px = |n: i32| (n * dpi::window_dpi(h) as i32 + 48) / 96;
         let create =
@@ -663,6 +681,9 @@ fn init(h: HWND, c: &Context<'_>) {
                     null_mut(),
                     null(),
                 );
+                if page.get() != 0 {
+                    c.pages.borrow_mut().push((page.get(), child));
+                }
                 SendMessageW(child, WM_SETFONT, c.font as usize, 1);
                 child
             };
@@ -719,82 +740,105 @@ fn init(h: HWND, c: &Context<'_>) {
             m["enabled"].as_bool().unwrap_or(false) as usize,
             0,
         );
-        let summary_h = if c.index == 0 { 36 } else { 18 };
-        label(0, &telemetry_summary(c.index, m), 18, 28, 604, summary_h);
+        let page_style = (BS_PUSHLIKE | BS_RADIOBUTTON) as u32;
+        button(
+            PAGE_RULES,
+            "Правила защиты",
+            18,
+            38,
+            158,
+            30,
+            WS_GROUP | page_style,
+        );
+        button(
+            PAGE_LOGS,
+            "Журналы и проверка",
+            182,
+            38,
+            184,
+            30,
+            page_style,
+        );
+        if traffic_capable(c.index) {
+            button(PAGE_TRAFFIC, "Метод и трафик", 372, 38, 158, 30, page_style);
+        }
 
-        let mut cur_y = 28 + summary_h + 8;
-
+        page.set(PAGE_RULES);
         // Threshold / Window / Duration / Server Type
         let (win_val, win_unit) =
             duration::split_duration_in(m["window"].as_u64().unwrap_or(300), &duration::SHORT_UNITS);
         let (dur_val, dur_unit) =
             duration::split_duration_in(m["duration"].as_u64().unwrap_or(3600), &duration::BAN_UNITS);
 
-        label(0, "Порог", 18, cur_y, 74, 16);
+        label(0, "Неудачных попыток с одного IP", 18, 90, 365, 21);
         edit(
             ID_THRESHOLD,
             &m["threshold"].as_u64().unwrap_or(3).to_string(),
+            406,
+            86,
+            216,
+            26,
+            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+        );
+        label(0, "Период подсчёта попыток", 18, 132, 365, 21);
+        label(0, "Срок блокировки IP", 18, 174, 365, 21);
+        for (field, unit, y, value, selected, units) in [
+            (
+                ID_WINDOW,
+                ID_WINDOW_UNIT,
+                128,
+                win_val,
+                win_unit,
+                &duration::SHORT_UNITS[..],
+            ),
+            (
+                ID_DURATION,
+                ID_DURATION_UNIT,
+                170,
+                dur_val,
+                dur_unit,
+                &duration::BAN_UNITS[..],
+            ),
+        ] {
+            edit(
+                field,
+                &value.to_string(),
+                406,
+                y,
+                108,
+                26,
+                (ES_NUMBER | ES_AUTOHSCROLL) as u32,
+            );
+            let combo = create(
+                w!("COMBOBOX"),
+                0,
+                unit,
+                "",
+                522,
+                y,
+                100,
+                160,
+                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            );
+            duration::populate_unit_combo(combo, units, selected);
+        }
+        label(
+            0,
+            "При достижении порога правило действует на все протоколы.",
             18,
-            cur_y + 17,
-            74,
+            207,
+            604,
             22,
-            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
         );
-        label(0, "Окно", 104, cur_y, 150, 16);
-        edit(
-            ID_WINDOW,
-            &win_val.to_string(),
-            104,
-            cur_y + 17,
-            70,
-            22,
-            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
-        );
-        let win_combo = create(
-            w!("COMBOBOX"),
-            0,
-            ID_WINDOW_UNIT,
-            "",
-            178,
-            cur_y + 17,
-            76,
-            160,
-            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-        );
-        duration::populate_unit_combo(win_combo, &duration::SHORT_UNITS, win_unit);
-
-        label(0, "Блокировка", 266, cur_y, 150, 16);
-        edit(
-            ID_DURATION,
-            &dur_val.to_string(),
-            266,
-            cur_y + 17,
-            70,
-            22,
-            (ES_NUMBER | ES_AUTOHSCROLL) as u32,
-        );
-        let dur_combo = create(
-            w!("COMBOBOX"),
-            0,
-            ID_DURATION_UNIT,
-            "",
-            340,
-            cur_y + 17,
-            76,
-            160,
-            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
-        );
-        duration::populate_unit_combo(dur_combo, &duration::BAN_UNITS, dur_unit);
-
-        label(0, "Тип сервера", 428, cur_y, 194, 16);
+        let server_label = label(0, "Тип сервера", 18, 243, 365, 21);
         let combo = create(
             w!("COMBOBOX"),
             0,
             ID_SERVER_TYPE,
             "",
-            428,
-            cur_y + 17,
-            194,
+            406,
+            239,
+            216,
             160,
             WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         );
@@ -812,11 +856,15 @@ fn init(h: HWND, c: &Context<'_>) {
         }
         SendMessageW(combo, CB_SETCURSEL, selected_server, 0);
         if server_opts.len() <= 1 {
-            EnableWindow(combo, 0);
+            c.pages
+                .borrow_mut()
+                .retain(|&(_, child)| child != combo && child != server_label);
+            ShowWindow(combo, SW_HIDE);
+            ShowWindow(server_label, SW_HIDE);
         }
 
-        cur_y += 44;
-
+        page.set(PAGE_TRAFFIC);
+        let mut cur_y = 84;
         // Monitoring Method & Traffic Capture section
         if traffic_capable(c.index) {
             let is_rdp = c.index == 0;
@@ -937,9 +985,18 @@ fn init(h: HWND, c: &Context<'_>) {
                 WS_GROUP | ES_AUTOHSCROLL as u32,
             );
 
-            cur_y += group_h + 6;
+            label(
+                0,
+                &telemetry_summary(c.index, m),
+                18,
+                cur_y + group_h + 20,
+                604,
+                48,
+            );
         }
 
+        page.set(PAGE_LOGS);
+        cur_y = 81;
         // Primary log path + File/Folder pickers
         label(0, "Источник событий / основной журнал:", 18, cur_y, 604, 16);
         cur_y += 17;
@@ -962,7 +1019,7 @@ fn init(h: HWND, c: &Context<'_>) {
             } else if events(c.index) {
                 "Оставьте пустым для журнала событий Windows или выберите файл/папку."
             } else {
-                "Можно указать файл, маску {yyMMdd} или просто папку логов IIS (напр. C:\\inetpub\\logs\\LogFiles\\FTPSVC1)."
+                "Выберите файл, папку журналов или маску с датой {yyMMdd}."
             },
             18,
             cur_y,
@@ -1043,14 +1100,14 @@ fn init(h: HWND, c: &Context<'_>) {
         cur_y += 24;
         label(
             ID_TEST_RESULT,
-            "Нажмите «Проверить», чтобы проверить извлечение IP-адреса.",
+            "Введите строку журнала, чтобы проверить извлечение IP-адреса.",
             18,
             cur_y,
             604,
             22,
         );
-        cur_y += 24;
-
+        page.set(PAGE_RULES);
+        cur_y = if server_opts.len() > 1 { 284 } else { 243 };
         // Per-protocol exclusions
         label(
             0,
@@ -1087,8 +1144,11 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             wide("Например: 192.168.1.0/24, 10.0.0.5").as_ptr() as isize,
         );
-        cur_y += 26;
-
+        if !traffic_capable(c.index) {
+            label(0, &telemetry_summary(c.index, m), 18, cur_y + 44, 604, 24);
+        }
+        page.set(0);
+        cur_y = 350;
         // Note / error banner
         label(
             0,
@@ -1099,12 +1159,12 @@ fn init(h: HWND, c: &Context<'_>) {
             18,
             cur_y,
             604,
-            24,
+            38,
         );
-        cur_y += 27;
+        cur_y += 44;
 
         // Action buttons
-        button(ID_RESET, "Сбросить", 18, cur_y, 120, 26, 0);
+        button(ID_RESET, "Вернуть из TOML", 18, cur_y, 166, 28, 0);
         button(
             IDOK,
             "Сохранить",
@@ -1163,6 +1223,7 @@ fn init(h: HWND, c: &Context<'_>) {
         }
         SetWindowPos(h, null_mut(), left, top, width, height, SWP_NOZORDER);
 
+        select_page(h, c, PAGE_RULES);
         update_control_states(h, c.index);
     }
 }
@@ -1277,6 +1338,12 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
         let id = (wp & 0xffff) as i32;
         let notify = (wp >> 16) as u32;
         match id {
+            PAGE_RULES..=PAGE_TRAFFIC if notify == BN_CLICKED => {
+                let ptr = GetWindowLongPtrW(h, GWLP_USERDATA) as *const Context<'_>;
+                if !ptr.is_null() {
+                    select_page(h, &*ptr, id);
+                }
+            }
             IDCANCEL => {
                 EndDialog(h, 0);
             }
@@ -1422,6 +1489,7 @@ pub fn edit(parent: HWND, index: usize, module: &Value) -> Option<SettingsAction
         let ctx = Context {
             index,
             module,
+            pages: RefCell::new(Vec::new()),
             result: RefCell::new(None),
             font,
         };
@@ -1502,6 +1570,7 @@ mod tests {
                 let ctx = Context {
                     index,
                     module: &config,
+                    pages: RefCell::new(Vec::new()),
                     result: RefCell::new(None),
                     font: null_mut(),
                 };
@@ -1513,6 +1582,20 @@ mod tests {
                     &ctx as *const _ as isize,
                 );
                 assert!(!h.is_null());
+                let visible =
+                    |id| GetWindowLongW(GetDlgItem(h, id), GWL_STYLE) as u32 & WS_VISIBLE != 0;
+                assert!(visible(ID_THRESHOLD));
+                assert!(!visible(ID_PATH));
+                SendMessageW(h, WM_COMMAND, PAGE_LOGS as usize, 0);
+                assert!(visible(ID_PATH));
+                assert!(!visible(ID_THRESHOLD));
+                if traffic_capable(index) {
+                    SendMessageW(h, WM_COMMAND, PAGE_TRAFFIC as usize, 0);
+                    assert!(visible(ID_PORTS));
+                    assert!(!visible(ID_PATH));
+                }
+                SendMessageW(h, WM_COMMAND, PAGE_RULES as usize, 0);
+                assert!(visible(ID_THRESHOLD));
                 assert_eq!(text(h, 11), "19");
                 assert_eq!(text(h, 12), "47");
                 assert_eq!(
@@ -1523,14 +1606,19 @@ mod tests {
                     ),
                     duration::DurationUnit::Seconds
                 );
-                assert_eq!(text(h, 13), "1");
+                assert_eq!(text(h, 13), "570");
+                let collected = collect_form(h, &ctx);
+                assert_eq!(
+                    duration::combine_duration(&collected.duration, collected.duration_unit),
+                    Ok(570)
+                );
                 assert_eq!(
                     duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_DURATION_UNIT),
                         &duration::BAN_UNITS,
                         duration::DurationUnit::Hours
                     ),
-                    duration::DurationUnit::Hours
+                    duration::DurationUnit::Seconds
                 );
                 assert_eq!(text(h, 14), "sample.log");
                 assert_eq!(SendDlgItemMessageW(h, 10, BM_GETCHECK, 0, 0), 1);
@@ -1796,6 +1884,7 @@ mod tests {
             let ctx = Context {
                 index: 1,
                 module: &ftp_cfg,
+                pages: RefCell::new(Vec::new()),
                 result: RefCell::new(None),
                 font: null_mut(),
             };

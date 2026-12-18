@@ -44,7 +44,21 @@ pub(crate) mod pipe {
         Ok(n as usize)
     }
     pub fn request(req: &Request) -> Result<Value> {
-        call(NAME, req)
+        let mut response = call(NAME, req)?;
+        // Keep the CLI/GUI completion contract without tying up the service
+        // thread or the single named pipe for the duration of a WinHTTP call.
+        if matches!(req, Request::CentralSyncNow) {
+            let start = Instant::now();
+            while let Some(id) = response["pending"].as_u64() {
+                ensure!(
+                    start.elapsed() < Duration::from_secs(45),
+                    "central sync timeout"
+                );
+                std::thread::sleep(Duration::from_millis(100));
+                response = call(NAME, &Request::CentralSyncResult { id })?;
+            }
+        }
+        Ok(response)
     }
     pub(crate) fn call(name: &str, req: &Request) -> Result<Value> {
         let start = Instant::now();

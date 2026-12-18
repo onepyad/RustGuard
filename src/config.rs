@@ -8,8 +8,8 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, serde::Serialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
-    #[default]
     Observe,
+    #[default]
     Enforce,
     Cleanup,
 }
@@ -547,21 +547,19 @@ mod tests {
 
     #[test]
     fn firewall_modes() {
-        assert_eq!(Config::parse(EXAMPLE).unwrap().firewall, Mode::Observe);
+        let key = "firewall = \"enforce\"";
+        assert_eq!(Config::parse(EXAMPLE).unwrap().firewall, Mode::Enforce);
         assert_eq!(
-            Config::parse(&EXAMPLE.replace("observe", "enforce"))
-                .unwrap()
-                .firewall,
+            Config::parse(&EXAMPLE.replace(key, "")).unwrap().firewall,
             Mode::Enforce
         );
-        assert_eq!(
-            Config::parse(&EXAMPLE.replace("observe", "cleanup"))
-                .unwrap()
-                .firewall,
-            Mode::Cleanup
-        );
-        assert!(Config::parse(&EXAMPLE.replace("observe", "enabled")).is_err());
+        for (name, mode) in [("observe", Mode::Observe), ("cleanup", Mode::Cleanup)] {
+            let text = EXAMPLE.replacen(key, &format!("firewall = \"{name}\""), 1);
+            assert_eq!(Config::parse(&text).unwrap().firewall, mode);
+        }
+        assert!(Config::parse(&EXAMPLE.replace(key, "firewall = \"enabled\"")).is_err());
     }
+
     #[test]
     fn sample_and_boundaries() {
         let default_trusted = r#"["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10"]"#;

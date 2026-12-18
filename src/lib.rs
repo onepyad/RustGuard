@@ -10,6 +10,9 @@ pub use policy::{Policy, Protocol, Rule};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::IpAddr;
 
+/// Page size for new senders. Legacy agents may submit an unsplit ban list.
+pub const MAX_SYNC_BATCH: usize = 500;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
     Disabled,

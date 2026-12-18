@@ -35,6 +35,10 @@ pub enum Request {
     SetMode {
         mode: String,
     },
+    ObserveAfterCleanup,
+    EnforceWithTrustedIp {
+        ip: IpAddr,
+    },
     TestPattern {
         index: usize,
         path: Option<String>,
@@ -86,6 +90,9 @@ pub enum Request {
         share_bans: bool,
     },
     CentralSyncNow,
+    CentralSyncResult {
+        id: u64,
+    },
     DiscoverServices {
         apply: bool,
     },
@@ -101,6 +108,6 @@ pub enum Request {
         geoip: serde_json::Value,
         actions: serde_json::Value,
     },
-    EnableFirewallSafely,
+    EnableFirewallPreservePolicy,
     DownloadGeoIpDb,
 }

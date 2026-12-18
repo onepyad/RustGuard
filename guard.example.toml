@@ -1,5 +1,5 @@
 # observe | enforce | cleanup
-firewall = "observe"
+firewall = "enforce"
 database = "guard.sqlite3"
 poll_secs = 2
 retention_secs = 604800

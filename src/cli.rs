@@ -217,7 +217,7 @@ enum CentralCmd {
         /// Push authentication failure events to central server (true/false).
         #[arg(long, action = clap::ArgAction::Set)]
         push_events: Option<bool>,
-        /// Share local automatic bans with central server (true/false).
+        /// Share local manual and automatic bans with central server (true/false).
         #[arg(long, action = clap::ArgAction::Set)]
         share_bans: Option<bool>,
     },
@@ -225,6 +225,8 @@ enum CentralCmd {
 
 #[derive(Subcommand)]
 enum Svc {
+    #[command(hide = true)]
+    Bootstrap { config: PathBuf },
     /// Install GuardObserver as a Windows service (creates default config if missing and starts it).
     Install {
         /// Absolute path to guard.toml.
@@ -616,6 +618,7 @@ pub fn run() -> Result<()> {
         Service { config } => return crate::local("service", config, vec![]),
         Svc(sub) => {
             return match sub {
+                self::Svc::Bootstrap { config } => crate::bootstrap_service(config),
                 self::Svc::Install {
                     config,
                     manual,
@@ -943,6 +946,10 @@ mod tests {
     }
     #[test]
     fn service_management_subcommands_parse() {
+        assert!(matches!(
+            parse("svc bootstrap C:\\Guard\\guard.toml").command,
+            Command::Svc(Svc::Bootstrap { config }) if config == PathBuf::from(r"C:\Guard\guard.toml")
+        ));
         assert!(matches!(
             parse("svc install C:\\Guard\\guard.toml").command,
             Command::Svc(Svc::Install { manual: false, .. })

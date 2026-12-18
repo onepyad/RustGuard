@@ -24,7 +24,10 @@ param(
     [Alias("Token")]
     [string]$ServerToken = "",
     [string]$AgentName = "",
-    [switch]$SkipService
+    [switch]$SkipService,
+    [switch]$VerifyOnly,
+    [switch]$Relaunch,
+    [switch]$Tray
 )
 
 # Принудительно включаем TLS 1.2 для совместимости с Windows 7 / Server 2008 R2 / 2012.
@@ -37,9 +40,19 @@ try {
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+trap {
+    if ($Relaunch -and -not $VerifyOnly) {
+        $message = "RustGuard. Ошибка обновления. " + $_.Exception.Message
+        $message | Out-File -LiteralPath (Join-Path $env:TEMP "RustGuard-update-error.log") -Encoding utf8
+        Add-Type -AssemblyName System.Windows.Forms
+        [void][System.Windows.Forms.MessageBox]::Show($message, "RustGuard")
+    }
+    break
+}
+
 # Проверка прав администратора.
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
-if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+if (-not $VerifyOnly -and -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw "Ошибка: запустите установку RustGuard в окне PowerShell от имени администратора."
 }
 
@@ -76,7 +89,7 @@ $osVer = [System.Environment]::OSVersion.Version
 if ($osVer.Major -lt 6 -or ($osVer.Major -eq 6 -and $osVer.Minor -lt 1)) {
     throw "Неподдерживаемая версия Windows ($($osVer.ToString())). Требуется Windows 7 / Server 2008 R2 или новее."
 }
-if ($osVer.Major -eq 6 -and $osVer.Minor -eq 1) {
+if (-not $VerifyOnly -and $osVer.Major -eq 6 -and $osVer.Minor -eq 1) {
     Write-Host "Обнаружена Windows 7 / Server 2008 R2: проверка настроек WinHTTP TLS 1.2..." -ForegroundColor Yellow
     $winHttpKeys = @(
         "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Internet Settings\WinHttp",
@@ -187,13 +200,21 @@ if ($null -eq $release -or $null -eq $release.assets) {
 }
 
 $zipAsset = $null
+$legacyZipAsset = $null
 $sumsAsset = $null
 foreach ($asset in $release.assets) {
     if ($asset.name -eq "RustGuard-win-x64.zip") {
         $zipAsset = $asset
+    } elseif ($asset.name -eq "RustGuard-win7-x64.zip") {
+        $legacyZipAsset = $asset
     } elseif ($asset.name -eq "SHA256SUMS.txt") {
         $sumsAsset = $asset
     }
+}
+# Windows 6.x includes Windows 7/8/8.1 and Windows Server 2008 R2 through 2012 R2.
+# Older releases only shipped a single archive.
+if ($osVer.Major -eq 6 -and $null -ne $legacyZipAsset) {
+    $zipAsset = $legacyZipAsset
 }
 if ($null -eq $zipAsset) {
     throw "В релизе не найден архив RustGuard-win-x64.zip."
@@ -206,11 +227,12 @@ $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rustguard-install-" + [
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
 try {
-    $zipPath = Join-Path $tempDir "RustGuard-win-x64.zip"
+    $zipName = $zipAsset.name
+    $zipPath = Join-Path $tempDir $zipName
     $sumsPath = Join-Path $tempDir "SHA256SUMS.txt"
     $extractDir = Join-Path $tempDir "extracted"
 
-    Write-Host "Загрузка RustGuard-win-x64.zip..."
+    Write-Host "Загрузка $zipName..."
     Invoke-DownloadFile -Uri $zipAsset.browser_download_url -Destination $zipPath
 
     Write-Host "Загрузка SHA256SUMS.txt и проверка целостности..."
@@ -221,19 +243,19 @@ try {
         if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$') {
             $candidateHash = $Matches[1].ToLowerInvariant()
             $candidateFile = [System.IO.Path]::GetFileName($Matches[2].Trim())
-            if ($candidateFile -eq "RustGuard-win-x64.zip") {
+            if ($candidateFile -eq $zipName) {
                 $expectedHash = $candidateHash
                 break
             }
         }
     }
     if ([string]::IsNullOrWhiteSpace($expectedHash)) {
-        throw "В SHA256SUMS.txt отсутствует контрольная сумма для RustGuard-win-x64.zip."
+        throw "В SHA256SUMS.txt отсутствует контрольная сумма для $zipName."
     }
 
     $actualHash = Get-FileSha256Hex -Path $zipPath
     if ($actualHash -ne $expectedHash) {
-        throw "Несовпадение SHA-256 для RustGuard-win-x64.zip! Ожидалось: $expectedHash, получено: $actualHash."
+        throw "Несовпадение SHA-256 для $zipName! Ожидалось: $expectedHash, получено: $actualHash."
     }
     Write-Host "Контрольная сумма SHA-256 подтверждена: $actualHash" -ForegroundColor Green
 
@@ -242,9 +264,15 @@ try {
 
     $coreSrc = Get-ChildItem -LiteralPath $extractDir -Filter "guard-core.exe" -Recurse | Select-Object -First 1
     $guiSrc = Get-ChildItem -LiteralPath $extractDir -Filter "RustGuard.exe" -Recurse | Select-Object -First 1
+    $updateSrc = Get-ChildItem -LiteralPath $extractDir -Filter "install-online.ps1" -Recurse | Select-Object -First 1
     $uninstallSrc = Get-ChildItem -LiteralPath $extractDir -Filter "uninstall.ps1" -Recurse | Select-Object -First 1
     if ($null -eq $coreSrc -or $null -eq $guiSrc) {
         throw "В распакованном архиве не найдены guard-core.exe и/или RustGuard.exe."
+    }
+
+    if ($VerifyOnly) {
+        Write-Host "Проверен релиз $($release.tag_name), архив $zipName. Установка не запускалась."
+        return
     }
 
     # Останавливаем службу и GUI перед заменой файлов (обновление без потери guard.toml и SQLite).
@@ -263,6 +291,9 @@ try {
 
     Copy-Item -LiteralPath $coreSrc.FullName -Destination $installedCore -Force
     Copy-Item -LiteralPath $guiSrc.FullName -Destination $installedGui -Force
+    if ($null -ne $updateSrc) {
+        Copy-Item -LiteralPath $updateSrc.FullName -Destination (Join-Path $InstallDir "install-online.ps1") -Force
+    }
     if ($null -ne $uninstallSrc) {
         Copy-Item -LiteralPath $uninstallSrc.FullName -Destination $installedUninstall -Force
     }
@@ -351,6 +382,13 @@ try {
     Write-Host "  Ярлык:        $shortcutPath"
     if (-not [string]::IsNullOrWhiteSpace($ServerUrl)) {
         Write-Host "  Центр. сервер: $ServerUrl"
+    }
+    if ($Relaunch) {
+        if ($Tray) {
+            Start-Process -FilePath $installedGui -ArgumentList "--tray"
+        } else {
+            Start-Process -FilePath $installedGui
+        }
     }
 } finally {
     if (Test-Path -LiteralPath $tempDir) {

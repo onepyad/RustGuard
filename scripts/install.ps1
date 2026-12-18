@@ -39,8 +39,13 @@ $scriptDir = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
     Split-Path -Path $MyInvocation.MyCommand.Path -Parent
 }
 if ([string]::IsNullOrWhiteSpace($SourceDir)) {
-    $repoRoot = Split-Path -Path $scriptDir -Parent
-    $SourceDir = Join-Path $repoRoot "target\release"
+    if ((Test-Path -LiteralPath (Join-Path $scriptDir "guard-core.exe") -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $scriptDir "RustGuard.exe") -PathType Leaf)) {
+        $SourceDir = $scriptDir
+    } else {
+        $repoRoot = Split-Path -Path $scriptDir -Parent
+        $SourceDir = Join-Path $repoRoot "target\release"
+    }
 }
 
 $coreSrc = Join-Path $SourceDir "guard-core.exe"
@@ -71,6 +76,11 @@ Copy-Item -LiteralPath $guiSrc  -Destination (Join-Path $InstallDir "RustGuard.e
 $installedCore = Join-Path $InstallDir "guard-core.exe"
 $installedGui  = Join-Path $InstallDir "RustGuard.exe"
 
+$updateSrc = Join-Path $scriptDir "install-online.ps1"
+if (Test-Path -LiteralPath $updateSrc -PathType Leaf) {
+    $online = [System.IO.File]::ReadAllText($updateSrc)
+    [System.IO.File]::WriteAllText((Join-Path $InstallDir "install-online.ps1"), $online, (New-Object System.Text.UTF8Encoding($true)))
+}
 $uninstallSrc = Join-Path $scriptDir "uninstall.ps1"
 $installedUninstall = Join-Path $InstallDir "uninstall.ps1"
 if (Test-Path -LiteralPath $uninstallSrc -PathType Leaf) {

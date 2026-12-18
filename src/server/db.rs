@@ -1,6 +1,6 @@
 use crate::crypto;
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use guard_core::{Network, Protocol, Rule, normalize};
+use guard_core::{MAX_SYNC_BATCH, Network, Protocol, Rule, normalize};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -11,7 +11,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const ONLINE_WINDOW_SECS: u64 = 120;
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_EVENTS_STORED: i64 = 50_000;
-pub const MAX_SYNC_BATCH: usize = 500;
 
 pub fn now_secs() -> u64 {
     SystemTime::now()
@@ -45,15 +44,27 @@ pub struct PolicyProfileView {
     pub agent_count: i64,
 }
 
+fn enabled_by_default() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ProfileInput {
     pub name: String,
     pub mode: String,
     pub poll_secs: u64,
     pub retention_secs: u64,
-    #[serde(default)]
+    #[serde(default = "enabled_by_default")]
     pub share_bans: bool,
     pub protocols: Vec<PolicyProtocol>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BanSyncStatus {
+    pub share_bans: bool,
+    pub pull_lists: bool,
+    pub local_applied: u64,
+    pub cloud_applied: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -70,6 +81,8 @@ pub struct AgentView {
     pub desired_count: u64,
     pub uptime_secs: u64,
     pub protocols: serde_json::Value,
+    pub ban_status: Option<BanSyncStatus>,
+    pub published_bans: u64,
     pub last_seen_at: Option<u64>,
     pub online: bool,
     pub created_at: u64,
@@ -165,6 +178,15 @@ pub struct AgentSharedBan {
     pub until: u64,
 }
 
+/// A complete interval (after, through] of one agent's locally applied bans.
+/// Manual IPs travel separately so older servers still understand shared_bans.
+#[derive(Debug, Clone, Deserialize)]
+pub struct BanPage {
+    pub after: Option<IpAddr>,
+    pub through: Option<IpAddr>,
+    pub manual: BTreeMap<String, Option<u64>>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncRequest {
     #[serde(default)]
@@ -191,10 +213,16 @@ pub struct AgentSyncRequest {
     pub recent_events: Vec<AgentSyncEvent>,
     #[serde(default)]
     pub shared_bans: Vec<AgentSharedBan>,
+    #[serde(default)]
+    pub ban_page: Option<BanPage>,
+    #[serde(default)]
+    pub ban_status: Option<BanSyncStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentListsPayload {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub origins: BTreeMap<String, Vec<u64>>,
     pub allow: Vec<String>,
     pub deny: BTreeMap<String, Option<u64>>,
 }
@@ -212,6 +240,8 @@ pub struct AgentSyncResponse {
     pub ok: bool,
     pub server_time: u64,
     pub agent_id: i64,
+    pub share_bans: bool,
+    pub published_bans: u64,
     pub lists_revision: u64,
     pub lists: Option<AgentListsPayload>,
     pub policy_revision: u64,
@@ -272,7 +302,7 @@ impl ServerDb {
             CREATE TABLE IF NOT EXISTS policy_profiles (
                 id INTEGER PRIMARY KEY,
                 name TEXT UNIQUE NOT NULL,
-                mode TEXT NOT NULL DEFAULT 'observe',
+                mode TEXT NOT NULL DEFAULT 'enforce',
                 poll_secs INTEGER NOT NULL DEFAULT 2,
                 retention_secs INTEGER NOT NULL DEFAULT 604800,
                 share_bans INTEGER NOT NULL DEFAULT 1 CHECK(share_bans IN (0,1)),
@@ -309,6 +339,7 @@ impl ServerDb {
                 created_at INTEGER NOT NULL,
                 UNIQUE(allow, address, scope)
             ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_global_lists_scope ON global_lists(scope);
             CREATE INDEX IF NOT EXISTS idx_global_lists_expires
                 ON global_lists(expires) WHERE expires IS NOT NULL;
 
@@ -351,7 +382,7 @@ impl ServerDb {
         let json = serde_json::to_string(&protocols)?;
         self.conn.execute(
             "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at)
-             VALUES(?1, 'observe', 2, 604800, 1, ?2, 1, ?3)",
+             VALUES(?1, 'enforce', 2, 604800, 1, ?2, 1, ?3)",
             params!["Windows Default", json, now as i64],
         )?;
         Ok(())
@@ -529,12 +560,14 @@ impl ServerDb {
         let mut stmt = self.conn.prepare(
             "SELECT a.id, a.name, a.hostname, a.os_version, a.agent_version,
                     a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
-                    a.uptime_secs, a.status_json, a.last_seen_at, a.created_at
+                    a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
+                    (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
+                       AND (g.expires IS NULL OR g.expires > ?1))
              FROM agents a
              LEFT JOIN policy_profiles p ON p.id = a.profile_id
              ORDER BY a.id ASC",
         )?;
-        let rows = stmt.query_map([], |r| map_agent_row(r, now))?;
+        let rows = stmt.query_map([now], |r| map_agent_row(r, now))?;
         let mut out = Vec::new();
         for item in rows {
             out.push(item?);
@@ -547,11 +580,13 @@ impl ServerDb {
             .query_row(
                 "SELECT a.id, a.name, a.hostname, a.os_version, a.agent_version,
                         a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
-                        a.uptime_secs, a.status_json, a.last_seen_at, a.created_at
+                        a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
+                    (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
+                       AND (g.expires IS NULL OR g.expires > ?2))
                  FROM agents a
                  LEFT JOIN policy_profiles p ON p.id = a.profile_id
                  WHERE a.id = ?1",
-                [id],
+                params![id, now],
                 |r| map_agent_row(r, now),
             )
             .optional()
@@ -610,6 +645,8 @@ impl ServerDb {
         if changed == 0 {
             return Ok(None);
         }
+        // Effective lists depend on group membership, even if the addresses did not change.
+        self.bump_lists_revision()?;
         self.get_agent(id, now)
     }
 
@@ -630,7 +667,16 @@ impl ServerDb {
     }
 
     pub fn delete_agent(&self, id: i64) -> Result<bool> {
-        let changed = self.conn.execute("DELETE FROM agents WHERE id = ?1", [id])?;
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute("DELETE FROM agents WHERE id = ?1", [id])?;
+        if tx.execute(
+            "DELETE FROM global_lists WHERE scope = ?1",
+            [format!("@agent:{id}")],
+        )? > 0
+        {
+            self.bump_lists_revision()?;
+        }
+        tx.commit()?;
         Ok(changed > 0)
     }
 
@@ -651,11 +697,15 @@ impl ServerDb {
             "observe" | "enforce" | "cleanup" => req.mode.trim().to_ascii_lowercase(),
             _ => "observe".to_string(),
         };
-        let status_json = if req.protocols.is_array() {
-            serde_json::to_string(&req.protocols).unwrap_or_else(|_| "[]".to_string())
-        } else {
-            "[]".to_string()
-        };
+        let protocols = req
+            .protocols
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let status_json = serde_json::to_string(&serde_json::json!({
+            "protocols": protocols,
+            "ban_status": req.ban_status,
+        }))?;
 
         tx.execute(
             "UPDATE agents
@@ -728,68 +778,20 @@ impl ServerDb {
             None => None,
         };
 
-        // Import shared bans pushed by any authenticated agent (client already controls
-        // whether to send `shared_bans`; allow-list entries always take precedence).
-        if !req.shared_bans.is_empty() {
-            // Collect effective allow networks (global + agent group) so we never share-ban an allowed IP
-            let allow_nets = load_allow_networks_in_tx(&tx, &agent.group_name)?;
-            let source = format!("shared:{}", truncate(&agent.name, 48));
-
-            for ban in req.shared_bans.iter().take(MAX_SYNC_BATCH) {
-                if ban.until <= now {
-                    continue;
-                }
-                let Ok(canonical_ip) = validate_deny_address(&ban.ip) else {
-                    continue;
-                };
-                let Ok(parsed_ip) = canonical_ip.parse::<IpAddr>() else {
-                    continue;
-                };
-                if allow_nets.iter().any(|net| net.contains(parsed_ip)) {
-                    continue;
-                }
-
-                let existing: Option<Option<i64>> = tx
-                    .query_row(
-                        "SELECT expires FROM global_lists
-                         WHERE allow = 0 AND address = ?1 AND scope = 'global'",
-                        [&canonical_ip],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-
-                match existing {
-                    // Already permanently banned -> keep permanent
-                    Some(None) => {}
-                    // Already temporarily banned -> only extend if new deadline is later
-                    Some(Some(old_exp)) => {
-                        if (ban.until as i64) > old_exp {
-                            tx.execute(
-                                "UPDATE global_lists SET expires = ?1, source = ?2
-                                 WHERE allow = 0 AND address = ?3 AND scope = 'global'",
-                                params![ban.until as i64, &source, &canonical_ip],
-                            )?;
-                            list_changed = true;
-                        }
-                    }
-                    // Not yet in global deny -> insert
-                    None => {
-                        let proto_label = if ban.protocol.trim().is_empty() {
-                            "auto".to_string()
-                        } else {
-                            truncate(ban.protocol.trim(), 32)
-                        };
-                        let comment = format!("Автобан ({proto_label})");
-                        tx.execute(
-                            "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
-                             VALUES(0, ?1, 'global', ?2, ?3, ?4, ?5)",
-                            params![&canonical_ip, ban.until as i64, &source, comment, now as i64],
-                        )?;
-                        list_changed = true;
-                    }
-                }
-            }
+        let share_bans = profile.as_ref().is_none_or(|p| p.share_bans);
+        let scope = format!("@agent:{}", agent.id);
+        // This scope cannot be supplied by an admin group or by the client. A
+        // removal therefore cannot erase another agent's ban or a manual global rule.
+        if !share_bans || (mode != "enforce" && req.ban_page.is_some()) {
+            list_changed |= tx.execute("DELETE FROM global_lists WHERE scope=?1", [&scope])? > 0;
+        } else if mode == "enforce" {
+            list_changed |= reconcile_shared_bans(&tx, agent, req, &scope, now)?;
         }
+        let published_bans: u64 = tx.query_row(
+            "SELECT COUNT(*) FROM global_lists WHERE scope=?1",
+            [&scope],
+            |r| r.get(0),
+        )?;
 
         let mut lists_revision: u64 = tx
             .query_row(
@@ -809,7 +811,11 @@ impl ServerDb {
         }
 
         let lists = if req.lists_revision != lists_revision {
-            Some(load_effective_lists_in_tx(&tx, &agent.group_name)?)
+            Some(load_effective_lists_in_tx(
+                &tx,
+                &agent.group_name,
+                if req.ban_page.is_some() { &scope } else { "" },
+            )?)
         } else {
             None
         };
@@ -837,6 +843,8 @@ impl ServerDb {
             ok: true,
             server_time: now,
             agent_id: agent.id,
+            share_bans,
+            published_bans,
             lists_revision,
             lists,
             policy_revision,
@@ -1176,7 +1184,14 @@ impl ServerDb {
 
 fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView> {
     let status_raw: String = r.get(11)?;
-    let protocols = serde_json::from_str(&status_raw).unwrap_or_else(|_| serde_json::json!([]));
+    let mut status: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
+    // Existing databases contain just the protocol array.
+    let ban_status = serde_json::from_value(status["ban_status"].clone()).ok();
+    let protocols = if status.is_array() {
+        status
+    } else {
+        status["protocols"].take()
+    };
     let last_seen_at: Option<u64> = r.get::<_, Option<i64>>(12)?.map(|v| v as u64);
     let online = last_seen_at.is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_WINDOW_SECS);
     Ok(AgentView {
@@ -1192,6 +1207,8 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         desired_count: r.get::<_, i64>(9)?.max(0) as u64,
         uptime_secs: r.get::<_, i64>(10)?.max(0) as u64,
         protocols,
+        ban_status,
+        published_bans: r.get(14)?,
         last_seen_at,
         online,
         created_at: r.get::<_, i64>(13)? as u64,
@@ -1255,16 +1272,108 @@ fn load_allow_networks_in_tx(tx: &Connection, group_name: &str) -> Result<Vec<Ne
     Ok(nets)
 }
 
-fn load_effective_lists_in_tx(tx: &Connection, group_name: &str) -> Result<AgentListsPayload> {
+fn reconcile_shared_bans(
+    tx: &Connection,
+    agent: &AgentAuthRow,
+    req: &AgentSyncRequest,
+    scope: &str,
+    now: u64,
+) -> Result<bool> {
+    let page = req.ban_page.as_ref();
+    if let Some(p) = page {
+        ensure!(
+            req.shared_bans.len() + p.manual.len() <= MAX_SYNC_BATCH,
+            "ban page too large"
+        );
+        ensure!(
+            !matches!((p.after, p.through), (Some(a), Some(b)) if a >= b),
+            "invalid ban interval"
+        );
+    } else if req.shared_bans.is_empty() {
+        return Ok(false);
+    }
+
+    let in_range = |ip: IpAddr| {
+        page.is_none_or(|p| p.after.is_none_or(|a| ip > a) && p.through.is_none_or(|b| ip <= b))
+    };
+    let allowed = load_allow_networks_in_tx(tx, &agent.group_name)?;
+    let source = format!("shared:{}", truncate(&agent.name, 48));
+    let mut incoming = BTreeMap::new();
+    let auto = req.shared_bans.iter().map(|b| {
+        (
+            b.ip.as_str(),
+            Some(b.until),
+            format!("Автобан ({})", truncate(&b.protocol, 32)),
+        )
+    });
+    let manual = page
+        .into_iter()
+        .flat_map(|p| &p.manual)
+        .map(|(ip, until)| (ip.as_str(), *until, "Ручная блокировка".to_owned()));
+    for (raw, until, comment) in auto.chain(manual) {
+        if until.is_some_and(|t| t <= now || t > i64::MAX as u64) {
+            continue;
+        }
+        let Ok(address) = validate_deny_address(raw) else {
+            continue;
+        };
+        let ip = address.parse::<IpAddr>()?;
+        ensure!(in_range(ip), "IP outside submitted ban interval");
+        if !allowed.iter().any(|net| net.contains(ip)) {
+            incoming.insert(address, (until, comment));
+        }
+    }
+
+    let mut changed = false;
+    if page.is_some() {
+        let mut old = tx.prepare("SELECT address FROM global_lists WHERE scope=?1")?;
+        let mut remove = tx.prepare("DELETE FROM global_lists WHERE scope=?1 AND address=?2")?;
+        for entry in old.query_map([scope], |r| r.get::<_, String>(0))? {
+            let addr = entry?;
+            if !incoming.contains_key(&addr) && in_range(addr.parse()?) {
+                changed |= remove.execute(params![scope, addr])? > 0;
+            }
+        }
+    }
+
+    let mut upsert = tx.prepare(
+        "INSERT INTO global_lists(allow,address,scope,expires,source,comment,created_at)
+         VALUES(0,?1,?2,?3,?4,?5,?6)
+         ON CONFLICT(allow,address,scope) DO UPDATE SET
+            expires=excluded.expires, source=excluded.source, comment=excluded.comment
+         WHERE (global_lists.expires IS NOT excluded.expires OR
+                global_lists.source != excluded.source OR global_lists.comment != excluded.comment)
+           AND (?7 OR global_lists.expires < excluded.expires)",
+    )?;
+    for (address, (until, comment)) in incoming {
+        changed |= upsert.execute(params![
+            address,
+            scope,
+            until,
+            source,
+            comment,
+            now,
+            page.is_some()
+        ])? > 0;
+    }
+    Ok(changed)
+}
+
+fn load_effective_lists_in_tx(
+    tx: &Connection,
+    group_name: &str,
+    own_scope: &str,
+) -> Result<AgentListsPayload> {
     let mut stmt = tx.prepare(
-        "SELECT allow, address, expires
+        "SELECT allow, address, expires, scope
          FROM global_lists
-         WHERE scope = 'global' OR scope = ?1
+         WHERE scope = 'global' OR scope = ?1 OR (scope GLOB '@agent:*' AND scope != ?2)
          ORDER BY allow DESC, address ASC",
     )?;
     let mut allow_set = BTreeSet::new();
     let mut deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    let mut rows = stmt.query([group_name])?;
+    let mut origins: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut rows = stmt.query([group_name, own_scope])?;
     while let Some(row) = rows.next()? {
         let is_allow = row.get::<_, i64>(0)? != 0;
         let addr: String = row.get(1)?;
@@ -1272,6 +1381,16 @@ fn load_effective_lists_in_tx(tx: &Connection, group_name: &str) -> Result<Agent
         if is_allow {
             allow_set.insert(addr);
         } else {
+            // Report only numeric agent IDs. Do not send hostnames, tokens or
+            // administrator comments to peers. Zero denotes a server rule.
+            if !own_scope.is_empty() {
+                let scope: String = row.get(3)?;
+                let id = scope
+                    .strip_prefix("@agent:")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                origins.entry(addr.clone()).or_default().push(id);
+            }
             deny.entry(addr)
                 .and_modify(|existing| match (*existing, exp) {
                     (None, _) | (_, None) => *existing = None,
@@ -1280,7 +1399,13 @@ fn load_effective_lists_in_tx(tx: &Connection, group_name: &str) -> Result<Agent
                 .or_insert(exp);
         }
     }
+    origins.retain(|_, ids| {
+        ids.sort_unstable();
+        ids.dedup();
+        ids.as_slice() != [0]
+    });
     Ok(AgentListsPayload {
+        origins,
         allow: allow_set.into_iter().collect(),
         deny,
     })
@@ -1535,6 +1660,8 @@ mod tests {
         let profiles = db.list_profiles()?;
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "Windows Default");
+        assert_eq!(profiles[0].mode, "enforce");
+        assert!(profiles[0].share_bans);
         assert_eq!(profiles[0].protocols.len(), 13);
         assert!(profiles[0].protocols[0].enabled);
 
@@ -1609,44 +1736,75 @@ mod tests {
         let auth_a = db.find_agent_by_token(&token_a)?.unwrap();
         let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
 
-        let resp_a = db.process_agent_sync(
-            &auth_a,
-            &AgentSyncRequest {
-                agent_name: agent_a.name,
-                hostname: "SRV-A".into(),
-                os_version: "Windows Server 2022".into(),
-                agent_version: "0.1.0".into(),
-                mode: "enforce".into(),
-                desired_count: 1,
-                uptime_secs: 120,
-                lists_revision: 0,
-                policy_revision: 0,
-                protocols: serde_json::json!([]),
-                recent_events: vec![AgentSyncEvent {
-                    seq: Some(1),
-                    at: now,
+        let mut request = AgentSyncRequest {
+            agent_name: agent_a.name,
+            hostname: "SRV-A".into(),
+            os_version: "Windows Server 2022".into(),
+            agent_version: "0.1.0".into(),
+            mode: "enforce".into(),
+            desired_count: 1,
+            uptime_secs: 120,
+            lists_revision: 0,
+            policy_revision: 0,
+            protocols: serde_json::json!([]),
+            recent_events: vec![AgentSyncEvent {
+                seq: Some(1),
+                at: now,
+                ip: "198.51.100.99".into(),
+                protocol: "rdp".into(),
+                decision: "block".into(),
+                until: Some(now + 3600),
+            }],
+            ban_page: None,
+            ban_status: None,
+            shared_bans: vec![
+                // Should be ignored because covered by allow 203.0.113.0/24
+                AgentSharedBan {
+                    ip: "203.0.113.55".into(),
+                    protocol: "rdp".into(),
+                    until: now + 3600,
+                },
+                // Should be imported globally
+                AgentSharedBan {
                     ip: "198.51.100.99".into(),
                     protocol: "rdp".into(),
-                    decision: "block".into(),
-                    until: Some(now + 3600),
-                }],
-                shared_bans: vec![
-                    // Should be ignored because covered by allow 203.0.113.0/24
-                    AgentSharedBan {
-                        ip: "203.0.113.55".into(),
-                        protocol: "rdp".into(),
-                        until: now + 3600,
-                    },
-                    // Should be imported globally
-                    AgentSharedBan {
-                        ip: "198.51.100.99".into(),
-                        protocol: "rdp".into(),
-                        until: now + 3600,
-                    },
-                ],
+                    until: now + 3600,
+                },
+            ],
+        };
+        for mode in ["observe", "cleanup", "invalid"] {
+            request.mode = mode.into();
+            let response = db.process_agent_sync(&auth_a, &request, now)?;
+            assert!(!response.lists.unwrap().deny.contains_key("198.51.100.99"));
+        }
+        request.mode = "enforce".into();
+        let private = db.create_profile(
+            &ProfileInput {
+                name: "Local only".into(),
+                mode: "enforce".into(),
+                poll_secs: 2,
+                retention_secs: 604800,
+                share_bans: false,
+                protocols: default_protocols(),
             },
             now,
         )?;
+        let (_, token) = db.create_agent("LOCAL", "prod", Some(private.id), now)?;
+        let local = db.find_agent_by_token(&token)?.unwrap();
+        let response = db.process_agent_sync(&local, &request, now)?;
+        assert!(!response.lists.unwrap().deny.contains_key("198.51.100.99"));
+        let mut oversized = request.clone();
+        oversized
+            .shared_bans
+            .resize(MAX_SYNC_BATCH, request.shared_bans[0].clone());
+        oversized.shared_bans.push(AgentSharedBan {
+            ip: "198.51.100.100".into(),
+            protocol: "rdp".into(),
+            until: now + 3600,
+        });
+        let legacy = db.process_agent_sync(&auth_a, &oversized, now)?;
+        assert!(legacy.lists.unwrap().deny.contains_key("198.51.100.100"));
+        let resp_a = db.process_agent_sync(&auth_a, &request, now)?;
         assert!(resp_a.ok);
         assert!(resp_a.policy.is_some());
 
@@ -1665,6 +1823,8 @@ mod tests {
                 policy_revision: prof.revision,
                 protocols: serde_json::json!([]),
                 recent_events: vec![],
+                ban_page: None,
+                ban_status: None,
                 shared_bans: vec![],
             },
             now + 5,
@@ -1674,6 +1834,53 @@ mod tests {
         assert!(lists.allow.contains(&"203.0.113.0/24".to_string()));
         assert_eq!(lists.deny.get("198.51.100.99"), Some(&Some(now + 3600)));
         assert!(!lists.deny.contains_key("203.0.113.55"));
+        Ok(())
+    }
+
+    #[test]
+    fn shared_pages_withdraw_only_the_covered_interval_and_expire() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000;
+        let (a, token) = db.create_agent("A", "test", None, now)?;
+        let sender = db.find_agent_by_token(&token)?.unwrap();
+        let (_, token) = db.create_agent("B", "test", None, now)?;
+        let receiver = db.find_agent_by_token(&token)?.unwrap();
+        let request = |page| {
+            serde_json::from_value::<AgentSyncRequest>(serde_json::json!({
+                "mode":"enforce", "ban_page":page,
+            }))
+            .unwrap()
+        };
+        let initial = request(serde_json::json!({
+            "manual":{"198.51.100.1":null,"198.51.100.2":now+90,"2001:db8::1":null}
+        }));
+        let empty = request(serde_json::json!({"manual":{}}));
+        let sent = db.process_agent_sync(&sender, &initial, now)?;
+        assert_eq!(sent.published_bans, 3);
+        let first = request(serde_json::json!({"through":"198.51.100.1","manual":{}}));
+        let second =
+            request(serde_json::json!({"after":"198.51.100.1","manual":{"198.51.100.2":now+60}}));
+        assert_eq!(
+            db.process_agent_sync(&sender, &first, now)?.published_bans,
+            2
+        );
+        let updated = db.process_agent_sync(&sender, &second, now)?;
+        assert_eq!(updated.published_bans, 1);
+        let got = db.process_agent_sync(&receiver, &empty, now)?;
+        let lists = got.lists.unwrap();
+        assert_eq!(lists.deny["198.51.100.2"], Some(now + 60));
+        assert_eq!(lists.origins["198.51.100.2"], [a.id as u64]);
+        let expired = db.process_agent_sync(&receiver, &empty, now + 60)?;
+        assert!(expired.lists.unwrap().deny.is_empty());
+        db.process_agent_sync(&sender, &initial, now + 61)?;
+        db.delete_agent(a.id)?;
+        assert!(
+            db.process_agent_sync(&receiver, &empty, now + 62)?
+                .lists
+                .unwrap()
+                .deny
+                .is_empty()
+        );
         Ok(())
     }
 
@@ -1705,6 +1912,8 @@ mod tests {
                 policy_revision: 0,
                 protocols: serde_json::json!([]),
                 recent_events: vec![],
+                ban_page: None,
+                ban_status: None,
                 shared_bans: vec![],
             },
             now + 10,
@@ -1729,6 +1938,8 @@ mod tests {
                 policy_revision: 0,
                 protocols: serde_json::json!([]),
                 recent_events: vec![],
+                ban_page: None,
+                ban_status: None,
                 shared_bans: vec![],
             },
             now + 61,

@@ -81,11 +81,13 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                 status["saved"] = Value::Bool(true);
                 status["command_notice"] = Value::String("Настройки сброшены к TOML".into());
             }
-            Request::SetMode { .. } => {
+            Request::SetMode { .. }
+            | Request::ObserveAfterCleanup
+            | Request::EnforceWithTrustedIp { .. } => {
                 status["command_notice"] = Value::String("Режим Firewall обновлён".into());
             }
             Request::UnblockAll => {
-                status["command_notice"] = Value::String("Все блокировки сняты".into());
+                status["command_notice"] = Value::String("Местные блокировки сняты".into());
             }
             Request::ClearHistory => {
                 status["command_notice"] = Value::String("Журнал очищен".into());
@@ -143,9 +145,9 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                 status["command_notice"] =
                     Value::String("Правила блокировки, GeoIP и действия сохранены".into());
             }
-            Request::EnableFirewallSafely => {
+            Request::EnableFirewallPreservePolicy => {
                 status["command_notice"] =
-                    Value::String("Брандмауэр Windows безопасно включён (Allow по умолчанию)".into());
+                    Value::String("Брандмауэр Windows включён. Политики сохранены.".into());
             }
             Request::DownloadGeoIpDb => {
                 let ranges = val["ranges"].as_u64().unwrap_or(0);
@@ -592,7 +594,7 @@ mod tests {
         assert_eq!(client.history_limit(), 1000);
 
         assert!(client.send(Request::UnblockAll));
-        assert_eq!(next().status["command_notice"], "Все блокировки сняты");
+        assert_eq!(next().status["command_notice"], "Местные блокировки сняты");
 
         assert!(client.send(Request::ClearHistory));
         assert_eq!(next().status["command_notice"], "Журнал очищен");

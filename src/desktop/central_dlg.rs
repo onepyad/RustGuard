@@ -156,6 +156,13 @@ pub(crate) fn format_central_status(central: &Value, local_time: bool) -> String
         format!("Ревизии: списки #{lists_rev}   |   политика #{policy_rev}"),
         format!("Централизованные списки: Allow {allow_cnt}   |   Deny {deny_cnt}"),
     ];
+    if enabled && central["server_sharing"] == false {
+        lines.push("Сервер запретил публикацию IP в профиле этого клиента.".into());
+    } else if let Some(count) = central["published_bans"].as_u64() {
+        lines.push(format!("На сервере активны мои блокировки: {count}"));
+    } else if enabled && central["last_sync_at"].is_i64() && !central["last_error"].is_string() {
+        lines.push("Обновите сервер для обмена ручными блокировками.".into());
+    }
     if let Some(err) = central["last_error"]
         .as_str()
         .map(str::trim)
@@ -276,9 +283,9 @@ fn init(h: HWND, c: &Context<'_>) {
         );
 
         let token_label = if has_token {
-            "Токен агента (токен сохранён — оставьте пустым, чтобы сохранить текущий):"
+            "Токен сохранён. При изменении URL введите новый токен."
         } else {
-            "Токен агента (оставьте пустым, чтобы сохранить текущий):"
+            "Токен агента:"
         };
         control(0, w!("STATIC"), token_label, 18, 100, 544, 20, 0, 0);
         let token_edit = control(
@@ -390,7 +397,7 @@ fn init(h: HWND, c: &Context<'_>) {
             (
                 ID_PULL_LISTS,
                 264,
-                "Получать централизованные списки (Allow / Deny)",
+                "Получать облачные блокировки и белый список",
                 pull_lists,
             ),
             (
@@ -402,7 +409,7 @@ fn init(h: HWND, c: &Context<'_>) {
             (
                 ID_SHARE_BANS,
                 316,
-                "Делиться локальными автоблокировками с парком",
+                "Отправлять автоматические и ручные блокировки",
                 share_bans,
             ),
         ] {
@@ -523,7 +530,8 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     enabled: SendDlgItemMessageW(h, ID_ENABLED, BM_GETCHECK, 0, 0) == 1,
                     url: read_dlg_text(h, ID_URL),
                     token: read_dlg_text(h, ID_TOKEN),
-                    has_token: c.central["has_token"].as_bool().unwrap_or(false),
+                    has_token: c.central["has_token"].as_bool().unwrap_or(false)
+                        && c.central["url"].as_str() == Some(read_dlg_text(h, ID_URL).trim()),
                     agent_name: read_dlg_text(h, ID_AGENT_NAME),
                     sync_secs: read_dlg_text(h, ID_SYNC_SECS),
                     sync_unit: duration::selected_unit_from_combo(

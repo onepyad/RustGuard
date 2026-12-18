@@ -42,7 +42,6 @@ pub const TILE_LABELS: [&str; 13] = [
 pub enum LedState {
     Green,
     Red,
-    Amber,
     Gray,
 }
 
@@ -58,48 +57,24 @@ pub fn led_state(connected: bool, enabled: bool, has_error: bool) -> LedState {
     }
 }
 
-pub fn compact_count(n: u64) -> String {
-    if n < 1_000 {
-        n.to_string()
-    } else if n < 10_000 {
-        format!("{:.1}k", n as f64 / 1000.0)
-    } else if n < 1_000_000 {
-        format!("{}k", n / 1_000)
-    } else {
-        format!("{}M", n / 1_000_000)
-    }
-}
-
-/// Returns `(badge_text, is_block_alert)` when a protocol has telemetry activity.
-pub fn format_badge(events_seen: u64, blocks_triggered: u64) -> Option<(String, bool)> {
-    if blocks_triggered > 0 {
-        Some((compact_count(blocks_triggered), true))
-    } else if events_seen > 0 {
-        Some((compact_count(events_seen), false))
-    } else {
-        None
-    }
-}
-
 /// Computes the 2-row horizontal tile rectangles for all 13 monitored protocols
 /// (9 tiles on row 1, 4 tiles on row 2), matching the RdpGuard Dashboard layout.
 pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 13] {
     let px = |n: i32| (n as f32 * scale).round() as i32;
-    let gap = px(6);
-    let tile_h = px(28);
-    let row1_top = y + px(24);
-    let row2_top = row1_top + tile_h + px(6);
+    let gap = px(8);
+    let tile_h = px(34);
+    let row1_top = y + px(32);
+    let row2_top = row1_top + tile_h + gap;
 
-    let avail = width.max(px(400));
-    let r1_count = 9i32;
-    let r1_w = ((avail - gap * (r1_count - 1)) / r1_count).max(px(64));
-
-    let r2_w = px(136).min(((avail - gap * 3) / 4).max(px(90)));
+    let avail = width.clamp(px(690), px(985));
+    let available = avail - gap * 8;
+    // Give MySQL and MS-SQL a little more room than SIP and FTP.
+    let weights = [0, 10, 20, 31, 42, 53, 64, 77, 90, 100];
 
     let mut rects = [RECT::default(); 13];
     for (i, slot) in rects.iter_mut().enumerate().take(9) {
-        let left = x + i as i32 * (r1_w + gap);
-        let right = if i == 8 { x + avail } else { left + r1_w };
+        let left = x + i as i32 * gap + available * weights[i] / 100;
+        let right = x + i as i32 * gap + available * weights[i + 1] / 100;
         *slot = RECT {
             left,
             top: row1_top,
@@ -107,6 +82,7 @@ pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 13] {
             bottom: row1_top + tile_h,
         };
     }
+    let r2_w = available * 14 / 100;
     for (j, slot) in rects.iter_mut().enumerate().skip(9) {
         let col = (j - 9) as i32;
         let left = x + col * (r2_w + gap);
@@ -137,60 +113,67 @@ fn text(dc: HDC, x: i32, y: i32, color: u32, value: &str) {
 }
 
 fn indicator(dc: HDC, x: i32, y: i32, radius: f32, state: LedState) {
-    let half = radius.ceil() as i32;
-    for j in -half..=half {
-        for i in -half..=half {
-            let dx = (i as f32 + 0.5) / radius;
-            let dy = (j as f32 + 0.5) / radius;
-            let d = dx * dx + dy * dy;
-            if d > 1.0 {
-                continue;
-            }
-            let shine = (1.0 - dx * dx * 1.6 - (dy + 0.42).powi(2) * 7.0).max(0.0);
-            // GDI COLORREF layout is 0x00BBGGRR.
-            let color = match state {
-                LedState::Green => {
-                    let g = (218.0 - 65.0 * d + 16.0 * dy).clamp(0.0, 255.0) as u32;
-                    let r = (34.0 + 185.0 * shine).clamp(0.0, 255.0) as u32;
-                    let b = (78.0 + 145.0 * shine).clamp(0.0, 255.0) as u32;
-                    r | (g << 8) | (b << 16)
-                }
-                LedState::Red => {
-                    let r = (232.0 - 68.0 * d + 16.0 * dy).clamp(0.0, 255.0) as u32;
-                    let gb = (48.0 + 175.0 * shine).clamp(0.0, 255.0) as u32;
-                    r | (gb << 8) | (gb << 16)
-                }
-                LedState::Amber => {
-                    let r = (242.0 - 45.0 * d).clamp(0.0, 255.0) as u32;
-                    let g = (158.0 - 45.0 * d + 75.0 * shine).clamp(0.0, 255.0) as u32;
-                    let b = (22.0 + 165.0 * shine).clamp(0.0, 255.0) as u32;
-                    r | (g << 8) | (b << 16)
-                }
-                LedState::Gray => {
-                    let v =
-                        (182.0 - 34.0 * d + 52.0 * shine - 12.0 * dy).clamp(0.0, 255.0) as u32;
-                    v * 0x010101
-                }
-            };
-            // SAFETY: drawing only within the clipped paint context.
-            unsafe {
-                SetPixelV(dc, x + i, y + j, color);
-            }
-        }
+    let r = radius.round() as i32;
+    let color = match state {
+        LedState::Green => 0x37862b,
+        LedState::Red => 0x3030b8,
+        LedState::Gray => 0x86817b,
+    };
+    unsafe {
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let old_brush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, color);
+        Ellipse(dc, x - r, y - r, x + r + 1, y + r + 1);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
     }
 }
 
-/// Draws the top RdpGuard-style service & protection status header bar.
-#[allow(clippy::too_many_arguments)]
+fn font(size: i32, weight: u32) -> HFONT {
+    unsafe {
+        CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            weight as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.into(),
+            0,
+            0,
+            CLEARTYPE_QUALITY.into(),
+            0,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+fn divider(dc: HDC, x: i32, right: i32, y: i32) {
+    unsafe {
+        SetDCBrushColor(dc, 0xdcd6d1);
+        FillRect(
+            dc,
+            &RECT {
+                left: x,
+                right,
+                top: y,
+                bottom: y + 1,
+            },
+            GetStockObject(DC_BRUSH),
+        );
+    }
+}
+
 pub fn draw_header(
     dc: HDC,
     width: i32,
     scale: f32,
     connected: bool,
-    mode: Option<&str>,
-    debug: bool,
-    fw_disabled: bool,
     subtitle: &str,
+    warning: bool,
+    section: &str,
 ) {
     let px = |n: i32| (n as f32 * scale).round() as i32;
     unsafe {
@@ -198,117 +181,48 @@ pub fn draw_header(
         if saved == 0 {
             return;
         }
-        let header_h = px(54);
-        SetBkMode(dc, TRANSPARENT as i32);
-        let brush = GetStockObject(DC_BRUSH);
-        SetDCBrushColor(dc, 0xffffff);
         FillRect(
             dc,
             &RECT {
                 left: 0,
                 top: 0,
                 right: width,
-                bottom: header_h,
+                bottom: px(258),
             },
-            brush,
+            GetStockObject(WHITE_BRUSH),
         );
-        // Subtle 1px bottom border (#D8DFE8 -> BGR 0xE8DFD8)
-        SetDCBrushColor(dc, 0xe8dfd8);
-        FillRect(
+        SetBkMode(dc, TRANSPARENT as i32);
+        let heading = font(px(17), FW_SEMIBOLD);
+        let regular = font(px(14), FW_NORMAL);
+        indicator(
             dc,
-            &RECT {
-                left: 0,
-                top: header_h - 1,
-                right: width,
-                bottom: header_h,
+            px(28),
+            px(36),
+            7. * scale,
+            if connected {
+                LedState::Green
+            } else {
+                LedState::Red
             },
-            brush,
         );
-
-        let make_font = |size: i32, weight: i32| {
-            CreateFontW(
-                -px(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.into(),
-                0,
-                0,
-                CLEARTYPE_QUALITY.into(),
-                0,
-                w!("Segoe UI"),
-            )
-        };
-        let title_font = make_font(15, FW_SEMIBOLD as i32);
-        let sub_font = make_font(12, FW_NORMAL as i32);
-        let badge_font = make_font(13, FW_SEMIBOLD as i32);
-
-        let dot_state = if !connected {
-            LedState::Red
-        } else {
-            match mode {
-                Some("enforce") => LedState::Green,
-                Some("observe") => LedState::Amber,
-                _ => LedState::Red,
-            }
-        };
-        indicator(dc, px(24), px(27), 6.5 * scale, dot_state);
-
-        SelectObject(dc, title_font);
-        text(dc, px(42), px(9), 0x2a1f16, "Служба GuardObserver");
-
-        SelectObject(dc, sub_font);
-        text(dc, px(42), px(29), 0x7a6b5d, subtitle);
-
-        // Protection status label to the left of the header buttons
-        let (prot_label, prot_color) = if !connected {
-            ("Отключена", 0x2626b8)
-        } else if fw_disabled {
-            ("Firewall выкл.!", 0x1c1cd8)
-        } else {
-            match mode {
-                Some("enforce") => ("Включена", 0x3d8015),
-                Some("observe") => ("Наблюдение", 0x0953b4),
-                Some("cleanup") => ("Очистка", 0x2626b8),
-                _ => ("Неизвестно", 0x777777),
-            }
-        };
-        let status_x = if fw_disabled {
-            (width - px(710)).max(px(230))
-        } else {
-            (width - px(570)).max(px(260))
-        };
-        if width >= px(760) {
-            SelectObject(dc, sub_font);
-            text(dc, status_x, px(19), 0x7a6b5d, "Защита:");
-            SelectObject(dc, badge_font);
-            text(dc, status_x + px(54), px(18), prot_color, prot_label);
-            if debug && !fw_disabled {
-                let dbg_x = status_x + px(142);
-                SetDCBrushColor(dc, 0xd8effe);
-                FillRect(
-                    dc,
-                    &RECT {
-                        left: dbg_x,
-                        top: px(17),
-                        right: dbg_x + px(54),
-                        bottom: px(35),
-                    },
-                    brush,
-                );
-                SelectObject(dc, sub_font);
-                text(dc, dbg_x + px(7), px(18), 0x0953b4, "DEBUG");
-            }
+        SelectObject(dc, heading);
+        text(dc, px(47), px(14), 0x29221c, "Служба GuardObserver");
+        text(dc, px(22), px(226), 0x29221c, section);
+        SelectObject(dc, regular);
+        text(
+            dc,
+            px(47),
+            px(37),
+            if warning { 0x2929a6 } else { 0x695f57 },
+            subtitle,
+        );
+        if connected {
+            text(dc, width - px(299), px(26), 0x695f57, "Режим защиты");
         }
-
+        divider(dc, px(22), width - px(22), px(72));
         RestoreDC(dc, saved);
-        DeleteObject(badge_font);
-        DeleteObject(sub_font);
-        DeleteObject(title_font);
+        DeleteObject(heading);
+        DeleteObject(regular);
     }
 }
 
@@ -324,7 +238,6 @@ pub fn draw_protocols(
     errors: &[bool; 13],
     counts: &[(u64, u64); 13],
     connected: bool,
-    selected: Option<usize>,
     hovered: Option<usize>,
 ) {
     let px = |n: i32| (n as f32 * scale).round() as i32;
@@ -335,41 +248,42 @@ pub fn draw_protocols(
         }
         SetBkMode(dc, TRANSPARENT as i32);
 
-        let make_font = |size: i32, weight: i32| {
-            CreateFontW(
-                -px(size),
-                0,
-                0,
-                0,
-                weight,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.into(),
-                0,
-                0,
-                CLEARTYPE_QUALITY.into(),
-                0,
-                w!("Segoe UI"),
-            )
-        };
-        let heading_font = make_font(13, FW_SEMIBOLD as i32);
-        let tile_font = make_font(12, FW_NORMAL as i32);
-        let tile_bold = make_font(12, FW_SEMIBOLD as i32);
-        let hint_font = make_font(11, FW_NORMAL as i32);
-        let badge_font = make_font(10, FW_BOLD as i32);
-
+        let heading_font = font(px(17), FW_SEMIBOLD);
+        let tile_font = font(px(14), FW_NORMAL);
+        let hint_font = font(px(13), FW_NORMAL);
         SelectObject(dc, heading_font);
-        text(dc, x, y + px(2), 0x2a1f16, "Отслеживаемые протоколы");
-
+        text(dc, x, y, 0x29221c, "Протоколы");
         SelectObject(dc, hint_font);
-        let hint = "Нажмите на протокол для настройки";
-        let hint_w: Vec<u16> = hint.encode_utf16().collect();
-        let mut hsz = SIZE::default();
-        GetTextExtentPoint32W(dc, hint_w.as_ptr(), hint_w.len() as i32, &mut hsz);
-        if width > hsz.cx + px(220) {
-            text(dc, x + width - hsz.cx, y + px(4), 0x8a7d70, hint);
-        }
+        let hint = if !connected {
+            "Для настройки нужна связь со службой".to_owned()
+        } else if let Some(i) = hovered {
+            let state = match led_state(true, enabled[i], errors[i]) {
+                LedState::Green => "работает",
+                LedState::Red => "ошибка",
+                LedState::Gray => "отключён",
+            };
+            format!(
+                "{} · {}     События: {}     Срабатывания: {}",
+                LABELS[i], state, counts[i].0, counts[i].1
+            )
+        } else {
+            "Выберите протокол, чтобы настроить защиту".to_owned()
+        };
+        let mut area = RECT {
+            left: x + px(145),
+            top: y + px(2),
+            right: x + width,
+            bottom: y + px(23),
+        };
+        let mut buf: Vec<_> = hint.encode_utf16().collect();
+        SetTextColor(dc, 0x695f57);
+        DrawTextW(
+            dc,
+            buf.as_mut_ptr(),
+            buf.len() as i32,
+            &mut area,
+            DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
 
         let rects = tile_rects(x, y, width, scale);
         let brush = GetStockObject(DC_BRUSH);
@@ -380,92 +294,22 @@ pub fn draw_protocols(
         for (index, r) in rects.iter().enumerate() {
             let state = led_state(connected, enabled[index], errors[index]);
             let is_hover = hovered == Some(index);
-            let is_sel = selected == Some(index);
-
-            // COLORREF is 0x00BBGGRR
-            let (bg, border) = if is_sel {
-                (0xffede0, 0xd87025)
-            } else if is_hover {
-                (0xfff5ec, 0xeb8438)
-            } else {
-                match state {
-                    LedState::Green => (0xf4fdf0, 0xa8e090),
-                    LedState::Red => (0xf2f2fe, 0x9898eb),
-                    _ => (0xffffff, 0xd8d0c8),
-                }
-            };
-            SetDCBrushColor(dc, bg);
-            SetDCPenColor(dc, border);
-            RoundRect(dc, r.left, r.top, r.right, r.bottom, px(6), px(6));
-
+            SetDCBrushColor(dc, if is_hover { 0xfff5ec } else { 0xffffff });
+            SetDCPenColor(dc, if is_hover { 0xbc7023 } else { 0xcac4bd });
+            Rectangle(dc, r.left, r.top, r.right, r.bottom);
             let cy = (r.top + r.bottom) / 2;
-            indicator(dc, r.left + px(11), cy, 4.0 * scale, state);
-
-            SelectObject(
-                dc,
-                if state == LedState::Green || is_hover {
-                    tile_bold
-                } else {
-                    tile_font
-                },
-            );
-            let label_color = match state {
-                LedState::Green => 0x203b14,
-                LedState::Red => 0x1e1ea8,
-                _ => 0x3b332c,
-            };
+            SelectObject(dc, tile_font);
             let label = TILE_LABELS[index];
             let lbuf: Vec<u16> = label.encode_utf16().collect();
             let mut lsz = SIZE::default();
             GetTextExtentPoint32W(dc, lbuf.as_ptr(), lbuf.len() as i32, &mut lsz);
-            text(dc, r.left + px(20), cy - lsz.cy / 2, label_color, label);
-
-            if connected
-                && let Some((badge, is_alert)) = format_badge(counts[index].0, counts[index].1)
-            {
-                SelectObject(dc, badge_font);
-                let bbuf: Vec<u16> = badge.encode_utf16().collect();
-                let mut bsz = SIZE::default();
-                GetTextExtentPoint32W(dc, bbuf.as_ptr(), bbuf.len() as i32, &mut bsz);
-                let pill_w = bsz.cx + px(8);
-                let pill_right = r.right - px(4);
-                let pill_left = pill_right - pill_w;
-                if pill_left >= r.left + px(22) + lsz.cx {
-                    let pill_top = cy - px(7);
-                    let pill_bottom = cy + px(7);
-                    SetDCBrushColor(dc, if is_alert { 0x3842dc } else { 0xece6df });
-                    SetDCPenColor(dc, if is_alert { 0x3842dc } else { 0xece6df });
-                    RoundRect(dc, pill_left, pill_top, pill_right, pill_bottom, px(5), px(5));
-                    SetTextColor(dc, if is_alert { 0xffffff } else { 0x55483c });
-                    TextOutW(
-                        dc,
-                        pill_left + (pill_w - bsz.cx) / 2,
-                        pill_top + ((pill_bottom - pill_top) - bsz.cy) / 2,
-                        bbuf.as_ptr(),
-                        bbuf.len() as i32,
-                    );
-                }
-            }
+            let start = ((r.left + r.right - lsz.cx - px(17)) / 2).max(r.left + px(4));
+            indicator(dc, start + px(4), cy, 4.0 * scale, state);
+            text(dc, start + px(17), cy - lsz.cy / 2, 0x332b24, label);
         }
-
-        // Subtle divider line below protocol grid
-        let div_y = y + px(92);
-        SetDCBrushColor(dc, 0xe4dcd4);
-        FillRect(
-            dc,
-            &RECT {
-                left: x,
-                top: div_y,
-                right: x + width,
-                bottom: div_y + 1,
-            },
-            brush,
-        );
-
+        divider(dc, x, x + width, y + px(121));
         RestoreDC(dc, saved);
-        DeleteObject(badge_font);
         DeleteObject(hint_font);
-        DeleteObject(tile_bold);
         DeleteObject(tile_font);
         DeleteObject(heading_font);
     }
@@ -499,14 +343,5 @@ mod tests {
         assert_eq!(led_state(true, false, true), LedState::Red);
         assert_eq!(led_state(true, true, false), LedState::Green);
         assert_eq!(led_state(true, false, false), LedState::Gray);
-    }
-
-    #[test]
-    fn badge_formatting_is_compact() {
-        assert_eq!(format_badge(0, 0), None);
-        assert_eq!(format_badge(42, 0), Some(("42".into(), false)));
-        assert_eq!(format_badge(1500, 0), Some(("1.5k".into(), false)));
-        assert_eq!(format_badge(500, 3), Some(("3".into(), true)));
-        assert_eq!(format_badge(500, 12_500), Some(("12k".into(), true)));
     }
 }

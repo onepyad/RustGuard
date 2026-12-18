@@ -769,11 +769,8 @@ fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Resu
     Ok(())
 }
 
-/// Enables Windows Firewall across all profiles safely by first setting the
-/// default policy to `allowinbound,allowoutbound` so existing RDP/service
-/// connections are never locked out, then turning all profiles on.
-#[allow(dead_code)]
-pub fn enable_safely_allow_default() -> Result<()> {
+/// Keep the administrator's inbound and outbound policies intact.
+pub fn enable_profiles() -> Result<()> {
     use std::os::windows::process::CommandExt;
 
     let run_netsh = |args: &[&str]| -> Result<()> {
@@ -796,13 +793,6 @@ pub fn enable_safely_allow_default() -> Result<()> {
         Ok(())
     };
 
-    run_netsh(&[
-        "advfirewall",
-        "set",
-        "allprofiles",
-        "firewallpolicy",
-        "allowinbound,allowoutbound",
-    ])?;
     run_netsh(&["advfirewall", "set", "allprofiles", "state", "on"])?;
     Ok(())
 }

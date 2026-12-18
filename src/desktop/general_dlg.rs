@@ -35,7 +35,6 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const ID_POLL: i32 = 301;
 const ID_RETENTION: i32 = 302;
 const ID_RETENTION_UNIT: i32 = 303;
-const ID_CHK_MINIMIZE: i32 = 310;
 const ID_CHK_NOTIFICATIONS: i32 = 311;
 const ID_CHK_LOCAL_TIME: i32 = 312;
 const ID_CHK_AUTOSTART: i32 = 313;
@@ -50,7 +49,6 @@ fn wide(text: &str) -> Vec<u16> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Prefs {
-    pub minimize_to_tray_on_close: bool,
     pub tray_notifications: bool,
     pub local_time: bool,
     pub auto_check_updates: bool,
@@ -60,7 +58,6 @@ pub struct Prefs {
 impl Default for Prefs {
     fn default() -> Self {
         Self {
-            minimize_to_tray_on_close: false,
             tray_notifications: true,
             local_time: true,
             auto_check_updates: true,
@@ -131,11 +128,6 @@ impl Prefs {
                 &mut key,
             ) == ERROR_SUCCESS
             {
-                prefs.minimize_to_tray_on_close = read_reg_bool(
-                    key,
-                    "MinimizeToTrayOnClose",
-                    prefs.minimize_to_tray_on_close,
-                );
                 prefs.tray_notifications =
                     read_reg_bool(key, "TrayNotifications", prefs.tray_notifications);
                 prefs.local_time = read_reg_bool(key, "LocalTime", prefs.local_time);
@@ -166,7 +158,6 @@ impl Prefs {
                 null_mut(),
             ) == ERROR_SUCCESS
             {
-                write_reg_bool(key, "MinimizeToTrayOnClose", self.minimize_to_tray_on_close);
                 write_reg_bool(key, "TrayNotifications", self.tray_notifications);
                 write_reg_bool(key, "LocalTime", self.local_time);
                 write_reg_bool(key, "AutoCheckUpdates", self.auto_check_updates);
@@ -392,7 +383,7 @@ fn init(h: HWND, c: &Context<'_>) {
             left: 0,
             top: 0,
             right: px(520),
-            bottom: px(474),
+            bottom: px(446),
         };
         AdjustWindowRectEx(
             &mut rect,
@@ -513,7 +504,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             w!("STATIC"),
             if connected {
-                "Введите число и выберите единицу измерения (час, мес, год)."
+                "Старые события удаляются по истечении этого срока."
             } else {
                 "Параметры службы доступны при подключении к GuardObserver."
             },
@@ -537,30 +528,11 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
         );
         control(
-            ID_CHK_MINIMIZE,
-            w!("BUTTON"),
-            "Сворачивать в трей при закрытии окна (×)",
-            18,
-            168,
-            484,
-            22,
-            0,
-            BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
-        );
-        SendDlgItemMessageW(
-            h,
-            ID_CHK_MINIMIZE,
-            BM_SETCHECK,
-            usize::from(c.initial_prefs.minimize_to_tray_on_close),
-            0,
-        );
-
-        control(
             ID_CHK_NOTIFICATIONS,
             w!("BUTTON"),
             "Показывать уведомления в трее о новых блокировках",
             18,
-            196,
+            168,
             484,
             22,
             0,
@@ -579,7 +551,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Отображать время в локальном часовом поясе",
             18,
-            224,
+            196,
             484,
             22,
             0,
@@ -596,9 +568,9 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_CHK_AUTOSTART,
             w!("BUTTON"),
-            "Запускать RustGuard при входе в Windows (в трее, с наивысшими правами без UAC)",
+            "Запускать панель в трее при входе в Windows с правами администратора",
             18,
-            252,
+            224,
             484,
             22,
             0,
@@ -617,7 +589,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Автоматически проверять обновления с GitHub",
             18,
-            280,
+            252,
             484,
             22,
             0,
@@ -636,7 +608,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Автоматически устанавливать найденные обновления с GitHub",
             18,
-            308,
+            280,
             484,
             22,
             0,
@@ -650,23 +622,13 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
         );
 
-        control(
-            0,
-            w!("STATIC"),
-            "Быстрый доступ:",
-            18,
-            346,
-            484,
-            20,
-            0,
-            0,
-        );
+        control(0, w!("STATIC"), "Быстрый доступ:", 18, 318, 484, 20, 0, 0);
         control(
             ID_OPEN_CONFIG,
             w!("BUTTON"),
             "Открыть guard.toml",
             18,
-            372,
+            344,
             234,
             28,
             0,
@@ -677,7 +639,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Открыть папку данных",
             268,
-            372,
+            344,
             234,
             28,
             0,
@@ -689,7 +651,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Сохранить",
             254,
-            424,
+            396,
             120,
             30,
             0,
@@ -700,7 +662,7 @@ fn init(h: HWND, c: &Context<'_>) {
             w!("BUTTON"),
             "Отмена",
             382,
-            424,
+            396,
             120,
             30,
             0,
@@ -798,13 +760,6 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                 }
 
                 let prefs = Prefs {
-                    minimize_to_tray_on_close: SendDlgItemMessageW(
-                        h,
-                        ID_CHK_MINIMIZE,
-                        BM_GETCHECK,
-                        0,
-                        0,
-                    ) == 1,
                     tray_notifications: SendDlgItemMessageW(
                         h,
                         ID_CHK_NOTIFICATIONS,
@@ -953,7 +908,6 @@ mod tests {
             service_log: json!([]),
         };
         let prefs = Prefs {
-            minimize_to_tray_on_close: true,
             tray_notifications: false,
             local_time: true,
             auto_check_updates: true,
@@ -989,7 +943,7 @@ mod tests {
                 ),
                 duration::DurationUnit::Hours
             );
-            assert_eq!(SendDlgItemMessageW(h, ID_CHK_MINIMIZE, BM_GETCHECK, 0, 0), 1);
+            assert!(GetDlgItem(h, 310).is_null());
             assert_eq!(
                 SendDlgItemMessageW(h, ID_CHK_NOTIFICATIONS, BM_GETCHECK, 0, 0),
                 0

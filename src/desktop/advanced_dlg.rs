@@ -456,7 +456,7 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_ACTIONS_ENABLED,
             w!("BUTTON"),
-            "Включить запуск скрипта / отправку Webhook при блокировке IP",
+            "Запускать скрипт и Webhook только в режиме «Применение»",
             26,
             350,
             538,

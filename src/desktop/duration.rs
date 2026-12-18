@@ -21,7 +21,9 @@ pub enum DurationUnit {
     Years,
 }
 
-pub const BAN_UNITS: [DurationUnit; 3] = [
+pub const BAN_UNITS: [DurationUnit; 5] = [
+    DurationUnit::Seconds,
+    DurationUnit::Minutes,
     DurationUnit::Hours,
     DurationUnit::Months,
     DurationUnit::Years,
@@ -234,12 +236,30 @@ mod tests {
 
     #[test]
     fn splits_and_combines_duration_with_units() {
-        assert_eq!(split_duration_in(31_536_000, &BAN_UNITS), (1, DurationUnit::Years));
-        assert_eq!(split_duration_in(2_592_000, &BAN_UNITS), (1, DurationUnit::Months));
-        assert_eq!(split_duration_in(604_800, &BAN_UNITS), (168, DurationUnit::Hours));
-        assert_eq!(split_duration_in(86_400, &BAN_UNITS), (24, DurationUnit::Hours));
-        assert_eq!(split_duration_in(3_600, &BAN_UNITS), (1, DurationUnit::Hours));
-        assert_eq!(split_duration_in(570, &BAN_UNITS), (1, DurationUnit::Hours));
+        assert_eq!(
+            split_duration_in(31_536_000, &BAN_UNITS),
+            (1, DurationUnit::Years)
+        );
+        assert_eq!(
+            split_duration_in(2_592_000, &BAN_UNITS),
+            (1, DurationUnit::Months)
+        );
+        assert_eq!(
+            split_duration_in(604_800, &BAN_UNITS),
+            (168, DurationUnit::Hours)
+        );
+        assert_eq!(
+            split_duration_in(86_400, &BAN_UNITS),
+            (24, DurationUnit::Hours)
+        );
+        assert_eq!(
+            split_duration_in(3_600, &BAN_UNITS),
+            (1, DurationUnit::Hours)
+        );
+        assert_eq!(
+            split_duration_in(570, &BAN_UNITS),
+            (570, DurationUnit::Seconds)
+        );
 
         assert_eq!(split_duration_in(3_600, &SHORT_UNITS), (1, DurationUnit::Hours));
         assert_eq!(split_duration_in(300, &SHORT_UNITS), (5, DurationUnit::Minutes));

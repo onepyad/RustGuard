@@ -2,7 +2,6 @@ use serde_json::Value;
 use std::{
     ffi::c_void,
     os::windows::process::CommandExt,
-    path::PathBuf,
     process::Command,
     ptr::{null, null_mut},
 };
@@ -21,6 +20,7 @@ pub struct ReleaseInfo {
     pub tag: String,
     pub html_url: String,
     pub has_bundle: bool,
+    pub has_checksums: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,14 +71,16 @@ pub fn parse_release_json(body: &str) -> Result<ReleaseInfo, String> {
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("https://github.com/{GITHUB_REPO}/releases/tag/{tag}"));
-    let has_bundle = v["assets"].as_array().is_some_and(|arr| {
-        arr.iter()
-            .any(|a| a["name"].as_str() == Some("RustGuard-win-x64.zip"))
-    });
+    let has_asset = |name| {
+        v["assets"]
+            .as_array()
+            .is_some_and(|arr| arr.iter().any(|a| a["name"].as_str() == Some(name)))
+    };
     Ok(ReleaseInfo {
         tag,
         html_url,
-        has_bundle,
+        has_bundle: has_asset("RustGuard-win-x64.zip"),
+        has_checksums: has_asset("SHA256SUMS.txt"),
     })
 }
 
@@ -234,66 +236,84 @@ fn winhttp_get_https(host: &str, path: &str) -> Result<String, String> {
 pub fn check_for_updates() -> Result<UpdateStatus, String> {
     let path = format!("/repos/{GITHUB_REPO}/releases/latest");
     let raw = winhttp_get_https("api.github.com", &path)?;
-    let release = parse_release_json(&raw)?;
-    if release.has_bundle && is_newer_version(CURRENT_VERSION, &release.tag) {
+    update_status(CURRENT_VERSION, parse_release_json(&raw)?)
+}
+
+fn update_status(current: &str, release: ReleaseInfo) -> Result<UpdateStatus, String> {
+    let tag = &release.tag;
+    if parse_semver(tag).is_none() {
+        return Err(format!("Не удалось распознать версию релиза GitHub {tag}."));
+    }
+    if is_newer_version(current, tag) {
+        if !release.has_bundle || !release.has_checksums {
+            let missing = if !release.has_bundle {
+                "RustGuard-win-x64.zip"
+            } else {
+                "SHA256SUMS.txt"
+            };
+            return Err(format!(
+                "В релизе {tag} нет файла {missing}. Повторите проверку позже."
+            ));
+        }
         Ok(UpdateStatus::Available {
-            current: CURRENT_VERSION.to_owned(),
+            current: current.to_owned(),
             release,
         })
     } else {
         Ok(UpdateStatus::UpToDate {
-            current: CURRENT_VERSION.to_owned(),
+            current: current.to_owned(),
             latest: release.tag,
         })
     }
 }
 
-/// Builds the temporary PowerShell script that updates RustGuard cleanly and relaunches the tray GUI.
-pub(crate) fn build_update_script(tag: &str, relaunch_tray: bool) -> String {
-    let safe_tag = tag
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-        .collect::<String>();
-    let tray_arg = if relaunch_tray { " --tray" } else { "" };
-    format!(
-        r#"$ErrorActionPreference = 'Stop'
-try {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 }} catch {{ [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]3072 }}
-Start-Sleep -Milliseconds 1200
-$env:RUSTGUARD_REPO = '{GITHUB_REPO}'
-$env:RUSTGUARD_VERSION = '{safe_tag}'
-$code = (Invoke-RestMethod -Uri 'https://raw.githubusercontent.com/{GITHUB_REPO}/main/scripts/install-online.ps1' -UseBasicParsing).TrimStart([char]0xFEFF)
-Invoke-Expression $code
-$gui = Join-Path $env:ProgramFiles 'RustGuard\RustGuard.exe'
-if (Test-Path -LiteralPath $gui) {{
-    Start-Process -FilePath $gui -ArgumentList '{tray_arg}'
-}}
-Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
-"#
-    )
+/// Use the installer delivered with this application. The selected tag stays
+/// fixed even if another release appears between the check and the download.
+fn installer_args(script: &std::path::Path, tag: &str, tray: bool) -> Result<Vec<String>, String> {
+    if tag.len() > 128
+        || parse_semver(tag).is_none()
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '+'))
+    {
+        return Err("Недопустимый тег релиза GitHub.".into());
+    }
+    let mut args = vec![
+        "-NoProfile".into(),
+        "-ExecutionPolicy".into(),
+        "RemoteSigned".into(),
+        "-File".into(),
+        script.to_string_lossy().into_owned(),
+        "-Repo".into(),
+        GITHUB_REPO.into(),
+        "-Version".into(),
+        tag.into(),
+        "-Relaunch".into(),
+    ];
+    if tray {
+        args.push("-Tray".into());
+    }
+    Ok(args)
 }
 
-/// Writes and launches a detached updater script for `tag`.
-/// When `elevated` is false, requests UAC elevation via `ShellExecuteW("runas")`.
 pub fn launch_update_installer(tag: &str, elevated: bool, silent_tray: bool) -> Result<(), String> {
-    let script_path: PathBuf = std::env::temp_dir().join("rustguard-autoupdate.ps1");
-    let content = build_update_script(tag, silent_tray);
-    std::fs::write(&script_path, content.as_bytes())
-        .map_err(|e| format!("Не удалось создать временный скрипт обновления: {e}"))?;
-
-    let args_str = format!(
-        "-NoProfile -ExecutionPolicy Bypass -File \"{}\"",
-        script_path.display()
-    );
-
+    let script = std::env::current_exe()
+        .map_err(|e| e.to_string())?
+        .with_file_name("install-online.ps1");
+    if !script.is_file() {
+        return Err(
+            "Рядом с RustGuard.exe нет install-online.ps1. Распакуйте весь архив обновления."
+                .into(),
+        );
+    }
+    let args = installer_args(&script, tag, silent_tray)?;
+    let shell = std::path::PathBuf::from(
+        std::env::var_os("SystemRoot").ok_or("Не найден системный каталог Windows.")?,
+    )
+    .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     if elevated {
-        let mut cmd = Command::new("powershell.exe");
-        cmd.args([
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            &script_path.to_string_lossy(),
-        ]);
+        let mut cmd = Command::new(&shell);
+        cmd.args(&args);
         if silent_tray {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
@@ -302,7 +322,12 @@ pub fn launch_update_installer(tag: &str, elevated: bool, silent_tray: bool) -> 
         Ok(())
     } else {
         let verb = wide("runas");
-        let file = wide("powershell.exe");
+        let file = wide(&shell.to_string_lossy());
+        let args_str = args
+            .iter()
+            .map(|arg| super::service_dlg::quote_win_arg(arg))
+            .collect::<Vec<_>>()
+            .join(" ");
         let params = wide(&args_str);
         let res = unsafe {
             ShellExecuteW(
@@ -361,10 +386,45 @@ mod tests {
     }
 
     #[test]
-    fn builds_safe_update_script_stripping_unexpected_chars() {
-        let script = build_update_script("v0.2.0; evil", true);
-        assert!(script.contains("$env:RUSTGUARD_VERSION = 'v0.2.0evil'"));
-        assert!(script.contains("TrimStart([char]0xFEFF)"));
-        assert!(script.contains("--tray"));
+    fn missing_assets_are_not_reported_as_up_to_date() {
+        let mut info = parse_release_json(r#"{"tag_name":"v0.4.8","assets":[]}"#).unwrap();
+        assert!(
+            update_status("0.4.7", info.clone())
+                .unwrap_err()
+                .contains(".zip")
+        );
+        info.has_bundle = true;
+        assert!(
+            update_status("0.4.7", info.clone())
+                .unwrap_err()
+                .contains("SHA256SUMS")
+        );
+        info.has_checksums = true;
+        for version in ["0.4.5", "0.4.7"] {
+            assert!(matches!(
+                update_status(version, info.clone()),
+                Ok(UpdateStatus::Available { .. })
+            ));
+        }
+        assert!(matches!(
+            update_status("0.4.8", info),
+            Ok(UpdateStatus::UpToDate { .. })
+        ));
+    }
+
+    #[test]
+    fn installed_script_uses_selected_version_and_correct_relaunch_mode() {
+        let script = std::path::Path::new(r"C:\Program Files\RustGuard\install-online.ps1");
+        assert!(installer_args(script, "v0.2.0; evil", true).is_err());
+        let args = installer_args(script, "v0.4.8", true).unwrap();
+        assert!(
+            args.windows(2)
+                .any(|p| p == ["-File", script.to_str().unwrap()])
+        );
+        assert!(args.windows(2).any(|p| p == ["-Version", "v0.4.8"]));
+        assert!(args.iter().any(|a| a == "-Tray"));
+        let manual = installer_args(script, "v0.4.8", false).unwrap();
+        assert!(manual.iter().any(|a| a == "-Relaunch"));
+        assert!(!manual.iter().any(|a| a.is_empty() || a == "-Tray"));
     }
 }

@@ -565,7 +565,10 @@ pub fn install_or_reinstall(
         service
             .start(&[] as &[&OsStr])
             .context("start GuardObserver Windows service")?;
-        let _ = wait_for_state(&service, ServiceState::Running, Duration::from_secs(6));
+        anyhow::ensure!(
+            wait_for_state(&service, ServiceState::Running, Duration::from_secs(30)),
+            "GuardObserver did not reach Running. Check guard.last-error.txt"
+        );
     }
     Ok(())
 }
@@ -870,6 +873,7 @@ fn run(
             for _ in 0..16 {
                 let active = server.pump_activity(|q| match q {
                     cli::Request::Status
+                    | cli::Request::CentralSyncResult { .. }
                     | cli::Request::Snapshot { .. }
                     | cli::Request::Blocked
                     | cli::Request::History { .. }
@@ -898,6 +902,8 @@ fn run(
                         cli::Request::Configure { .. }
                             | cli::Request::ResetProtocol { .. }
                             | cli::Request::SetMode { .. }
+                            | cli::Request::ObserveAfterCleanup
+                            | cli::Request::EnforceWithTrustedIp { .. }
                             | cli::Request::UpdateGeneral { .. }
                             | cli::Request::ConfigureCentral { .. }
                             | cli::Request::CentralSyncNow
