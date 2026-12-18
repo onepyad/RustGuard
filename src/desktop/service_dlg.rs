@@ -824,7 +824,7 @@ pub(crate) fn format_telemetry(snap: Option<&Snapshot>, error: &str) -> String {
         .unwrap_or_else(|| "—".into());
     let retention = st["retention_secs"]
         .as_u64()
-        .map(format_uptime)
+        .map(super::duration::format_human_duration)
         .unwrap_or_else(|| "—".into());
     let desired = st["desired_count"]
         .as_u64()

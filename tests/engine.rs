@@ -464,6 +464,17 @@ fn recidivism_escalation_1x_4x_24x_and_cap() {
         cap_e.failure(10_000_000, Rdp, ip),
         Ok(BlockUntil(10_000_000 + 31_536_000))
     );
+
+    // Escalation must not cut an explicitly configured two-year ban in half.
+    let mut long_policy = Policy::default();
+    long_policy.enable(Rdp, Rule::new(1, 60, 63_072_000).unwrap());
+    let mut long = Engine::new(long_policy, vec![]);
+    long.set_blocking_rules(BlockingRules {
+        escalate_bans: true,
+        ..Default::default()
+    });
+    assert_eq!(long.failure(0, Rdp, ip), Ok(BlockUntil(63_072_000)));
+    assert_eq!(long.failure(63_072_000, Rdp, ip), Ok(BlockUntil(126_144_000)));
 }
 
 #[test]

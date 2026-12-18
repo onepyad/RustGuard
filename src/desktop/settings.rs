@@ -766,7 +766,7 @@ fn init(h: HWND, c: &Context<'_>) {
         page.set(PAGE_RULES);
         // Threshold / Window / Duration / Server Type
         let (win_val, win_unit) =
-            duration::split_duration_in(m["window"].as_u64().unwrap_or(300), &duration::SHORT_UNITS);
+            duration::split_duration_in(m["window"].as_u64().unwrap_or(300), &duration::BAN_UNITS);
         let (dur_val, dur_unit) =
             duration::split_duration_in(m["duration"].as_u64().unwrap_or(3600), &duration::BAN_UNITS);
 
@@ -789,7 +789,7 @@ fn init(h: HWND, c: &Context<'_>) {
                 128,
                 win_val,
                 win_unit,
-                &duration::SHORT_UNITS[..],
+                &duration::BAN_UNITS[..],
             ),
             (
                 ID_DURATION,
@@ -824,7 +824,7 @@ fn init(h: HWND, c: &Context<'_>) {
         }
         label(
             0,
-            "При достижении порога правило действует на все протоколы.",
+            "Блокировка действует на все протоколы. Месяц — 30 дней, год — 365 дней.",
             18,
             207,
             604,
@@ -1293,7 +1293,7 @@ fn collect_form(h: HWND, c: &Context<'_>) -> Form {
             window: text(h, ID_WINDOW),
             window_unit: duration::selected_unit_from_combo(
                 GetDlgItem(h, ID_WINDOW_UNIT),
-                &duration::SHORT_UNITS,
+                &duration::BAN_UNITS,
                 duration::DurationUnit::Minutes,
             ),
             duration: text(h, ID_DURATION),
@@ -1601,7 +1601,7 @@ mod tests {
                 assert_eq!(
                     duration::selected_unit_from_combo(
                         GetDlgItem(h, ID_WINDOW_UNIT),
-                        &duration::SHORT_UNITS,
+                        &duration::BAN_UNITS,
                         duration::DurationUnit::Minutes
                     ),
                     duration::DurationUnit::Seconds

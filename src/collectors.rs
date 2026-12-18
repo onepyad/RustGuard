@@ -272,16 +272,8 @@ impl Sources {
         let mut cfg = self.config.clone();
         cfg.modules.insert(p, setting.clone());
         cfg.overridden.insert(p);
-        let mut raised_retention = false;
-        if setting.enabled {
-            let needed = setting.window.max(setting.duration);
-            if needed > cfg.retention_secs {
-                ensure!(needed <= i64::MAX as u64, "duration overflow");
-                cfg.retention_secs = needed;
-                raised_retention = true;
-            }
-        }
         cfg.rebuild().map_err(anyhow::Error::msg)?;
+        let raised_retention = cfg.retention_secs > self.config.retention_secs;
         let mut next = Self::new_idle(&cfg)?;
         let exclusions = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
         let old_paths = old.all_paths();

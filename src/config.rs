@@ -420,7 +420,6 @@ impl Config {
 
     pub fn rebuild(&mut self) -> Result<(), String> {
         let mut policy = Policy::default();
-        let (mut window, mut ban) = (0u64, 0u64);
         for (&p, s) in &self.modules {
             s.validate(p).map_err(|e| format!("{p:?}: {e}"))?;
             if s.enabled {
@@ -428,20 +427,16 @@ impl Config {
                     p,
                     Rule::new(s.threshold, s.window, s.duration).map_err(str::to_string)?,
                 );
-                window = window.max(s.window);
-                ban = ban.max(s.duration);
             }
         }
-        window.checked_add(ban).ok_or("duration overflow")?;
-        if self.retention_secs == 0
-            || self.retention_secs > i64::MAX as u64
-            || self.retention_secs < window.max(ban)
-        {
-            return Err("Срок хранения журнала должен быть не меньше срока блокировки и окна.".into());
-        }
+        let retention = guard_core::effective_retention(
+            self.retention_secs,
+            self.modules.values().filter(|s| s.enabled).map(|s| (s.window, s.duration)),
+        )?;
         self.central.validate()?;
         self.geoip.validate()?;
         self.actions.validate()?;
+        self.retention_secs = retention;
         self.policy = policy;
         Ok(())
     }
@@ -578,7 +573,7 @@ mod tests {
     fn rejects_invalid_settings() {
         let default_trusted = r#"["127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fe80::/10"]"#;
         for (from, to) in [
-            ("604800", "3599"),
+            ("604800", "0"),
             ("threshold = 3", "threshold = 0"),
             ("poll_secs = 2", "poll_secs = 61"),
             ("poll_secs = 2", "poll_secs = 0"),
@@ -654,11 +649,14 @@ mod tests {
         assert_eq!(cfg.retention_secs, orig_ret);
 
         // Valid poll_secs + invalid retention_secs must not partially mutate poll_secs
-        assert!(cfg.apply_general_overrides(Some(10), Some(3599)).is_err());
         assert!(cfg.apply_general_overrides(Some(10), Some(0)).is_err());
         assert!(cfg.apply_general_overrides(Some(10), Some(u64::MAX)).is_err());
         assert_eq!(cfg.poll_secs, orig_poll);
         assert_eq!(cfg.retention_secs, orig_ret);
+
+        // Preserve the longest active interval without requiring manual arithmetic.
+        cfg.apply_general_overrides(Some(10), Some(3599)).unwrap();
+        assert_eq!(cfg.retention_secs, 3600);
 
         // Valid boundaries succeed
         cfg.apply_general_overrides(Some(1), Some(3900)).unwrap();

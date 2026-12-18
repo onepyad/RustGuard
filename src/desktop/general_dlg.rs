@@ -504,7 +504,7 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             w!("STATIC"),
             if connected {
-                "Старые события удаляются по истечении этого срока."
+                "Если срок короче окна или блокировки, служба увеличит его."
             } else {
                 "Параметры службы доступны при подключении к GuardObserver."
             },
@@ -934,14 +934,14 @@ mod tests {
             );
             assert!(!h.is_null());
             assert_eq!(read_dlg_text(h, ID_POLL), "7");
-            assert_eq!(read_dlg_text(h, ID_RETENTION), "48");
+            assert_eq!(read_dlg_text(h, ID_RETENTION), "2");
             assert_eq!(
                 duration::selected_unit_from_combo(
                     GetDlgItem(h, ID_RETENTION_UNIT),
                     &duration::BAN_UNITS,
                     duration::DurationUnit::Months
                 ),
-                duration::DurationUnit::Hours
+                duration::DurationUnit::Days
             );
             assert!(GetDlgItem(h, 310).is_null());
             assert_eq!(

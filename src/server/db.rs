@@ -1528,30 +1528,17 @@ fn validate_profile_input(input: &ProfileInput) -> Result<ValidatedProfile> {
         by_index.insert(clean.index, clean);
     }
 
-    let mut max_window = 0u64;
-    let mut max_ban = 0u64;
-    for p in by_index.values() {
-        if p.enabled {
-            max_window = max_window.max(p.window);
-            max_ban = max_ban.max(p.duration);
-        }
-    }
-    let min_retention = max_window
-        .checked_add(max_ban)
-        .ok_or_else(|| anyhow!("window + duration overflow"))?;
-    ensure!(
-        input.retention_secs > 0
-            && input.retention_secs <= i64::MAX as u64
-            && input.retention_secs >= min_retention,
-        "retention_secs ({}) must be >= max(window) + max(duration) ({min_retention})",
-        input.retention_secs
-    );
+    let retention_secs = guard_core::effective_retention(
+        input.retention_secs,
+        by_index.values().filter(|p| p.enabled).map(|p| (p.window, p.duration)),
+    )
+    .map_err(anyhow::Error::msg)?;
 
     Ok(ValidatedProfile {
         name: name.to_string(),
         mode,
         poll_secs: input.poll_secs,
-        retention_secs: input.retention_secs,
+        retention_secs,
         share_bans: input.share_bans,
         protocols: by_index.into_values().collect(),
     })
@@ -1953,6 +1940,37 @@ mod tests {
     }
 
     #[test]
+    fn profile_retention_tracks_enabled_rules_and_preserves_a_longer_choice() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let mut input = ProfileInput {
+            name: "RDP".into(),
+            mode: "enforce".into(),
+            poll_secs: 2,
+            retention_secs: 604_800,
+            share_bans: true,
+            protocols: default_protocols(),
+        };
+        input.protocols[0].window = 3_600;
+        input.protocols[0].duration = 31_536_000;
+        input.protocols[1].enabled = false;
+        input.protocols[1].duration = 63_072_000;
+        let created = db.create_profile(&input, 100)?;
+        assert_eq!(created.retention_secs, 31_536_000);
+        input.protocols[0].window = 2_592_000;
+        input.protocols[0].duration = 900;
+        let updated = db.update_profile(created.id, &input, 101)?.unwrap();
+        assert_eq!(updated.retention_secs, 2_592_000);
+        input.retention_secs = 31_536_000;
+        assert_eq!(validate_profile_input(&input)?.retention_secs, 31_536_000);
+        input.protocols[0].duration = u64::MAX;
+        assert!(validate_profile_input(&input).is_err());
+        input.protocols[0].enabled = false;
+        input.retention_secs = 60;
+        assert_eq!(validate_profile_input(&input)?.retention_secs, 60);
+        Ok(())
+    }
+
+    #[test]
     fn profile_validation_and_revision_bump() -> Result<()> {
         let db = ServerDb::open_in_memory()?;
         let now = 1_700_000_000;
@@ -1973,14 +1991,14 @@ mod tests {
             .is_err()
         );
 
-        // Retention too short (< window 300 + duration 3600 = 3900)
+        // Zero is still invalid. A positive duration is extended as needed.
         assert!(
             db.create_profile(
                 &ProfileInput {
                     name: "Short Retention".into(),
                     mode: "observe".into(),
                     poll_secs: 2,
-                    retention_secs: 3899,
+                    retention_secs: 0,
                     share_bans: false,
                     protocols: default_protocols(),
                 },

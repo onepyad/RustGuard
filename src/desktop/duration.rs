@@ -17,14 +17,16 @@ pub enum DurationUnit {
     Seconds,
     Minutes,
     Hours,
+    Days,
     Months,
     Years,
 }
 
-pub const BAN_UNITS: [DurationUnit; 5] = [
+pub const BAN_UNITS: [DurationUnit; 6] = [
     DurationUnit::Seconds,
     DurationUnit::Minutes,
     DurationUnit::Hours,
+    DurationUnit::Days,
     DurationUnit::Months,
     DurationUnit::Years,
 ];
@@ -41,6 +43,7 @@ impl DurationUnit {
             Self::Seconds => "сек",
             Self::Minutes => "мин",
             Self::Hours => "час",
+            Self::Days => "дн",
             Self::Months => "мес",
             Self::Years => "год",
         }
@@ -51,6 +54,7 @@ impl DurationUnit {
             Self::Seconds => 1,
             Self::Minutes => SECS_MINUTE,
             Self::Hours => SECS_HOUR,
+            Self::Days => SECS_DAY,
             Self::Months => SECS_MONTH,
             Self::Years => SECS_YEAR,
         }
@@ -246,11 +250,11 @@ mod tests {
         );
         assert_eq!(
             split_duration_in(604_800, &BAN_UNITS),
-            (168, DurationUnit::Hours)
+            (7, DurationUnit::Days)
         );
         assert_eq!(
             split_duration_in(86_400, &BAN_UNITS),
-            (24, DurationUnit::Hours)
+            (1, DurationUnit::Days)
         );
         assert_eq!(
             split_duration_in(3_600, &BAN_UNITS),
@@ -267,6 +271,7 @@ mod tests {
 
         assert_eq!(combine_duration("15", DurationUnit::Minutes), Ok(900));
         assert_eq!(combine_duration("2", DurationUnit::Hours), Ok(7_200));
+        assert_eq!(combine_duration("7", DurationUnit::Days), Ok(604_800));
         assert_eq!(combine_duration("1", DurationUnit::Months), Ok(2_592_000));
         assert_eq!(combine_duration("1", DurationUnit::Years), Ok(31_536_000));
         assert_eq!(combine_duration("30", DurationUnit::Seconds), Ok(30));

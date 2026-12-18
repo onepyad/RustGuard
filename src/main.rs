@@ -47,7 +47,7 @@ impl Monitor {
     fn restore(mut db: Store, cfg: Config, now: u64) -> Result<Self> {
         db.init_lists()?;
         let since = now.saturating_sub(cfg.retention_secs);
-        db.prune(since)?;
+        db.prune(since, now)?;
         let mut trusted = cfg.trusted;
         trusted.extend(db.lists(now)?.allow);
         if cfg.central.enabled && cfg.central.pull_lists {
@@ -60,7 +60,7 @@ impl Monitor {
             engine.set_protocol_trusted(p, nets);
         }
         let mut last = 0;
-        for (at, ip, proto, until) in db.recover(since)? {
+        for (at, ip, proto, until) in db.recover(since, now)? {
             last = last.max(at.min(now));
             if let Some(deadline) = until {
                 engine.advance(last).map_err(|e| anyhow::anyhow!("{e:?}"))?;
@@ -444,6 +444,31 @@ mod tests {
         assert_eq!(m.db.history(0)?.len(), 1);
         Ok(())
     }
+    #[test]
+    fn shorter_profile_does_not_drop_an_existing_year_ban_on_restart() -> Result<()> {
+        let short = load(Path::new("guard.example.toml"))?;
+        let mut long = short.clone();
+        let rdp = long.modules.get_mut(&Protocol::Rdp).unwrap();
+        rdp.window = 3_600;
+        rdp.duration = 31_536_000;
+        long.rebuild().map_err(anyhow::Error::msg)?;
+        assert_eq!(long.retention_secs, 31_536_000);
+
+        let mut m = Monitor::restore(Store::open(Path::new(":memory:"))?, long, 100)?;
+        for record in 1..=3 {
+            m.process(event(record), 100 + record)?;
+        }
+        let now = 100 + 30 * 86_400;
+        m.db.prune(now - short.retention_secs, now)?;
+        let mut m = Monitor::restore(m.db, short.clone(), now)?;
+        assert_eq!(m.engine.blocked().len(), 1);
+        m.idle(103 + 31_536_000)?;
+        assert!(m.engine.blocked().is_empty());
+        let m = Monitor::restore(m.db, short, 104 + 31_536_000)?;
+        assert!(m.engine.blocked().is_empty());
+        Ok(())
+    }
+
     #[test]
     fn restart_and_expiry() -> Result<()> {
         let cfg = load(Path::new("guard.example.toml"))?;

@@ -238,16 +238,26 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 }
 
 /* Profile editor layout */
-.profile-layout { display: grid; grid-template-columns: 240px 1fr; gap: 16px; }
-@media (max-width: 960px) { .profile-layout { grid-template-columns: 1fr; } }
+.profile-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 16px; }
+@media (max-width: 1360px) { .profile-layout { grid-template-columns: minmax(0, 1fr); } }
 .profile-item {
   padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
   background: var(--surface); cursor: pointer; margin-bottom: 8px; transition: 0.15s;
 }
 .profile-item:hover { border-color: #3b4f70; }
 .profile-item.active { border-color: var(--accent); background: var(--blue-bg); }
-.proto-table input[type="number"] { width: 78px; padding: 5px 6px; }
-.proto-table input[type="text"] { min-width: 170px; padding: 5px 7px; font-family: var(--mono); font-size: 12px; }
+.time-field { display: flex; align-items: center; gap: 4px; min-width: 162px; }
+.time-field input[type="number"] { flex: 1 1 64px; min-width: 64px; padding-inline: 6px; }
+.time-field select { width: 94px; flex: none; padding-inline: 5px; }
+.time-field input:disabled { display: none; }
+#add-list-form .time-field select { width: 112px; }
+#add-list-form .time-field input:disabled + select { width: 100%; }
+#pf-ret-hint { color: var(--amber); font-size: 13px; margin: -4px 0 14px; }
+.proto-table td, .proto-table th { padding: 7px 6px; }
+.proto-table .p-threshold { width: 58px; padding: 5px 6px; }
+.proto-table .time-field > * { padding-block: 5px; }
+.proto-table .checkbox-row { min-width: 116px; }
+.proto-table input[type="text"] { min-width: 120px; padding: 5px 7px; font-family: var(--mono); font-size: 12px; }
 .checkbox-row { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
 .checkbox-row input { width: auto; }
 </style>
@@ -525,7 +535,7 @@ function startTimer() {
   state.timer = setInterval(() => {
     // Do not interrupt profile editing or open modals
     if (!document.getElementById('modal-root').classList.contains('hidden')) return;
-    if (state.view === 'profiles') return;
+    if (state.view === 'profiles' || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing]'))) return;
     loadCurrentView(true);
   }, 15000);
 }
@@ -980,14 +990,9 @@ function renderLists() {
             <input name="address" type="text" placeholder="${isAllow ? '10.0.0.0/8' : '203.0.113.50'}" required>
           </div>
           ${!isAllow ? `
-          <div class="field" style="flex:0.8 1 140px">
-            <label>Срок блокировки</label>
-            <select name="seconds">
-              <option value="3600">1 час</option>
-              <option value="86400" selected>24 часа</option>
-              <option value="604800">7 дней</option>
-              <option value="">Бессрочно</option>
-            </select>
+          <div class="field" style="flex:0.8 1 185px">
+            <label for="deny-time">Срок блокировки</label>
+            ${timeField('deny-time', 86400, 'Срок блокировки', true)}
           </div>` : ''}
           <div class="field" style="flex:0.8 1 130px">
             <label>Область (scope)</label>
@@ -1016,17 +1021,19 @@ function renderLists() {
     </div>
   `;
 
-  document.getElementById('add-list-form').addEventListener('submit', async (e) => {
+  const listForm = document.getElementById('add-list-form');
+  bindTimeFields(listForm);
+  listForm.addEventListener('input', () => { listForm.dataset.editing = 'true'; });
+  listForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
-    const secRaw = fd.get('seconds');
     try {
       await api('/api/v1/admin/lists', {
         method: 'POST',
         body: JSON.stringify({
           allow: isAllow,
           address: fd.get('address'),
-          seconds: (!isAllow && secRaw) ? Number(secRaw) : null,
+          seconds: isAllow ? null : timeSeconds('deny-time'),
           scope: fd.get('scope') || 'global',
           comment: fd.get('comment') || ''
         })
@@ -1052,6 +1059,93 @@ async function deleteListItem(id) {
   } catch (err) {
     toast('Ошибка: ' + err.message);
   }
+}
+
+// The API stores seconds. Choose the largest exact unit so editing an existing
+// profile never rounds a value (for example 90 seconds or 12 x 30 days).
+const TIME_UNITS = [
+  [31536000, 'год', 'года', 'лет'],
+  [2592000, 'месяц', 'месяца', 'месяцев'],
+  [86400, 'день', 'дня', 'дней'],
+  [3600, 'час', 'часа', 'часов'],
+  [60, 'минута', 'минуты', 'минут'],
+  [1, 'секунда', 'секунды', 'секунд']
+];
+const ruPlural = new Intl.PluralRules('ru');
+function unitLabel(unit, count) {
+  const plural = ruPlural.select(count);
+  return unit[plural === 'one' ? 1 : plural === 'few' ? 2 : 3];
+}
+
+function splitTime(seconds) {
+  const unit = TIME_UNITS.find(([scale]) => seconds % scale === 0);
+  return [seconds / unit[0], unit];
+}
+
+function timeText(seconds) {
+  const [count, unit] = splitTime(seconds);
+  return count + ' ' + unitLabel(unit, count);
+}
+
+function timeField(id, seconds, label, permanent = false) {
+  const [count, unit] = splitTime(seconds);
+  const options = TIME_UNITS.slice().reverse().map(u =>
+    `<option value="${u[0]}" ${u === unit ? 'selected' : ''}>${unitLabel(u, count)}</option>`
+  ).join('');
+  return `<div class="time-field">
+    <input type="number" id="${id}" min="1" step="1" required value="${count}" aria-label="${esc(label)}">
+    <select id="${id}-unit" aria-label="Единица времени — ${esc(label)}">
+      ${options}${permanent ? '<option value="0">Бессрочно</option>' : ''}
+    </select>
+  </div>`;
+}
+
+function bindTimeFields(form) {
+  for (const field of form.querySelectorAll('.time-field')) {
+    const input = field.querySelector('input');
+    const select = field.querySelector('select');
+    const update = () => {
+      const scale = Number(select.value);
+      input.disabled = scale === 0;
+      input.max = Math.floor(Number.MAX_SAFE_INTEGER / (scale || 1));
+      const count = input.valueAsNumber || 1;
+      for (const option of select.options) {
+        const unit = TIME_UNITS.find(([n]) => n === Number(option.value));
+        if (unit) option.textContent = unitLabel(unit, count);
+      }
+    };
+    input.addEventListener('input', update);
+    select.addEventListener('change', update);
+    update();
+  }
+}
+
+function timeSeconds(id) {
+  const select = document.getElementById(id + '-unit');
+  if (select.value === '0') return null;
+  return document.getElementById(id).valueAsNumber * Number(select.value);
+}
+
+function showRetention(form) {
+  let minimum = 0;
+  let reason = '';
+  for (const row of form.querySelectorAll('tr[data-proto-idx]')) {
+    if (!row.querySelector('.p-enabled').checked) continue;
+    const i = row.dataset.protoIdx;
+    const period = timeSeconds('window-' + i);
+    const ban = timeSeconds('duration-' + i);
+    if (Math.max(period, ban) > minimum) {
+      minimum = Math.max(period, ban);
+      reason = (ban >= period ? 'срок блокировки ' : 'период подсчёта ') + PROTOCOLS[i].key.toUpperCase();
+    }
+  }
+  const requested = timeSeconds('pf-ret');
+  const hint = document.getElementById('pf-ret-hint');
+  const raised = Number.isSafeInteger(minimum) && requested > 0 && requested < minimum;
+  hint.textContent = raised
+    ? 'Журнал будет храниться ' + timeText(minimum) + ', чтобы учесть ' + reason + '.'
+    : '';
+  hint.classList.toggle('hidden', !raised);
 }
 
 // --- 4. Policy Profiles ---
@@ -1085,8 +1179,8 @@ function renderProfiles() {
             </label>
           </td>
           <td><input type="number" class="p-threshold" min="1" value="${esc(cfg.threshold)}"></td>
-          <td><input type="number" class="p-window" min="1" value="${esc(cfg.window)}"></td>
-          <td><input type="number" class="p-duration" min="1" value="${esc(cfg.duration)}"></td>
+          <td>${timeField('window-' + meta.index, cfg.window, 'Период подсчёта ' + meta.key)}</td>
+          <td>${timeField('duration-' + meta.index, cfg.duration, 'Срок блокировки ' + meta.key)}</td>
           <td><input type="text" class="p-path" value="${esc(cfg.path || '')}" placeholder="авто / журнал событий"></td>
           <td><input type="text" class="p-pattern" value="${esc(cfg.pattern || '')}" placeholder="опциональный regex (?P<ip>...)"></td>
         </tr>
@@ -1120,27 +1214,29 @@ function renderProfiles() {
               <label>Опрос, сек (1–60)</label>
               <input id="pf-poll" type="number" min="1" max="60" value="${esc(sel.poll_secs)}" required>
             </div>
-            <div class="field" style="flex:0.8 1 140px">
-              <label>Хранение событий, сек</label>
-              <input id="pf-ret" type="number" min="1" value="${esc(sel.retention_secs)}" required>
+            <div class="field" style="flex:0.8 1 175px">
+              <label for="pf-ret">Хранение событий</label>
+              ${timeField('pf-ret', sel.retention_secs, 'Хранение событий')}
             </div>
           </div>
 
-          <div class="field" style="margin-bottom:16px">
+          <div id="pf-ret-hint" class="hidden" role="status"></div>
+          <div class="field" style="margin-bottom:14px">
             <label class="checkbox-row">
               <input id="pf-share" type="checkbox" ${sel.share_bans ? 'checked' : ''}>
-              <span><b>Распространять локальные баны на весь парк</b> (share_bans — ручные и автоматические блокировки передаются другим агентам с учётом белого списка)</span>
+              <span>Передавать ручные и автоматические блокировки другим серверам с учётом белого списка</span>
             </label>
           </div>
 
           <div class="table-wrap">
             <table class="proto-table">
+              <caption class="small muted" style="text-align:left;padding-bottom:8px">Порог — число неудачных попыток за указанный период. Месяц — 30 дней, год — 365 дней.</caption>
               <thead>
                 <tr>
-                  <th>Протокол (13 модулей Windows)</th>
+                  <th>Протокол</th>
                   <th>Порог</th>
-                  <th>Окно (с)</th>
-                  <th>Бан (с)</th>
+                  <th>Период подсчёта</th>
+                  <th>Срок блокировки</th>
                   <th>Путь к логу</th>
                   <th>Regex</th>
                 </tr>
@@ -1165,6 +1261,9 @@ function renderProfiles() {
 
   const form = document.getElementById('profile-editor');
   if (form && sel) {
+    bindTimeFields(form);
+    showRetention(form);
+    form.addEventListener('input', () => showRetention(form));
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
       const protocols = [];
@@ -1176,25 +1275,28 @@ function renderProfiles() {
           index: idx,
           enabled: tr.querySelector('.p-enabled').checked,
           threshold: Number(tr.querySelector('.p-threshold').value),
-          window: Number(tr.querySelector('.p-window').value),
-          duration: Number(tr.querySelector('.p-duration').value),
+          window: timeSeconds('window-' + idx),
+          duration: timeSeconds('duration-' + idx),
           path: pathVal || null,
           pattern: patVal || null
         });
       });
       try {
-        await api('/api/v1/admin/profiles/' + sel.id, {
+        const requested = timeSeconds('pf-ret');
+        const saved = await api('/api/v1/admin/profiles/' + sel.id, {
           method: 'PUT',
           body: JSON.stringify({
             name: document.getElementById('pf-name').value.trim(),
             mode: document.getElementById('pf-mode').value,
             poll_secs: Number(document.getElementById('pf-poll').value),
-            retention_secs: Number(document.getElementById('pf-ret').value),
+            retention_secs: requested,
             share_bans: document.getElementById('pf-share').checked,
             protocols
           })
         });
-        toast('Профиль сохранён (ревизия увеличена)');
+        toast(saved.profile?.retention_secs > requested
+          ? 'Профиль сохранён. Хранение событий — ' + timeText(saved.profile.retention_secs) + '.'
+          : 'Профиль сохранён');
         loadCurrentView();
       } catch (err) {
         toast('Ошибка: ' + err.message);

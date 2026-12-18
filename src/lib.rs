@@ -35,7 +35,23 @@ pub struct BanInfo {
     pub protocol: Option<Protocol>,
 }
 
-/// Maximum escalated ban duration (1 year in seconds).
+/// Active bans have their own deadline in the event log. Recovery needs the
+/// longest enabled window or ban, not the sum of those independent intervals.
+pub fn effective_retention(
+    requested: u64,
+    enabled_rules: impl Iterator<Item = (u64, u64)>,
+) -> Result<u64, &'static str> {
+    if requested == 0 {
+        return Err("Укажите положительный срок хранения журнала.");
+    }
+    let keep = enabled_rules.fold(requested, |keep, (window, ban)| keep.max(window).max(ban));
+    if keep > i64::MAX as u64 {
+        return Err("Слишком большой срок хранения, период подсчёта или срок блокировки.");
+    }
+    Ok(keep)
+}
+
+/// Escalation may extend a ban up to one year, but never shorten its base duration.
 const MAX_ESCALATED_BAN_SECS: u64 = 31_536_000;
 
 /// Smart blocking rules layered on top of per-protocol threshold policies.
@@ -46,7 +62,7 @@ pub struct BlockingRules {
     /// from any non-trusted IP (e.g. `["administrator", "admin", "root", "sa", "guest"]`).
     pub instant_ban_users: Vec<String>,
     /// When `true`, repeat bans of the same IP escalate duration:
-    /// 1st ban = `1x`, 2nd ban = `4x`, 3rd+ ban = `24x`, capped at `31_536_000` seconds (1 year).
+    /// 1st ban = `1x`, 2nd ban = `4x`, 3rd+ ban = `24x`, up to one year or the base duration if longer.
     pub escalate_bans: bool,
     /// When `> 0`, tracks failures within the same IPv4 `/24` or IPv6 `/64` inside the
     /// protocol's sliding window. Once a subnet accumulates `>= subnet_threshold` failures
@@ -319,7 +335,7 @@ impl Engine {
         };
         base_ban_secs
             .saturating_mul(mult)
-            .min(MAX_ESCALATED_BAN_SECS)
+            .min(MAX_ESCALATED_BAN_SECS.max(base_ban_secs))
     }
 
     fn apply_ban(&mut self, now: u64, protocol: Protocol, ip: IpAddr, base_ban_secs: u64) -> Decision {

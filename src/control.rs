@@ -456,6 +456,7 @@ impl Control {
         candidate
             .apply_general_overrides(Some(poll_secs), Some(retention_secs))
             .map_err(anyhow::Error::msg)?;
+        let retention_secs = candidate.retention_secs;
         m.db.set_general_overrides(poll_secs, retention_secs)?;
         self.sources.config = candidate;
         self.poll_secs = poll_secs;
@@ -1523,7 +1524,7 @@ impl Control {
                 self.apply_general(m, poll_secs, retention_secs)?;
                 return Ok(json!({
                     "poll_secs": poll_secs,
-                    "retention_secs": retention_secs,
+                    "retention_secs": self.retention_secs,
                 }));
             }
             Request::ConfigureCentral {
@@ -1796,7 +1797,7 @@ mod tests {
         c.handle(&mut m, 8, Request::Unblock { ip })?;
         let mut m = Monitor::restore(m.db, cfg.clone(), 9)?;
         assert!(m.engine.blocked().is_empty());
-        m.db.prune(10)?;
+        m.db.prune(10, 10)?;
         for record in 4..=6 {
             m.process(
                 Event {
@@ -2204,11 +2205,23 @@ mod tests {
                 108,
                 Request::UpdateGeneral {
                     poll_secs: 5,
-                    retention_secs: 100, // < window(300) + ban(3600)
+                    retention_secs: 0,
                 },
             )
             .is_err()
         );
+        let adjusted = c.handle(
+            &mut m,
+            108,
+            Request::UpdateGeneral { poll_secs: 5, retention_secs: 100 },
+        )?;
+        let expected = c.sources.config.modules.values()
+            .filter(|s| s.enabled)
+            .map(|s| s.window.max(s.duration))
+            .max().unwrap().max(100);
+        assert_eq!(adjusted["retention_secs"], expected);
+        assert_eq!(m.retention, expected);
+        assert_eq!(m.db.get_general_overrides()?, (Some(5), Some(expected)));
         let updated_general = c.handle(
             &mut m,
             108,
@@ -2537,14 +2550,14 @@ mod tests {
                 "policy": {
                     "mode": "observe",
                     "poll_secs": 4,
-                    "retention_secs": 86_400,
+                    "retention_secs": 31_536_000,
                     "protocols": [
                         {
                             "index": 0,
                             "enabled": true,
                             "threshold": 5,
-                            "window": 600,
-                            "duration": 7200,
+                            "window": 3_600,
+                            "duration": 31_536_000,
                             "path": null,
                             "pattern": null
                         }
@@ -2656,10 +2669,10 @@ mod tests {
         // Verify pulled policy applied cleanly.
         let st_after = c.handle(&mut m, 1_010, Request::Status)?;
         assert_eq!(st_after["poll_secs"], 4);
-        assert_eq!(st_after["retention_secs"], 86_400);
+        assert_eq!(st_after["retention_secs"], 31_536_000);
         assert_eq!(st_after["protocols"][0]["threshold"], 5);
-        assert_eq!(st_after["protocols"][0]["window"], 600);
-        assert_eq!(st_after["protocols"][0]["duration"], 7200);
+        assert_eq!(st_after["protocols"][0]["window"], 3_600);
+        assert_eq!(st_after["protocols"][0]["duration"], 31_536_000);
         assert_eq!(st_after["central"]["lists_revision"], 5);
         assert_eq!(st_after["central"]["policy_revision"], 3);
         assert_eq!(st_after["central"]["central_allow_count"], 1);

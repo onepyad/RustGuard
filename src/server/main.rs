@@ -260,7 +260,7 @@ mod tests {
             "retention_secs": 604800,
             "share_bans": true,
             "protocols": [
-                { "index": 0, "enabled": true, "threshold": 4, "window": 300, "duration": 7200, "path": null, "pattern": null }
+                { "index": 0, "enabled": true, "threshold": 4, "window": 3600, "duration": 31536000, "path": null, "pattern": null }
             ]
         })
         .to_string();
@@ -359,6 +359,9 @@ mod tests {
         assert!(sa_json["lists"].is_object());
         assert!(sa_json["policy"].is_object());
         assert_eq!(sa_json["policy"]["mode"], "enforce");
+        assert_eq!(sa_json["policy"]["retention_secs"], 31_536_000);
+        assert_eq!(sa_json["policy"]["protocols"][0]["window"], 3_600);
+        assert_eq!(sa_json["policy"]["protocols"][0]["duration"], 31_536_000);
         let list_rev = sa_json["lists_revision"].as_u64().unwrap();
         let policy_rev = sa_json["policy_revision"].as_u64().unwrap();
 

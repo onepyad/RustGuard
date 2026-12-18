@@ -466,18 +466,18 @@ impl Store {
     #[cfg(test)]
     pub fn history(&self, since: u64) -> Result<Vec<(u64, IpAddr, Protocol)>> {
         Ok(self
-            .recover(since)?
+            .recover(since, i64::MAX as u64)?
             .into_iter()
             .map(|(at, ip, p, _)| (at, ip, p))
             .collect())
     }
 
-    pub fn recover(&self, since: u64) -> Result<Vec<Recovered>> {
+    pub fn recover(&self, since: u64, now: u64) -> Result<Vec<Recovered>> {
         let mut stmt = self.0.prepare(
-            "SELECT at, ip, protocol, until_at FROM failures WHERE at >= ?1
+            "SELECT at, ip, protocol, until_at FROM failures WHERE (at >= ?1 OR until_at > ?2)
               AND (decision='would_block' OR NOT EXISTS (SELECT 1 FROM counter_reset c WHERE c.protocol=failures.protocol AND c.through_seq>=failures.seq)) AND NOT EXISTS (SELECT 1 FROM reset_log r WHERE r.ip=failures.ip AND r.through_seq>=failures.seq) AND decision IN ('counted','would_block') ORDER BY seq",
         )?;
-        stmt.query_map([since], |row| {
+        stmt.query_map([since, now], |row| {
             let ip = row
                 .get::<_, String>(1)?
                 .parse::<IpAddr>()
@@ -494,9 +494,14 @@ impl Store {
         .collect()
     }
 
-    pub fn prune(&mut self, before: u64) -> Result<()> {
-        self.0
-            .execute("DELETE FROM failures WHERE at < ?1", [before])?;
+    // A previous profile or repeat-offender escalation can leave a ban
+    // active beyond the current history horizon. Keep its deadline for restart.
+    pub fn prune(&mut self, before: u64, now: u64) -> Result<()> {
+        self.0.execute(
+            "DELETE FROM failures WHERE at < ?1 AND (until_at IS NULL OR until_at <= ?2
+             OR EXISTS (SELECT 1 FROM reset_log r WHERE r.ip=failures.ip AND r.through_seq>=failures.seq))",
+            [before, now],
+        )?;
         Ok(())
     }
 
@@ -717,9 +722,9 @@ mod tests {
         assert_eq!(db.cursor()?, Some(6));
 
         assert_eq!(db.history(11)?, vec![(11, ip, Protocol::Rdp)]);
-        db.prune(11)?;
+        db.prune(11, 11)?;
         assert_eq!(db.history(0)?, db.history(11)?);
-        db.prune(12)?;
+        db.prune(12, 12)?;
         assert!(!db.append(4, 13, ip, Protocol::Rdp)?);
         assert!(db.history(0)?.is_empty());
         assert_eq!(db.cursor()?, Some(6));
