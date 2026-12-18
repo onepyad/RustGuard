@@ -44,14 +44,12 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
         (Tab::Cloud, false) => &[
             ("IP-адрес", 196),
             ("Страна", 92),
-            ("Источник", 218),
             ("До (UTC)", 180),
             ("Правило Firewall", 136),
         ],
         (Tab::Cloud, true) => &[
             ("IP-адрес", 196),
             ("Страна", 92),
-            ("Источник", 218),
             ("До (местн.)", 180),
             ("Правило Firewall", 136),
         ],
@@ -201,7 +199,7 @@ pub(crate) fn sort_rows(tab: Tab, rows: &mut [Vec<String>], col: usize, asc: boo
     let is_numeric = matches!((tab, col), (Tab::History, 0));
     let is_date = matches!(
         (tab, col),
-        (Tab::Blocked | Tab::Cloud, 3)
+        (Tab::Blocked, 3) | (Tab::Cloud, 2)
             | (Tab::Deny, 1)
             | (Tab::History, 4 | 7)
             | (Tab::ServiceLog, 0)
@@ -292,27 +290,6 @@ fn country_cell(country: Option<&str>) -> String {
     }
 }
 
-fn cloud_source(item: &Value) -> String {
-    let labels: Vec<_> = item["origins"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_u64)
-        .map(|id| {
-            if id == 0 {
-                SOURCE_CENTRAL.to_owned()
-            } else {
-                format!("Клиент №{id}")
-            }
-        })
-        .collect();
-    if labels.is_empty() {
-        SOURCE_CENTRAL.to_owned()
-    } else {
-        labels.join(", ")
-    }
-}
-
 pub fn block_counts(s: &Snapshot) -> (usize, usize) {
     if let Some(items) = s.blocked["details"].as_array() {
         let local = items
@@ -366,7 +343,6 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                         out.push(vec![
                             ip,
                             country,
-                            cloud_source(item),
                             expiry(until, local),
                             state.into(),
                         ]);
@@ -414,7 +390,6 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                         out.push(vec![
                             ip.into(),
                             "—".into(),
-                            SOURCE_CENTRAL.into(),
                             expiry(t, local),
                             "—".into(),
                         ]);
@@ -678,7 +653,8 @@ impl Table {
     pub fn selected_source(&self) -> Option<&str> {
         let row = self.selected_row()?;
         match self.tab? {
-            Tab::Blocked | Tab::Cloud | Tab::Deny => row.get(2).map(String::as_str),
+            Tab::Blocked | Tab::Deny => row.get(2).map(String::as_str),
+            Tab::Cloud => Some(SOURCE_CENTRAL),
             Tab::Allow => row.get(1).map(String::as_str),
             Tab::History | Tab::ServiceLog => None,
         }
@@ -1045,10 +1021,11 @@ mod tests {
         let local = rows(Tab::Blocked, &s, "");
         let cloud = rows(Tab::Cloud, &s, "");
         assert_eq!(local[0][3], "Бессрочно");
-        assert_eq!(cloud[0][3], "01.01.1970 01:00:00");
-        assert_eq!(cloud[0][2], "Клиент №2, Клиент №3");
-        assert_eq!(cloud[0][4], "Применено");
-        assert_eq!(cloud[1][4], "Не применено");
+        assert_eq!(cloud[0][2], "01.01.1970 01:00:00");
+        assert_eq!(cloud[0].len(), 4);
+        assert!(!cloud[0].join(" ").contains("Клиент"));
+        assert_eq!(cloud[0][3], "Применено");
+        assert_eq!(cloud[1][3], "Не применено");
         assert_eq!(rows(Tab::Cloud, &s, "100.6").len(), 1);
     }
 
@@ -1079,7 +1056,6 @@ mod tests {
             vec![vec![
                 "198.51.100.77",
                 "—",
-                SOURCE_CENTRAL,
                 "01.01.1970 01:00:00",
                 "—"
             ]]

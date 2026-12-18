@@ -927,7 +927,7 @@ fn init(h: HWND, c: &Context<'_>) {
             let method_y = inner_y;
             button(
                 ID_METHOD_NPCAP,
-                "WinPcap / Npcap (рекомендуется)",
+                "Авто — Npcap, при недоступности Raw Sockets (IPv4)",
                 30,
                 method_y,
                 428,
@@ -945,7 +945,7 @@ fn init(h: HWND, c: &Context<'_>) {
             );
             button(
                 ID_TRAFFIC_TEST,
-                "Проверить Npcap…",
+                "Проверить захват…",
                 466,
                 method_y + 5,
                 144,

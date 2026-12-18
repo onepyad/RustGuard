@@ -15,7 +15,7 @@ use std::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct CentralSyncState {
-    pub origins: BTreeMap<IpAddr, Vec<u64>>,
+    pub profile_revision: Option<u64>,
     pub lists_revision: u64,
     pub policy_revision: u64,
     pub last_event_seq: u64,
@@ -93,6 +93,8 @@ impl Store {
              CREATE TABLE IF NOT EXISTS counter_reset(protocol TEXT PRIMARY KEY, through_seq INTEGER NOT NULL) STRICT;
              CREATE TRIGGER IF NOT EXISTS forget_module_reset AFTER DELETE ON failures
              BEGIN DELETE FROM counter_reset WHERE protocol=OLD.protocol AND through_seq=OLD.seq; END;
+             UPDATE meta SET value=json_remove(value,'$.origins')
+               WHERE key='central_state' AND json_valid(value) AND instr(value,'origins')>0;
              UPDATE checkpoint SET last_record=NULL;
              COMMIT;",
         )?;
@@ -698,6 +700,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn opening_old_cache_removes_sender_metadata_without_losing_revision() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("guard-privacy-{}.sqlite", std::process::id()));
+        let db = Store::open(&dir)?;
+        db.0.execute("INSERT OR REPLACE INTO meta(key,value) VALUES ('central_state',?1)",
+            [r#"{"origins":{"192.0.2.1":[12]},"lists_revision":8,"last_event_seq":4}"#])?;
+        drop(db);
+        let db = Store::open(&dir)?;
+        let raw: String = db.0.query_row("SELECT value FROM meta WHERE key='central_state'", [], |r| r.get(0))?;
+        assert!(!raw.contains("origins"));
+        assert_eq!(db.get_central_sync_state()?.lists_revision, 8);
+        assert_eq!(db.get_central_sync_state()?.last_event_seq, 4);
+        drop(db);
+        std::fs::remove_file(dir).unwrap();
+        Ok(())
+    }
+
+    #[test]
     fn durable_checkpoint_and_retention() -> Result<()> {
         let path = std::env::temp_dir().join(format!(
             "guard-{}-{}.sqlite",
@@ -944,7 +963,7 @@ mod tests {
         // Central sync state default & round-trip
         assert_eq!(db.get_central_sync_state()?, CentralSyncState::default());
         let state = CentralSyncState {
-            origins: BTreeMap::new(),
+            profile_revision: None,
             lists_revision: 7,
             policy_revision: 3,
             last_event_seq: 42,

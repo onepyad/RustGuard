@@ -260,6 +260,22 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .proto-table input[type="text"] { min-width: 120px; padding: 5px 7px; font-family: var(--mono); font-size: 12px; }
 .checkbox-row { display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; }
 .checkbox-row input { width: auto; }
+.settings-more { margin: 14px 0; border-top: 1px solid var(--border); padding-top: 12px; }
+.settings-more summary, .link-ip { cursor: pointer; color: var(--accent); }
+.settings-more[open] summary { margin-bottom: 12px; }
+.link-ip { background: none; border: 0; padding: 0; font: inherit; }
+.link-ip:hover { text-decoration: underline; }
+.facts { display: grid; grid-template-columns: 135px minmax(0, 1fr); gap: 5px 16px; padding-bottom: 16px; border-bottom: 1px solid var(--border); }
+.facts dt, .settings-grid label { color: var(--muted); font-size: 13px; }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(210px,1fr)); gap: 12px; border: 0; padding: 14px 0; min-width: 0; }
+.settings-grid .wide { grid-column: 1/-1; }
+.settings-grid :is(input:not([type=checkbox]),textarea,select) { display: block; margin-top: 5px; }
+.settings-grid:disabled { display: none; }
+.source-row { background: var(--surface); }
+.source-row td { padding: 4px 12px 14px; }
+.proto-table .time-field { max-width: 210px; }
+#profile-editor .panel-head > div { flex-wrap: wrap; }
 </style>
 </head>
 <body>
@@ -430,6 +446,9 @@ function modeBadge(mode) {
 
 function decisionBadge(dec) {
   const d = (dec || '').toLowerCase();
+  if (d === 'would_block') return '<span class="badge badge-amber">Порог достигнут</span>';
+  if (d === 'counted') return '<span class="badge badge-blue">Учтено</span>';
+  if (d === 'expired') return '<span class="badge badge-gray">Срок истёк</span>';
   if (d.includes('block') && !d.includes('would')) return '<span class="badge badge-red">' + esc(dec) + '</span>';
   if (d.includes('would')) return '<span class="badge badge-amber">' + esc(dec) + '</span>';
   return '<span class="badge badge-blue">' + esc(dec) + '</span>';
@@ -444,8 +463,9 @@ async function copyText(text) {
     ta.value = text;
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
+    const copied = document.execCommand('copy');
     document.body.removeChild(ta);
+    if (!copied) { toast('Выделите команду и скопируйте вручную.'); return; }
     toast('Скопировано в буфер обмена');
   }
 }
@@ -454,6 +474,7 @@ async function copyText(text) {
 
 function showLogin() {
   state.user = null;
+  closeModal();
   stopTimer();
   document.getElementById('app-view').classList.add('hidden');
   document.getElementById('login-view').classList.remove('hidden');
@@ -546,21 +567,28 @@ function stopTimer() {
 async function loadCurrentView(silent = false) {
   try {
     if (state.view === 'dashboard') {
-      state.overview = await api('/api/v1/admin/overview');
+      const overview = await api('/api/v1/admin/overview');
+      if (state.view !== 'dashboard') return;
+      state.overview = overview;
       renderDashboard();
     } else if (state.view === 'agents') {
       const [ag, pr] = await Promise.all([
         api('/api/v1/admin/agents'),
         api('/api/v1/admin/profiles')
       ]);
+      if (state.view !== 'agents') return;
       state.agents = ag.agents || [];
       state.profiles = pr.profiles || [];
       renderAgents();
     } else if (state.view === 'lists') {
-      state.lists = await api('/api/v1/admin/lists');
+      const [lists, ag] = await Promise.all([api('/api/v1/admin/lists'),api('/api/v1/admin/agents')]);
+      if (state.view !== 'lists') return;
+      state.lists = lists;
+      state.agents = ag.agents || [];
       renderLists();
     } else if (state.view === 'profiles') {
       const pr = await api('/api/v1/admin/profiles');
+      if (state.view !== 'profiles') return;
       state.profiles = pr.profiles || [];
       if (!state.selectedProfileId && state.profiles.length > 0) {
         state.selectedProfileId = state.profiles[0].id;
@@ -577,7 +605,9 @@ async function loadCurrentView(silent = false) {
         api('/api/v1/admin/events?' + params.toString()),
         api('/api/v1/admin/agents')
       ]);
+      if (state.view !== 'events') return;
       state.events = ev.events || [];
+      state.eventCountries = ev.countries;
       state.agents = ag.agents || [];
       renderEvents();
     }
@@ -619,14 +649,14 @@ function renderDashboard() {
       <td><span class="badge badge-red">${esc(item.count)}</span></td>
       <td>${esc(item.last_protocol || '—')}</td>
       <td class="muted small">${esc(fmtRelative(item.last_seen))}</td>
-      <td><button class="btn btn-sm btn-danger" onclick="quickBanEverywhere('${esc(item.ip)}','${esc(item.last_protocol)}')">Заблокировать везде</button></td>
+      <td><button class="btn btn-sm btn-danger" onclick="quickBanEverywhere(this.dataset.ip,this.dataset.proto)" data-ip="${esc(item.ip)}" data-proto="${esc(item.last_protocol)}">Заблокировать везде</button></td>
     </tr>
   `).join('') || '<tr><td colspan="5" class="muted">Атак за последние 24 часа не зафиксировано</td></tr>';
 
   const evRows = (o.recent_events || []).map(ev => `
     <tr>
       <td class="small muted">${esc(fmtTime(ev.at))}</td>
-      <td>${esc(ev.agent_name)}</td>
+      <td>${esc(ev.agent_name)}<div class="small muted">${esc(ev.username)}</div></td>
       <td class="mono">${esc(ev.ip)}</td>
       <td>${esc(ev.protocol)}</td>
       <td>${decisionBadge(ev.decision)}</td>
@@ -681,11 +711,101 @@ function renderDashboard() {
 
 // --- 2. Windows Agents ---
 
+function agentName(a) {
+  return a.name || a.hostname || 'Сервер №' + a.id;
+}
+function delivery(a) {
+  if (!a.profile_id) return '';
+  const off = a.ban_status?.pull_settings === false;
+  const needsUpdate = state.profiles.find(p=>p.id === a.profile_id)?.protection && a.ban_status?.pull_settings == null;
+  const ok = a.profile_confirmed && !off && !needsUpdate;
+  const label = off ? 'Приём выключен' : needsUpdate ? 'Обновите клиент' : ok ? 'Подтверждён' : 'Ждём подтверждения';
+  return `<div class="small" style="color:var(--${ok?'green':'amber'})">${label} · №${a.profile_revision}</div>`;
+}
+
+async function applyProfile(id, agentId = null) {
+  const profile = state.profiles.find(p => p.id === id);
+  const a = state.agents.find(item => item.id === agentId);
+  if (!profile || (agentId && !a)) return;
+  if (!agentId && document.getElementById('profile-editor')?.dataset.dirty) {
+    toast('Есть изменения. Нажмите «Сохранить и применить».');
+    return;
+  }
+  const target = a ? agentName(a) : 'все привязанные устройства (' + profile.agent_count + ')';
+  if (!confirm(`Повторно применить «${profile.name}» на ${target}?\nЛокальные параметры из профиля будут заменены при следующей синхронизации.`)) return;
+  try {
+    const data = await api('/api/v1/admin/profiles/'+id+'/apply', {
+      method:'POST', body:JSON.stringify({revision:profile.revision, agent_id:agentId})
+    });
+    toast(`Ожидают синхронизации — ${data.queued}. Подтверждения появятся в разделе «Серверы Windows».`);
+    await loadCurrentView();
+  } catch (e) { toast(e.message); }
+}
+
+function monitoring(a) {
+  const enabled = (a.protocols || []).filter(p=>p.enabled);
+  const warnings = enabled.filter(p => p.error || p.capture_error);
+  const modes = new Set(enabled.map(p=>p.active_method).filter(Boolean));
+  const methods = [modes.has('npcap')?'Npcap':'', modes.has('raw_sockets')?'Raw Sockets':''].filter(Boolean).join(', ');
+  const info = enabled.map(p=>`${p.module} · ${p.error || p.capture_error || p.active_method || (p.monitor_mode === 'logs' ? 'Журналы' : 'Нет данных о захвате')}`).join('\n');
+  return `<div class="small muted" title="${esc(info)}">Модулей ${enabled.length}${methods ? ' · '+methods : ''}</div>` +
+    (warnings.length ? `<div class="small" style="color:var(--amber)" title="${esc(info)}">Ошибки мониторинга · ${warnings.length}</div>`:'');
+}
+
+let connectionTimer;
+function watchConnection(id) {
+  clearTimeout(connectionTimer);
+  const status = document.getElementById('connect-status');
+  const check = async () => {
+    if (!status.isConnected) return;
+    try {
+      const result = await api('/api/v1/admin/agents');
+      if (!status.isConnected) return;
+      const a = result.agents.find(x=>x.id===id);
+      if (a?.last_seen_at) {
+        status.textContent = 'Подключён · '+(a.hostname || agentName(a))+' · v'+a.agent_version;
+        status.style.color='var(--green)';
+        await loadCurrentView(true);
+        return;
+      }
+    } catch { if (!state.user) return; }
+    connectionTimer=setTimeout(check,5000);
+  };
+  connectionTimer=setTimeout(check,4000);
+}
+function showTokenModal(res, isRotation) {
+  const cmd = res.install_cmd_modern;
+  const name = agentName(res.agent);
+  openModal(`
+    <div class="modal">
+      <div class="modal-head"><h3>${isRotation?'Новый токен':'Подключение'} · ${esc(name)}</h3>
+        <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
+      <div class="modal-body">
+        <p>Откройте PowerShell от имени администратора на сервере Windows и выполните команду.</p>
+        <button class="btn btn-primary" id="copy-mod-btn">Скопировать команду установки</button>
+        <p class="small muted">Команда содержит персональный токен для одного компьютера. После закрытия окна можно только выпустить новый.</p>
+        <div id="connect-status" role="status">${isRotation?'Повторите подключение с новым токеном.':'Ожидание первого подключения…'}</div>
+        <details class="settings-more"><summary>Посмотреть команду, токен и вариант для Windows 7</summary>
+          <div class="code-head"><span>PowerShell</span></div>
+          <div id="box-mod" class="code-box"></div>
+          <div class="code-head"><span>Windows 7 / Server 2008 R2</span><button class="btn btn-sm" id="copy-leg-btn">Копировать</button></div>
+          <div id="box-leg" class="code-box"></div>
+          <div class="code-head"><span>Токен для ручного подключения</span><button class="btn btn-sm" id="copy-tok-btn">Копировать</button></div>
+          <div class="code-box">${esc(res.server_url)}</div><div id="box-tok" class="code-box"></div>
+        </details>
+      </div>
+      <div class="modal-foot"><button class="btn" onclick="openCreateAgentModal()">Добавить ещё</button>
+      <button class="btn btn-primary" onclick="closeModal()">Готово</button></div>
+    </div>`);
+  for (const [k,v] of [['mod',cmd],['leg',res.install_cmd_legacy],['tok',res.token]]) {
+    document.getElementById('box-'+k).textContent=v;
+    document.getElementById('copy-'+k+'-btn').onclick=()=>copyText(v);
+  }
+  if (!isRotation) watchConnection(res.agent.id);
+}
+
 function renderAgents() {
   const rows = state.agents.map(a => {
-    const enabledCount = Array.isArray(a.protocols)
-      ? a.protocols.filter(p => p && p.enabled).length
-      : 0;
     const report = a.ban_status;
     const profile = state.profiles.find(p => p.id === a.profile_id);
     const issue = !a.last_seen_at ? 'Ожидание подключения'
@@ -704,16 +824,16 @@ function renderAgents() {
           <div class="small muted">${esc(fmtRelative(a.last_seen_at))}</div>
         </td>
         <td>
-          <div style="font-weight:600">№${esc(a.id)} · ${esc(a.name)}</div>
-          <div class="small muted mono">${esc(a.hostname || 'ожидает подключения')}</div>
+          <div style="font-weight:600">№${esc(a.id)} · ${esc(a.name || a.hostname || "Ожидает подключения")}</div>
+          <div class="small muted mono">${esc(a.hostname === a.name ? '' : a.hostname || 'ожидает подключения')}</div>
         </td>
         <td><span class="badge badge-blue">${esc(a.group_name)}</span></td>
-        <td>${esc(a.profile_name || '— не назначен —')}</td>
+        <td>${esc(a.profile_name || '— не назначен —')}${delivery(a)}</td>
         <td>
           <div class="small">${esc(a.os_version || '—')}</div>
           <div class="small muted">${a.agent_version ? 'v' + esc(a.agent_version) : ''}</div>
         </td>
-        <td>${modeBadge(a.mode)}<div class="small muted">Модулей ${esc(enabledCount)}</div></td>
+        <td>${modeBadge(a.mode)}${monitoring(a)}</td>
         <td>
           ${report
             ? '<div>Мои IP <b>' + esc(report.local_applied) + '</b> · Облачные <b>' + esc(report.cloud_applied) + '</b></div>'
@@ -724,9 +844,10 @@ function renderAgents() {
         </td>
         <td>
           <div style="display:flex;gap:6px;flex-wrap:wrap">
+            ${a.profile_id ? `<button class="btn btn-sm" onclick="applyProfile(${a.profile_id}, ${a.id})">Применить профиль</button>` : ''}
             <button class="btn btn-sm" onclick="openEditAgentModal(${a.id})">Настроить</button>
             <button class="btn btn-sm" onclick="rotateAgentToken(${a.id})">Токен</button>
-            <button class="btn btn-sm btn-danger" onclick="deleteAgent(${a.id}, '${esc(a.name)}')">Удалить</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteAgent(${a.id}, this.dataset.name)" data-name="${esc(agentName(a))}">Удалить</button>
           </div>
         </td>
       </tr>
@@ -765,10 +886,12 @@ function profileOptionsHtml(selectedId) {
 
 function openModal(html) {
   const root = document.getElementById('modal-root');
+  clearTimeout(connectionTimer);
   root.innerHTML = html;
   root.classList.remove('hidden');
 }
 function closeModal() {
+  clearTimeout(connectionTimer);
   const root = document.getElementById('modal-root');
   root.classList.add('hidden');
   root.innerHTML = '';
@@ -788,12 +911,13 @@ function openCreateAgentModal() {
       <form id="create-agent-form">
         <div class="modal-body">
           <div class="field">
-            <label>Имя сервера (для отображения)</label>
-            <input name="name" type="text" placeholder="WIN-RDS-01" required maxlength="80">
+            <label>Имя сервера (необязательно)</label>
+            <input name="name" type="text" placeholder="Определится по имени компьютера" maxlength="80">
           </div>
           <div class="field">
-            <label>Группа (для привязки списков по области)</label>
-            <input name="group_name" type="text" value="default" maxlength="64">
+            <label>Группа</label>
+            <input name="group_name" list="known-groups" type="text" value="default" maxlength="64">
+            <datalist id="known-groups">${Array.from(new Set(state.agents.map(a=>a.group_name))).map(g=>`<option value="${esc(g)}"></option>`).join('')}</datalist>
           </div>
           <div class="field">
             <label>Профиль настроек</label>
@@ -811,6 +935,8 @@ function openCreateAgentModal() {
     e.preventDefault();
     const fd = new FormData(e.target);
     const pidRaw = fd.get('profile_id');
+    const submit = e.target.querySelector('button[type=submit]');
+    submit.disabled = true;
     try {
       const res = await api('/api/v1/admin/agents', {
         method: 'POST',
@@ -823,55 +949,10 @@ function openCreateAgentModal() {
       showTokenModal(res, false);
       loadCurrentView(true);
     } catch (err) {
+      submit.disabled = false;
       toast('Ошибка: ' + err.message);
     }
   });
-}
-
-function showTokenModal(res, isRotation) {
-  const modern = res.install_cmd_modern || '';
-  const legacy = res.install_cmd_legacy || '';
-  const token = res.token || '';
-  openModal(`
-    <div class="modal">
-      <div class="modal-head">
-        <h3>${isRotation ? 'Новый токен агента: ' : 'Подключение сервера: '}${esc(res.agent?.name)}</h3>
-        <button class="btn btn-sm btn-ghost" onclick="closeModal()">✕</button>
-      </div>
-      <div class="modal-body">
-        <div class="alert alert-amber">
-          Токен показывается <b>только один раз</b> — на сервере хранится только его SHA-256 хэш. Скопируйте команду установки прямо сейчас.
-        </div>
-
-        <div class="code-head">
-          <span class="small muted">Токен агента</span>
-          <button class="btn btn-sm" id="copy-tok-btn">Копировать</button>
-        </div>
-        <div class="code-box" id="box-tok"></div>
-
-        <div class="code-head">
-          <span class="small muted">Windows 10 / 11 / Server 2016–2025 (PowerShell от имени Администратора)</span>
-          <button class="btn btn-sm btn-primary" id="copy-mod-btn">Копировать</button>
-        </div>
-        <div class="code-box" id="box-mod"></div>
-
-        <div class="code-head">
-          <span class="small muted">Windows 7 / Server 2008 R2 (PowerShell с TLS 1.2)</span>
-          <button class="btn btn-sm" id="copy-leg-btn">Копировать</button>
-        </div>
-        <div class="code-box" id="box-leg"></div>
-      </div>
-      <div class="modal-foot">
-        <button class="btn btn-primary" onclick="closeModal()">Готово</button>
-      </div>
-    </div>
-  `);
-  document.getElementById('box-tok').textContent = token;
-  document.getElementById('box-mod').textContent = modern;
-  document.getElementById('box-leg').textContent = legacy;
-  document.getElementById('copy-tok-btn').onclick = () => copyText(token);
-  document.getElementById('copy-mod-btn').onclick = () => copyText(modern);
-  document.getElementById('copy-leg-btn').onclick = () => copyText(legacy);
 }
 
 function openEditAgentModal(id) {
@@ -952,6 +1033,55 @@ async function deleteAgent(id, name) {
 
 // --- 3. Centralized Lists ---
 
+function countryOf(ip, data = state.lists?.countries) {
+  const code=data?.[ip];
+  if (!code) return '—';
+  try { return new Intl.DisplayNames(['ru'],{type:'region'}).of(code)+' · '+code; }
+  catch { return code; }
+}
+
+function sender(item) {
+  if (!item.scope.startsWith('@agent:')) return null;
+  const id=Number(item.scope.slice(7));
+  return state.agents.find(a=>a.id===id);
+}
+
+function senderLabel(item) {
+  const a=sender(item);
+  return a ? agentName(a) : item.scope.startsWith('@agent:') ? item.source.replace(/^shared:/,'') : 'Администратор';
+}
+
+async function ipInfo(id) {
+  const row=state.lists.items.find(item=>item.id===id);
+  if (!row) return;
+  const ip=row.address;
+  const sources = state.lists.items.filter(item=>item.address===ip && !item.allow);
+  const blocks=sources.map(item=>{
+    const a=sender(item);
+    const attrs = [
+      ['Источник',senderLabel(item)],
+      ...(a ? [['Компьютер',a.hostname],['Группа',a.group_name],['Профиль',a.profile_name],['ОС',a.os_version],['Агент',a.agent_version],['Синхронизация',fmtTime(a.last_seen_at)]] : [['Область',item.scope]]),
+      ['Причина',item.comment || 'Ручная блокировка'],
+      ['Получено',fmtTime(item.created_at)],
+      ['Действует до',item.expires ? fmtTime(item.expires) : 'Бессрочно']
+    ];
+    return `<dl class="facts">${attrs.map(([l,v])=>`<dt>${l}</dt><dd>${esc(v || '—')}</dd>`).join('')}</dl>`;
+  }).join('');
+  openModal(`<div class="modal"><div class="modal-head"><h3>${esc(ip)} · ${esc(countryOf(ip))}</h3>
+      <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
+      <div class="modal-body">${blocks}
+        <h4>Последние события по IP</h4>
+        <div class="table-wrap" id="ip-events">Загрузка…</div>
+      </div></div>`);
+  const dest=document.getElementById('ip-events');
+  try {
+    const data=await api('/api/v1/admin/events?limit=100&ip='+encodeURIComponent(ip));
+    dest.innerHTML = !data.events.length ? 'События пока не переданы или уже удалены.' :
+      `<table><thead><tr><th>Время</th><th>Сервер</th><th>Протокол</th><th>Логин</th><th>Решение</th></tr></thead><tbody>`+
+      data.events.map(ev=>`<tr><td>${esc(fmtTime(ev.at))}</td><td>${esc(ev.agent_name)}</td><td>${esc(ev.protocol)}</td><td>${esc(ev.username || '—')}</td><td>${decisionBadge(ev.decision)}</td></tr>`).join('')+'</tbody></table>';
+  } catch(e) { dest.textContent=e.message; }
+}
+
 function renderLists() {
   const isAllow = state.listTab === 'allow';
   const filtered = (state.lists.items || []).filter(i => i.allow === isAllow);
@@ -960,17 +1090,18 @@ function renderLists() {
 
   const rows = filtered.map(item => `
     <tr>
-      <td class="mono" style="font-weight:600">${esc(item.address)}</td>
+      <td class="mono" style="font-weight:600">${item.allow ? esc(item.address) : `<button class="link-ip" onclick="ipInfo(${item.id})">${esc(item.address)}</button>`}</td>
+      <td>${esc(countryOf(item.address))}</td>
       <td><span class="badge badge-blue">${esc(item.scope.startsWith('@agent:') ? 'Все клиенты' : item.scope)}</span></td>
       <td>${item.expires ? esc(fmtTime(item.expires)) : '<span class="badge badge-gray">Бессрочно</span>'}</td>
-      <td class="small muted">${esc(item.source.replace(/^shared:/, 'Клиент '))}</td>
+      <td class="small muted">${esc(senderLabel(item))}</td>
       <td class="small">${esc(item.comment || '—')}</td>
       <td class="small muted">${esc(fmtTime(item.created_at))}</td>
       <td>${item.scope.startsWith('@agent:')
         ? '<span class="small muted">Снять на клиенте</span>'
         : '<button class="btn btn-sm btn-danger" onclick="deleteListItem(' + item.id + ')">Удалить</button>'}</td>
     </tr>
-  `).join('') || '<tr><td colspan="7" class="muted">Список пуст</td></tr>';
+  `).join('') || '<tr><td colspan="8" class="muted">Список пуст</td></tr>';
 
   document.getElementById('main-content').innerHTML = `
     <div class="tabs">
@@ -1013,7 +1144,7 @@ function renderLists() {
       <div class="table-wrap">
         <table>
           <thead>
-            <tr><th>Адрес</th><th>Область</th><th>Истекает</th><th>Источник</th><th>Комментарий</th><th>Добавлено</th><th></th></tr>
+            <tr><th>Адрес</th><th>Страна</th><th>Область</th><th>Истекает</th><th>Отправитель</th><th>Комментарий</th><th>Добавлено</th><th></th></tr>
           </thead>
           <tbody>${rows}</tbody>
         </table>
@@ -1150,6 +1281,101 @@ function showRetention(form) {
 
 // --- 4. Policy Profiles ---
 
+function options(items, selected) {
+  return items.map(([k,label])=>`<option value="${esc(k)}" ${selected===k?'selected':''}>${esc(label)}</option>`).join('');
+}
+function sourceEditor(meta,cfg) {
+  const idx=meta.index;
+  const canCapture=[0,1,2,3,4,5,8,11].includes(idx);
+  const eventLog=[0,6,7,9,12].includes(idx);
+  const serverTypes={
+    1:[['iis','Microsoft IIS'],['filezilla','FileZilla Server'],['vsftpd','vsftpd']],
+    2:[['iis','Microsoft IIS'],['apache_nginx','Apache / Nginx']],
+    3:[['hmailserver','hMailServer'],['mailenable','MailEnable'],['dovecot','Dovecot']],
+    5:[['hmailserver','hMailServer'],['mailenable','MailEnable'],['exchange','Microsoft Exchange'],['iis_smtp','IIS SMTP'],['postfix','Postfix']]
+  };
+  const types=serverTypes[idx===4?3:idx===11?2:idx] || [];
+  const modes=[['','Как на клиенте'],['logs','Журналы']];
+  if(idx!==0) modes.push(['traffic','Трафик']);
+  modes.push(['both','Журналы и трафик']);
+  const paths=[cfg.path,...(cfg.paths || [])].filter(Boolean).join('\n');
+  return `<tr hidden class="source-row" id="source-${idx}"><td colspan="5">
+    <div class="settings-grid">
+      ${canCapture ? `<label>Метод мониторинга<select class="p-mode">${options(modes,cfg.monitor_mode || '')}</select></label>
+        <label>Захват трафика<select class="p-method">${options([['','Как на клиенте'],['npcap','Авто · Npcap → Raw Sockets'],['raw_sockets','Raw Sockets · IPv4']],cfg.traffic_method || '')}</select></label>
+        <label>Порты через запятую<input class="p-ports" type="text" value="${esc((cfg.ports || []).join(', '))}" placeholder="${cfg.ports ? 'Автоматически' : 'Как на клиенте'}"></label>`:''}
+      ${types.length ? `<label>Тип сервера<select class="p-type">${options([['local','Как на клиенте'],['','Автоопределение'],...types],cfg.server_type ?? 'local')}</select></label>`:''}
+      <label class="wide">Пути к файлам или папкам журналов, по одному в строке<textarea class="p-path" rows="2" placeholder="${eventLog?'Журнал событий Windows':'Локальный путь Windows'}">${esc(paths)}</textarea></label>
+      <label class="wide">Шаблон ошибки входа (regex)<input type="text" class="p-pattern" maxlength="1024" value="${esc(cfg.pattern || '')}" placeholder="Группа адреса (?P&lt;ip&gt;...)"></label>
+      <label class="wide">Исключения IP или CIDR<textarea class="p-exclusions" rows="2" placeholder="${cfg.exclusions?'Нет исключений':'Как на клиенте'}">${esc((cfg.exclusions || []).join('\n'))}</textarea></label>
+    </div>
+    <div class="small muted">Пустые поля портов и исключений сохраняют локальные значения, пока вы их не меняли. Чтобы сбросить их, нажмите
+    <button class="btn btn-sm" type="button" onclick="clearOverrides(${idx})">Очистить порты и исключения</button></div>
+  </td></tr>`;
+}
+function clearOverrides(idx) {
+  for (const input of document.querySelectorAll(`#source-${idx} .p-ports, #source-${idx} .p-exclusions`)) {
+    input.value='';
+    input.placeholder = input.classList.contains('p-ports') ? 'Автоматически':'Нет исключений';
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+  }
+}
+function toggleSource(btn,idx) {
+  const row=document.getElementById('source-'+idx);
+  row.hidden=!row.hidden;
+  btn.setAttribute('aria-expanded',String(!row.hidden));
+  btn.textContent=row.hidden?'Настроить':'Свернуть';
+}
+function words(text) { return text.split(/[,;\s]+/).filter(Boolean); }
+function sourceSettings(tr, previous) {
+  const row=tr.nextElementSibling;
+  const get=sel=>row.querySelector(sel);
+  const paths=get('.p-path').value.split(/\r?\n/).map(x=>x.trim()).filter(Boolean);
+  const data={path:paths[0] || null,pattern:get('.p-pattern').value.trim() || null};
+  if (previous.paths || get('.p-path').dataset.edited || paths.length>1) data.paths=paths.slice(1);
+  if (get('.p-mode')?.value) data.monitor_mode=get('.p-mode').value;
+  if (get('.p-method')?.value) data.traffic_method=get('.p-method').value;
+  if (get('.p-type') && get('.p-type').value!=='local') data.server_type=get('.p-type').value;
+  if (get('.p-ports') && (previous.ports || get('.p-ports').dataset.edited)) {
+    const ports=words(get('.p-ports').value);
+    if (ports.some(p=>!/^\d+$/.test(p)||Number(p)<1||Number(p)>65535)) throw new Error('Проверьте порты. Допустимы значения от 1 до 65535.');
+    data.ports=[...new Set(ports.map(Number))];
+  }
+  if (previous.exclusions || get('.p-exclusions').dataset.edited) data.exclusions=words(get('.p-exclusions').value);
+  return data;
+}
+function protectionEditor(p) {
+  const br=p?.blocking_rules;
+  return `<details class="settings-more"><summary>Правила блокировки, GeoIP и действия · ${p?'управляет профиль':'как на клиенте'}</summary>
+    <label class="checkbox-row"><input type="checkbox" id="manage-protection" ${p?'checked':''} onchange="document.getElementById('protection').disabled=!this.checked"> Применять расширенные правила профиля на клиентах версии 0.4.10 и новее</label>
+    <fieldset id="protection" class="settings-grid" ${p?'':'disabled'}>
+      <label class="wide">Блокировать с первой ошибки для логинов<input id="instant-users" type="text" value="${esc((br?.instant_ban_users||[]).join(', '))}" placeholder="administrator, admin, root"></label>
+      <label>Порог подсети /24 или /64 (0 — выкл.)<input type="number" id="subnet" required min="0" max="4294967295" value="${br?.subnet_threshold??0}"></label>
+      <label class="checkbox-row"><input type="checkbox" id="escalate" ${br?.escalate_bans!==false?'checked':''}>Увеличивать срок повторных блокировок (×4, ×24)</label>
+      <label>Фильтр по странам<select id="geo-mode">${options([['off','Выключен'],['block','Блокировать выбранные'],['allow','Разрешать только выбранные']],p?.geo_mode||'off')}</select></label>
+      <label>Страны (двухбуквенные коды)<input id="geo-countries" type="text" value="${esc((p?.countries||[]).join(', '))}" placeholder="RU, BY, KZ"></label>
+      <label>Локальная CSV-база GeoIP<input id="geo-path" type="text" value="${esc(p?.geo_db_path)}" placeholder="Как на клиенте"></label>
+      <label class="checkbox-row"><input type="checkbox" id="geo-online" ${p?.online_lookup!==false?'checked':''}>Онлайн-поиск страны на клиентах</label>
+      <label class="checkbox-row"><input type="checkbox" id="actions-enabled" ${p?.actions_enabled?'checked':''}>Активировать локальные действия при блокировке</label>
+      <label>Таймаут действий, с<input type="number" id="actions-time" required min="1" max="60" value="${p?.timeout_secs??15}"></label>
+      <div class="wide small muted">Команду и адрес вебхука задают на каждом устройстве. Сервер не получает их содержимое.</div>
+    </fieldset></details>`;
+}
+function protectionSettings() {
+  const input=id=>document.getElementById(id);
+  if(!input('manage-protection').checked) return null;
+  return {
+    blocking_rules:{
+      instant_ban_users:input('instant-users').value.split(/[,;\n]/).map(s=>s.trim()).filter(Boolean),
+      escalate_bans:input('escalate').checked,
+      subnet_threshold:input('subnet').valueAsNumber
+    },
+    geo_mode:input('geo-mode').value, countries:words(input('geo-countries').value.toUpperCase()),
+    geo_db_path:input('geo-path').value.trim()||null, online_lookup:input('geo-online').checked,
+    actions_enabled:input('actions-enabled').checked, timeout_secs:input('actions-time').valueAsNumber
+  };
+}
+
 function renderProfiles() {
   const sel = state.profiles.find(p => p.id === state.selectedProfileId) || state.profiles[0] || null;
   if (sel) state.selectedProfileId = sel.id;
@@ -1181,9 +1407,9 @@ function renderProfiles() {
           <td><input type="number" class="p-threshold" min="1" value="${esc(cfg.threshold)}"></td>
           <td>${timeField('window-' + meta.index, cfg.window, 'Период подсчёта ' + meta.key)}</td>
           <td>${timeField('duration-' + meta.index, cfg.duration, 'Срок блокировки ' + meta.key)}</td>
-          <td><input type="text" class="p-path" value="${esc(cfg.path || '')}" placeholder="авто / журнал событий"></td>
-          <td><input type="text" class="p-pattern" value="${esc(cfg.pattern || '')}" placeholder="опциональный regex (?P<ip>...)"></td>
+          <td><button type="button" class="btn btn-sm" aria-controls="source-${meta.index}" aria-expanded="false" onclick="toggleSource(this,${meta.index})">Настроить</button></td>
         </tr>
+        ${sourceEditor(meta,cfg)}
       `;
     }).join('');
 
@@ -1192,8 +1418,9 @@ function renderProfiles() {
         <div class="panel-head">
           <h3>Редактирование профиля: ${esc(sel.name)} <span class="muted small">(ревизия #${esc(sel.revision)})</span></h3>
           <div style="display:flex;gap:8px">
-            <button type="button" class="btn btn-sm btn-danger" onclick="deleteProfile(${sel.id}, '${esc(sel.name)}')">Удалить</button>
-            <button type="submit" class="btn btn-sm btn-primary">Сохранить профиль</button>
+            <button type="button" class="btn btn-sm btn-danger" onclick="deleteProfile(${sel.id}, this.dataset.name)" data-name="${esc(sel.name)}">Удалить</button>
+            <button type="button" class="btn btn-sm" id="reapply" onclick="applyProfile(${sel.id})" ${sel.agent_count?'':'disabled'}>Применить повторно (${sel.agent_count})</button>
+            <button type="submit" class="btn btn-sm btn-primary">Сохранить и применить</button>
           </div>
         </div>
         <div class="panel-body">
@@ -1228,6 +1455,7 @@ function renderProfiles() {
             </label>
           </div>
 
+          ${protectionEditor(sel.protection)}
           <div class="table-wrap">
             <table class="proto-table">
               <caption class="small muted" style="text-align:left;padding-bottom:8px">Порог — число неудачных попыток за указанный период. Месяц — 30 дней, год — 365 дней.</caption>
@@ -1237,8 +1465,7 @@ function renderProfiles() {
                   <th>Порог</th>
                   <th>Период подсчёта</th>
                   <th>Срок блокировки</th>
-                  <th>Путь к логу</th>
-                  <th>Regex</th>
+                  <th>Журналы и трафик</th>
                 </tr>
               </thead>
               <tbody>${protoRows}</tbody>
@@ -1263,25 +1490,26 @@ function renderProfiles() {
   if (form && sel) {
     bindTimeFields(form);
     showRetention(form);
-    form.addEventListener('input', () => showRetention(form));
+    form.addEventListener('input', e => {
+      form.dataset.dirty='1';
+      e.target.dataset.edited='1';
+      showRetention(form);
+    });
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const protocols = [];
-      form.querySelectorAll('tr[data-proto-idx]').forEach(tr => {
-        const idx = Number(tr.dataset.protoIdx);
-        const pathVal = tr.querySelector('.p-path').value.trim();
-        const patVal = tr.querySelector('.p-pattern').value.trim();
-        protocols.push({
-          index: idx,
-          enabled: tr.querySelector('.p-enabled').checked,
-          threshold: Number(tr.querySelector('.p-threshold').value),
-          window: timeSeconds('window-' + idx),
-          duration: timeSeconds('duration-' + idx),
-          path: pathVal || null,
-          pattern: patVal || null
-        });
-      });
       try {
+        const protocols = [];
+        form.querySelectorAll('tr[data-proto-idx]').forEach(tr => {
+          const idx = Number(tr.dataset.protoIdx);
+          protocols.push({
+            index: idx,
+            enabled: tr.querySelector('.p-enabled').checked,
+            threshold: Number(tr.querySelector('.p-threshold').value),
+            window: timeSeconds('window-' + idx),
+            duration: timeSeconds('duration-' + idx),
+            ...sourceSettings(tr, (sel.protocols || []).find(p=>p.index===idx) || {})
+          });
+        });
         const requested = timeSeconds('pf-ret');
         const saved = await api('/api/v1/admin/profiles/' + sel.id, {
           method: 'PUT',
@@ -1291,12 +1519,13 @@ function renderProfiles() {
             poll_secs: Number(document.getElementById('pf-poll').value),
             retention_secs: requested,
             share_bans: document.getElementById('pf-share').checked,
+            protection: protectionSettings(),
             protocols
           })
         });
         toast(saved.profile?.retention_secs > requested
           ? 'Профиль сохранён. Хранение событий — ' + timeText(saved.profile.retention_secs) + '.'
-          : 'Профиль сохранён');
+          : 'Профиль сохранён. Применится при следующей синхронизации.');
         loadCurrentView();
       } catch (err) {
         toast('Ошибка: ' + err.message);
@@ -1325,6 +1554,7 @@ async function createNewProfile() {
         poll_secs: 2,
         retention_secs: 604800,
         share_bans: true,
+        protection: state.profiles[0]?.protection || null,
         protocols: baseProtocols
       })
     });
@@ -1362,13 +1592,13 @@ function renderEvents() {
   const rows = state.events.map(ev => `
     <tr>
       <td class="small muted">${esc(fmtTime(ev.at))}</td>
-      <td>${esc(ev.agent_name)}</td>
-      <td class="mono" style="font-weight:600">${esc(ev.ip)}</td>
+      <td>${esc(ev.agent_name)}<div class="small muted">${esc(ev.username)}</div></td>
+      <td class="mono" style="font-weight:600">${esc(ev.ip)}<div class="small muted">${esc(countryOf(ev.ip,state.eventCountries))}</div></td>
       <td><span class="badge badge-blue">${esc(ev.protocol)}</span></td>
       <td>${decisionBadge(ev.decision)}</td>
       <td class="small muted">${ev.until_at ? esc(fmtTime(ev.until_at)) : '—'}</td>
       <td>
-        <button class="btn btn-sm btn-danger" onclick="quickBanEverywhere('${esc(ev.ip)}', '${esc(ev.protocol)}')">Заблокировать везде</button>
+        <button class="btn btn-sm btn-danger" onclick="quickBanEverywhere(this.dataset.ip,this.dataset.proto)" data-ip="${esc(ev.ip)}" data-proto="${esc(ev.protocol)}">Заблокировать везде</button>
       </td>
     </tr>
   `).join('') || '<tr><td colspan="7" class="muted">События по заданному фильтру не найдены</td></tr>';

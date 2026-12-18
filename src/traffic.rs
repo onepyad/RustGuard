@@ -1382,6 +1382,23 @@ struct CaptureSpec {
     ports_by_proto: BTreeMap<Protocol, Vec<u16>>,
 }
 
+// Only try the built-in IPv4 backend after a failed Npcap startup.
+// A successful first choice must never start duplicate workers.
+fn start_capture<T>(
+    preferred: TrafficMethod,
+    mut start: impl FnMut(TrafficMethod) -> Result<T, String>,
+) -> Result<(TrafficMethod, T, Option<String>), String> {
+    match start(preferred) {
+        Ok(v) => Ok((preferred, v, None)),
+        Err(reason) if preferred == TrafficMethod::Npcap => {
+            start(TrafficMethod::RawSockets)
+                .map_err(|e| format!("Npcap: {reason}. Raw Sockets: {e}"))
+                .map(|v| (TrafficMethod::RawSockets, v, Some(reason)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Manages optional background packet capture threads for protocols configured
 /// with `MonitorMode::Traffic` or `MonitorMode::Both`. Starts completely idle
 /// (zero threads) until at least one protocol enables traffic monitoring.
@@ -1396,6 +1413,7 @@ pub struct TrafficMonitor {
     interfaces: Vec<String>,
     active_method: Option<TrafficMethod>,
     capture_error: Option<String>,
+    last_attempt: Option<std::time::Instant>,
     diagnostics: Vec<String>,
 }
 
@@ -1418,6 +1436,7 @@ impl TrafficMonitor {
             interfaces: Vec::new(),
             active_method: None,
             capture_error: None,
+            last_attempt: None,
             diagnostics: Vec::new(),
         }
     }
@@ -1454,7 +1473,11 @@ impl TrafficMonitor {
     }
 
     pub fn is_active(&self) -> bool {
-        !self.workers.is_empty() && self.capture_error.is_none()
+        self.workers.iter().any(|w| !w.is_finished()) && self.capture_error.is_none()
+    }
+
+    pub fn active_method(&self) -> Option<TrafficMethod> {
+        self.active_method.filter(|_| self.is_active())
     }
 
     pub fn packets_seen(&self) -> u64 {
@@ -1509,30 +1532,31 @@ impl TrafficMonitor {
             method,
             ports_by_proto,
         };
-        if self.active_spec.as_ref() == Some(&spec) {
+        if self.active_spec.as_ref() == Some(&spec)
+            && (self.is_active() || self.last_attempt.is_some_and(|t| t.elapsed().as_secs() < 60))
+        {
             return;
         }
 
         self.stop_workers();
         self.capture_error = None;
         self.active_spec = Some(spec.clone());
+        self.last_attempt = Some(std::time::Instant::now());
 
         let (tx, rx) = mpsc::sync_channel(4096);
         let stop = Arc::new(AtomicBool::new(false));
 
-        let method_label = match spec.method {
-            TrafficMethod::Npcap => "npcap",
-            TrafficMethod::RawSockets => "raw_sockets",
-        };
-        let start_result = match spec.method {
-            TrafficMethod::Npcap => self.start_npcap(&spec.ports_by_proto, tx, Arc::clone(&stop)),
-            TrafficMethod::RawSockets => {
-                self.start_raw_sockets(&spec.ports_by_proto, tx, Arc::clone(&stop))
-            }
-        };
+        let result = start_capture(spec.method, |method| match method {
+            TrafficMethod::Npcap => self.start_npcap(&spec.ports_by_proto, tx.clone(), Arc::clone(&stop)),
+            TrafficMethod::RawSockets => self.start_raw_sockets(&spec.ports_by_proto, tx.clone(), Arc::clone(&stop)),
+        });
 
-        match start_result {
-            Ok((handles, ifaces)) => {
+        match result {
+            Ok((actual, (handles, ifaces), fallback)) => {
+                if let Some(reason) = fallback {
+                    self.diagnostics.push(format!("traffic_fallback method=raw_sockets reason={reason}"));
+                }
+                let method_label = if actual == TrafficMethod::Npcap { "npcap" } else { "raw_sockets" };
                 self.diagnostics.push(format!(
                     "traffic_start method={method_label} interfaces={} active_ifaces=[{}]",
                     ifaces.len(),
@@ -1542,12 +1566,12 @@ impl TrafficMonitor {
                 self.interfaces = ifaces;
                 self.stop = Some(stop);
                 self.rx = Some(rx);
-                self.active_method = Some(spec.method);
+                self.active_method = Some(actual);
             }
             Err(err) => {
                 stop.store(true, Ordering::Relaxed);
                 self.diagnostics.push(format!(
-                    "traffic_error method={method_label} err={err}"
+                    "traffic_error err={err}"
                 ));
                 self.capture_error = Some(err);
                 self.active_method = None;
@@ -1569,7 +1593,7 @@ impl TrafficMonitor {
     /// Returns diagnostic information matching the `Request::TrafficInfo` JSON contract.
     pub fn info(&self) -> Value {
         let (npcap_available, npcap_path) = probe_npcap();
-        let active_method = self.active_method.map(|m| match m {
+        let active_method = self.active_method().map(|m| match m {
             TrafficMethod::Npcap => "npcap",
             TrafficMethod::RawSockets => "raw_sockets",
         });
@@ -1577,7 +1601,7 @@ impl TrafficMonitor {
             "npcap_available": npcap_available,
             "npcap_path": npcap_path,
             "rdp_detected_port": detect_rdp_port(),
-            "active_capture": !self.workers.is_empty() && self.capture_error.is_none(),
+            "active_capture": self.is_active(),
             "active_method": active_method,
             "interfaces": self.interfaces,
             "capture_error": self.capture_error,
@@ -2244,6 +2268,26 @@ mod raw_sock {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unavailable_npcap_tries_raw_once_and_preserves_diagnostics() {
+        use super::{TrafficMethod::*, start_capture};
+        let mut calls = Vec::new();
+        let (actual, _, reason) = start_capture(Npcap, |m| {
+            calls.push(m);
+            if m == Npcap { Err("driver absent".into()) } else { Ok(()) }
+        }).unwrap();
+        assert_eq!(calls, [Npcap, RawSockets]);
+        assert_eq!(actual, RawSockets);
+        assert_eq!(reason.as_deref(), Some("driver absent"));
+        assert_eq!(start_capture(Npcap, |_| Ok(1)), Ok((Npcap, 1, None)));
+        let failure = start_capture::<()>(Npcap, |_| Err("offline".into())).unwrap_err();
+        assert!(failure.contains("Npcap") && failure.contains("Raw Sockets"));
+        assert!(start_capture::<()>(RawSockets, |m| {
+            assert_eq!(m, RawSockets);
+            Err("offline".into())
+        }).is_err());
+    }
+
     use super::*;
 
     fn build_ipv4_tcp(

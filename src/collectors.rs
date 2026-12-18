@@ -240,6 +240,10 @@ impl Sources {
                             && !self.errors.contains_key(&p)
                             && self.config.firewall != crate::config::Mode::Cleanup
                     );
+                    if self.config.modules[&p].enabled && self.config.modules[&p].monitor_mode != MonitorMode::Logs {
+                        item["active_method"] = json!(self.traffic.active_method());
+                        item["capture_error"] = json!(self.traffic.capture_error());
+                    }
                     item["events_seen"] = json!(stats.events_seen);
                     item["blocks_triggered"] = json!(stats.blocks_triggered);
                     item["last_event_at"] = json!(stats.last_event_at);

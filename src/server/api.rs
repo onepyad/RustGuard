@@ -13,6 +13,7 @@ const INSTALL_SCRIPT_URL: &str =
 pub struct AppState {
     pub db: Mutex<ServerDb>,
     pub public_url: Option<String>,
+    countries: crate::country::Countries,
 }
 
 impl AppState {
@@ -22,6 +23,9 @@ impl AppState {
             .filter(|u| !u.is_empty());
         Self {
             db: Mutex::new(db),
+            countries: crate::country::Countries::load(&std::env::var_os("RUSTGUARD_GEO_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| "/usr/local/share/rustguard".into())),
             public_url: cleaned,
         }
     }
@@ -204,6 +208,7 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
 
         ("GET", ["profiles"]) => admin_list_profiles(state),
         ("POST", ["profiles"]) => admin_create_profile(state, req),
+        ("POST", ["profiles", id_str, "apply"]) => admin_apply_profile(state, req, id_str),
         ("PUT", ["profiles", id_str]) => admin_update_profile(state, req, id_str),
         ("DELETE", ["profiles", id_str]) => admin_delete_profile(state, id_str),
 
@@ -238,6 +243,7 @@ fn admin_list_agents(state: &AppState) -> HttpResponse {
 
 #[derive(Deserialize)]
 struct AgentUpsertReq {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     group_name: String,
@@ -345,13 +351,14 @@ fn admin_delete_agent(state: &AppState, id_str: &str) -> HttpResponse {
 fn admin_list_lists(state: &AppState) -> HttpResponse {
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     match db.list_global_lists(now_secs()) {
-        Ok((revision, items)) => HttpResponse::json(
-            200,
-            &json!({
-                "revision": revision,
-                "items": items,
-            }),
-        ),
+        Ok((revision, items)) => {
+            let countries: std::collections::BTreeMap<_, _> = items.iter()
+                .filter_map(|i| state.countries.lookup(&i.address).map(|cc| (&i.address, cc)))
+                .collect();
+            HttpResponse::json(200, &json!({
+                "revision": revision, "items": items, "countries": countries,
+            }))
+        }
         Err(e) => HttpResponse::error(500, format!("list error: {e}")),
     }
 }
@@ -445,6 +452,24 @@ fn admin_update_profile(state: &AppState, req: &HttpRequest, id_str: &str) -> Ht
     }
 }
 
+fn admin_apply_profile(state: &AppState, req: &HttpRequest, raw: &str) -> HttpResponse {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Apply { revision: u64, agent_id: Option<i64> }
+    let id = match parse_id(raw) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let Ok(body) = serde_json::from_slice::<Apply>(&req.body) else {
+        return HttpResponse::error(400, "Проверьте номер редакции и устройство.");
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.reapply_profile(id, body.revision, body.agent_id) {
+        Ok(count) => HttpResponse::json(200, &json!({"ok": true, "queued": count})),
+        Err(e) => HttpResponse::error(409, e.to_string()),
+    }
+}
+
 fn admin_delete_profile(state: &AppState, id_str: &str) -> HttpResponse {
     let id = match parse_id(id_str) {
         Ok(v) => v,
@@ -472,12 +497,18 @@ fn admin_events(state: &AppState, req: &HttpRequest) -> HttpResponse {
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     match db.query_events(&EventQuery {
+        ip: req.query_param("ip").map(str::to_string),
         limit,
         q,
         agent_id,
         protocol,
     }) {
-        Ok(events) => HttpResponse::json(200, &json!({ "events": events })),
+        Ok(events) => {
+            let countries: std::collections::BTreeMap<_, _> = events.iter()
+                .filter_map(|e| state.countries.lookup(&e.ip).map(|cc| (&e.ip, cc)))
+                .collect();
+            HttpResponse::json(200, &json!({ "events": events, "countries": countries }))
+        }
         Err(e) => HttpResponse::error(500, e.to_string()),
     }
 }

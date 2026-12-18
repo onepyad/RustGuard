@@ -23,6 +23,12 @@ RUN apt-get update \
 
 COPY --from=builder /src/target/release/rustguard-server /usr/local/bin/rustguard-server
 
+# Offline country ranges, sapics/ip-location-db user-country (PDDL 1.0).
+ADD --chmod=0644 --checksum=sha256:56cf20bdbd65eee7d5b473de6262e0122edd13fb9bcd0bae4313638887909cba https://raw.githubusercontent.com/sapics/ip-location-db/7be4d053f5d5c15e023404f472095d72b0f9c99e/user-country/user-country-ipv4.csv /usr/local/share/rustguard/user-country-ipv4.csv
+ADD --chmod=0644 --checksum=sha256:2102381e1203981014846b923e25bcec84044d995ec1e3dee7fb45d6bbcc21d8 https://raw.githubusercontent.com/sapics/ip-location-db/7be4d053f5d5c15e023404f472095d72b0f9c99e/user-country/user-country-ipv6.csv /usr/local/share/rustguard/user-country-ipv6.csv
+
+RUN chmod 0755 /usr/local/share/rustguard
+
 USER rustguard
 WORKDIR /var/lib/rustguard
 VOLUME ["/var/lib/rustguard"]

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod country;
 mod crypto;
 mod db;
 mod http;
@@ -24,6 +25,14 @@ struct Cli {
     /// Path to SQLite database file (env: RUSTGUARD_DB)
     #[arg(long)]
     db: Option<PathBuf>,
+
+    /// Queue the saved profile for all assigned devices and exit.
+    #[arg(long, requires = "revision")]
+    apply_profile: Option<i64>,
+
+    /// Refuse to queue a different profile revision from the one reviewed.
+    #[arg(long, requires = "apply_profile")]
+    revision: Option<u64>,
 
     /// Initial admin username (env: RUSTGUARD_ADMIN_USER)
     #[arg(long)]
@@ -67,6 +76,13 @@ fn main() -> Result<()> {
         .public_url
         .or_else(|| env_non_empty("RUSTGUARD_PUBLIC_URL"));
 
+    if let (Some(id), Some(revision)) = (cli.apply_profile, cli.revision) {
+        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        let db = db::ServerDb::open(&db_path)?;
+        let n = db.reapply_profile(id, revision, None)?;
+        println!("Profile {id}, revision {revision}, queued for {n} devices");
+        return Ok(());
+    }
     let db = db::ServerDb::open(&db_path)?;
     if let Some(generated_pw) = db.ensure_admin_user(&admin_user, admin_pass.as_deref())? {
         println!("============================================================");

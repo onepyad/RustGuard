@@ -28,6 +28,25 @@ pub struct PolicyProtocol {
     pub duration: u64,
     pub path: Option<String>,
     pub pattern: Option<String>,
+    #[serde(flatten)]
+    pub options: ProtocolOptions,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProtocolOptions {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paths: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ports: Option<Vec<u16>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exclusions: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub monitor_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_type: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,6 +58,7 @@ pub struct PolicyProfileView {
     pub retention_secs: u64,
     pub share_bans: bool,
     pub protocols: Vec<PolicyProtocol>,
+    pub protection: Option<guard_core::Protection>,
     pub revision: u64,
     pub updated_at: u64,
     pub agent_count: i64,
@@ -57,10 +77,13 @@ pub struct ProfileInput {
     #[serde(default = "enabled_by_default")]
     pub share_bans: bool,
     pub protocols: Vec<PolicyProtocol>,
+    pub protection: Option<guard_core::Protection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BanSyncStatus {
+    #[serde(default)]
+    pub pull_settings: Option<bool>,
     pub share_bans: bool,
     pub pull_lists: bool,
     pub local_applied: u64,
@@ -83,6 +106,8 @@ pub struct AgentView {
     pub protocols: serde_json::Value,
     pub ban_status: Option<BanSyncStatus>,
     pub published_bans: u64,
+    pub profile_revision: Option<u64>,
+    pub profile_confirmed: bool,
     pub last_seen_at: Option<u64>,
     pub online: bool,
     pub created_at: u64,
@@ -110,6 +135,7 @@ pub struct GlobalListItem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
+    pub username: Option<String>,
     pub id: i64,
     pub agent_id: i64,
     pub agent_name: String,
@@ -122,6 +148,7 @@ pub struct EventRow {
 
 #[derive(Debug, Default)]
 pub struct EventQuery {
+    pub ip: Option<String>,
     pub limit: usize,
     pub q: Option<String>,
     pub agent_id: Option<i64>,
@@ -160,6 +187,7 @@ pub struct SessionUser {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncEvent {
+    pub username: Option<String>,
     #[serde(default)]
     pub seq: Option<i64>,
     pub at: u64,
@@ -221,8 +249,6 @@ pub struct AgentSyncRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentListsPayload {
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub origins: BTreeMap<String, Vec<u64>>,
     pub allow: Vec<String>,
     pub deny: BTreeMap<String, Option<u64>>,
 }
@@ -233,6 +259,7 @@ pub struct AgentPolicyPayload {
     pub poll_secs: u64,
     pub retention_secs: u64,
     pub protocols: Vec<PolicyProtocol>,
+    pub protection: Option<guard_core::Protection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -245,6 +272,7 @@ pub struct AgentSyncResponse {
     pub lists_revision: u64,
     pub lists: Option<AgentListsPayload>,
     pub policy_revision: u64,
+    pub profile_revision: Option<u64>,
     pub policy: Option<AgentPolicyPayload>,
 }
 
@@ -328,6 +356,23 @@ impl ServerDb {
                 created_at INTEGER NOT NULL
             ) STRICT;
 
+            CREATE TABLE IF NOT EXISTS policy_delivery (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                agent_id INTEGER NOT NULL UNIQUE REFERENCES agents(id) ON DELETE CASCADE
+            ) STRICT;
+            CREATE TRIGGER IF NOT EXISTS deliver_reassignment
+            AFTER UPDATE OF profile_id ON agents WHEN OLD.profile_id IS NOT NEW.profile_id
+            BEGIN
+                DELETE FROM policy_delivery WHERE agent_id=NEW.id;
+                INSERT INTO policy_delivery(agent_id) SELECT NEW.id WHERE NEW.profile_id IS NOT NULL;
+            END;
+            CREATE TRIGGER IF NOT EXISTS deliver_saved_profile
+            AFTER UPDATE OF revision ON policy_profiles WHEN OLD.revision != NEW.revision
+            BEGIN
+                INSERT OR REPLACE INTO policy_delivery(agent_id)
+                  SELECT id FROM agents WHERE profile_id=NEW.id;
+            END;
+
             CREATE TABLE IF NOT EXISTS global_lists (
                 id INTEGER PRIMARY KEY,
                 allow INTEGER NOT NULL CHECK(allow IN (0,1)),
@@ -366,7 +411,19 @@ impl ServerDb {
             [],
         )?;
 
+        if !conn.prepare("SELECT * FROM policy_profiles")?.column_names().contains(&"protection_json") {
+            conn.execute("ALTER TABLE policy_profiles ADD COLUMN protection_json TEXT", [])?;
+        }
+        if !conn.prepare("SELECT * FROM events")?.column_names().contains(&"username") {
+            conn.execute("ALTER TABLE events ADD COLUMN username TEXT", [])?;
+        }
         let db = Self { conn };
+        // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
+        let tx = db.conn.unchecked_transaction()?;
+        if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('private_lists','1')", [])? > 0 {
+            db.bump_lists_revision()?;
+        }
+        tx.commit()?;
         db.seed_default_profile(now_secs())?;
         Ok(db)
     }
@@ -562,7 +619,8 @@ impl ServerDb {
                     a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
                     a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
-                       AND (g.expires IS NULL OR g.expires > ?1))
+                       AND (g.expires IS NULL OR g.expires > ?1)),
+                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision)
              FROM agents a
              LEFT JOIN policy_profiles p ON p.id = a.profile_id
              ORDER BY a.id ASC",
@@ -582,7 +640,8 @@ impl ServerDb {
                         a.group_name, a.profile_id, p.name, a.mode, a.desired_count,
                         a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
-                       AND (g.expires IS NULL OR g.expires > ?2))
+                       AND (g.expires IS NULL OR g.expires > ?2)),
+                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision)
                  FROM agents a
                  LEFT JOIN policy_profiles p ON p.id = a.profile_id
                  WHERE a.id = ?1",
@@ -600,7 +659,7 @@ impl ServerDb {
         profile_id: Option<i64>,
         now: u64,
     ) -> Result<(AgentView, String)> {
-        let clean_name = validate_agent_name(name)?;
+        let clean_name = if name.trim().is_empty() { String::new() } else { validate_agent_name(name)? };
         let clean_group = validate_group_name(group_name)?;
         if let Some(pid) = profile_id {
             ensure!(
@@ -705,11 +764,13 @@ impl ServerDb {
         let status_json = serde_json::to_string(&serde_json::json!({
             "protocols": protocols,
             "ban_status": req.ban_status,
+            "policy_revision": req.policy_revision,
         }))?;
 
         tx.execute(
             "UPDATE agents
-             SET hostname = ?1, os_version = ?2, agent_version = ?3,
+             SET name = CASE WHEN name='' THEN substr(?1,1,80) ELSE name END,
+                 hostname = ?1, os_version = ?2, agent_version = ?3,
                  mode = ?4, desired_count = ?5, uptime_secs = ?6,
                  status_json = ?7, last_seen_at = ?8
              WHERE id = ?9",
@@ -729,11 +790,11 @@ impl ServerDb {
         // Insert recent events (deduplicated per agent_seq when provided)
         if !req.recent_events.is_empty() {
             let mut stmt = tx.prepare(
-                "INSERT OR IGNORE INTO events(agent_id, agent_name, at, ip, protocol, decision, until_at, agent_seq)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT OR IGNORE INTO events(agent_id, agent_name, at, ip, protocol, decision, until_at, agent_seq, username)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             let display_name = if agent.name.is_empty() {
-                truncate(&req.agent_name, 80)
+                truncate(if hostname.is_empty() { &req.agent_name } else { &hostname }, 80)
             } else {
                 agent.name.clone()
             };
@@ -753,7 +814,8 @@ impl ServerDb {
                     proto,
                     decision,
                     until_at,
-                    ev.seq
+                    ev.seq,
+                    ev.username.as_deref().map(|name| truncate(name, 128))
                 ])?;
             }
             drop(stmt);
@@ -820,19 +882,30 @@ impl ServerDb {
             None
         };
 
+        let profile_revision = profile.as_ref().map(|p| p.revision);
         let (policy_revision, policy) = match profile {
             Some(p) => {
-                let payload = if req.policy_revision != p.revision {
+                // Ordinary profile revisions and unique per-agent deliveries use
+                // separate ranges. A lost response is resent until acknowledged.
+                let ticket: u64 = tx.query_row(
+                    "SELECT COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=?1),?2)",
+                    params![agent.id, p.revision],
+                    |r| r.get(0),
+                )?;
+                let supported = p.protection.is_none()
+                    || req.ban_status.as_ref().and_then(|b| b.pull_settings).is_some();
+                let payload = if req.policy_revision != ticket && supported {
                     Some(AgentPolicyPayload {
                         mode: p.mode,
                         poll_secs: p.poll_secs,
                         retention_secs: p.retention_secs,
                         protocols: p.protocols,
+                        protection: p.protection,
                     })
                 } else {
                     None
                 };
-                (p.revision, payload)
+                (if supported { ticket } else { req.policy_revision }, payload)
             }
             None => (0, None),
         };
@@ -848,6 +921,7 @@ impl ServerDb {
             lists_revision,
             lists,
             policy_revision,
+            profile_revision,
             policy,
         })
     }
@@ -978,7 +1052,7 @@ impl ServerDb {
         let mut stmt = self.conn.prepare(
             "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
                     p.share_bans, p.protocols_json, p.revision, p.updated_at,
-                    (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count
+                    (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count, p.protection_json
              FROM policy_profiles p
              ORDER BY p.id ASC",
         )?;
@@ -995,7 +1069,7 @@ impl ServerDb {
             .query_row(
                 "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
                         p.share_bans, p.protocols_json, p.revision, p.updated_at,
-                        (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count
+                        (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count, p.protection_json
                  FROM policy_profiles p
                  WHERE p.id = ?1",
                 [id],
@@ -1009,8 +1083,8 @@ impl ServerDb {
         let validated = validate_profile_input(input)?;
         let json = serde_json::to_string(&validated.protocols)?;
         self.conn.execute(
-            "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7)",
+            "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at, protection_json)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
             params![
                 validated.name,
                 validated.mode,
@@ -1018,7 +1092,8 @@ impl ServerDb {
                 validated.retention_secs as i64,
                 if validated.share_bans { 1i64 } else { 0i64 },
                 json,
-                now as i64
+                now as i64,
+                input.protection.as_ref().map(serde_json::to_string).transpose()?
             ],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -1037,7 +1112,7 @@ impl ServerDb {
         let changed = self.conn.execute(
             "UPDATE policy_profiles
              SET name = ?1, mode = ?2, poll_secs = ?3, retention_secs = ?4,
-                 share_bans = ?5, protocols_json = ?6, revision = revision + 1, updated_at = ?7
+                 share_bans = ?5, protocols_json = ?6, revision = revision + 1, updated_at = ?7, protection_json = ?9
              WHERE id = ?8",
             params![
                 validated.name,
@@ -1047,13 +1122,25 @@ impl ServerDb {
                 if validated.share_bans { 1i64 } else { 0i64 },
                 json,
                 now as i64,
-                id
+                id,
+                input.protection.as_ref().map(serde_json::to_string).transpose()?
             ],
         )?;
         if changed == 0 {
             return Ok(None);
         }
         self.get_profile(id)
+    }
+
+    pub fn reapply_profile(&self, id: i64, revision: u64, agent_id: Option<i64>) -> Result<usize> {
+        let n = self.conn.execute(
+            "INSERT OR REPLACE INTO policy_delivery(agent_id)
+             SELECT a.id FROM agents a JOIN policy_profiles p ON p.id=a.profile_id
+             WHERE p.id=?1 AND p.revision=?2 AND (?3 IS NULL OR a.id=?3)",
+            params![id, revision, agent_id],
+        )?;
+        ensure!(n > 0, "Профиль изменён или нет привязанных устройств. Обновите страницу.");
+        Ok(n)
     }
 
     pub fn delete_profile(&self, id: i64) -> Result<bool> {
@@ -1081,16 +1168,17 @@ impl ServerDb {
             .map(str::to_ascii_lowercase);
 
         let mut stmt = self.conn.prepare(
-            "SELECT id, agent_id, agent_name, at, ip, protocol, decision, until_at
+            "SELECT id, agent_id, agent_name, at, ip, protocol, decision, until_at, username
              FROM events
              WHERE (?1 IS NULL OR agent_id = ?1)
+               AND (?5 IS NULL OR ip = ?5)
                AND (?2 IS NULL OR LOWER(protocol) = ?2)
                AND (?3 IS NULL OR LOWER(ip) LIKE ?3 OR LOWER(agent_name) LIKE ?3 OR LOWER(protocol) LIKE ?3 OR LOWER(decision) LIKE ?3)
              ORDER BY at DESC, id DESC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![filter.agent_id, proto_filter, q_like, limit],
+            params![filter.agent_id, proto_filter, q_like, limit, filter.ip],
             map_event_row,
         )?;
         let mut out = Vec::new();
@@ -1187,6 +1275,8 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
     let mut status: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
     // Existing databases contain just the protocol array.
     let ban_status = serde_json::from_value(status["ban_status"].clone()).ok();
+    let ticket: Option<u64> = r.get(16)?;
+    let profile_confirmed = ticket.is_some() && ticket == status["policy_revision"].as_u64();
     let protocols = if status.is_array() {
         status
     } else {
@@ -1209,6 +1299,8 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         protocols,
         ban_status,
         published_bans: r.get(14)?,
+        profile_revision: r.get(15)?,
+        profile_confirmed,
         last_seen_at,
         online,
         created_at: r.get::<_, i64>(13)? as u64,
@@ -1229,11 +1321,16 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyProfileView>
         revision: r.get::<_, i64>(7)?.max(1) as u64,
         updated_at: r.get::<_, i64>(8)? as u64,
         agent_count: r.get(9)?,
+        protection: r.get::<_, Option<String>>(10)?
+            .map(|s| serde_json::from_str(&s))
+            .transpose()
+            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(e)))?,
     })
 }
 
 fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     Ok(EventRow {
+        username: r.get(8)?,
         id: r.get(0)?,
         agent_id: r.get(1)?,
         agent_name: r.get(2)?,
@@ -1248,7 +1345,7 @@ fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
 fn load_profile_in_tx(tx: &Connection, id: i64) -> Result<Option<PolicyProfileView>> {
     tx.query_row(
         "SELECT id, name, mode, poll_secs, retention_secs,
-                share_bans, protocols_json, revision, updated_at, 0
+                share_bans, protocols_json, revision, updated_at, 0, protection_json
          FROM policy_profiles WHERE id = ?1",
         [id],
         map_profile_row,
@@ -1297,7 +1394,8 @@ fn reconcile_shared_bans(
         page.is_none_or(|p| p.after.is_none_or(|a| ip > a) && p.through.is_none_or(|b| ip <= b))
     };
     let allowed = load_allow_networks_in_tx(tx, &agent.group_name)?;
-    let source = format!("shared:{}", truncate(&agent.name, 48));
+    let source = format!("shared:{}", truncate(
+        if agent.name.is_empty() { &req.hostname } else { &agent.name }, 48));
     let mut incoming = BTreeMap::new();
     let auto = req.shared_bans.iter().map(|b| {
         (
@@ -1365,14 +1463,13 @@ fn load_effective_lists_in_tx(
     own_scope: &str,
 ) -> Result<AgentListsPayload> {
     let mut stmt = tx.prepare(
-        "SELECT allow, address, expires, scope
+        "SELECT allow, address, expires
          FROM global_lists
          WHERE scope = 'global' OR scope = ?1 OR (scope GLOB '@agent:*' AND scope != ?2)
          ORDER BY allow DESC, address ASC",
     )?;
     let mut allow_set = BTreeSet::new();
     let mut deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    let mut origins: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     let mut rows = stmt.query([group_name, own_scope])?;
     while let Some(row) = rows.next()? {
         let is_allow = row.get::<_, i64>(0)? != 0;
@@ -1381,16 +1478,6 @@ fn load_effective_lists_in_tx(
         if is_allow {
             allow_set.insert(addr);
         } else {
-            // Report only numeric agent IDs. Do not send hostnames, tokens or
-            // administrator comments to peers. Zero denotes a server rule.
-            if !own_scope.is_empty() {
-                let scope: String = row.get(3)?;
-                let id = scope
-                    .strip_prefix("@agent:")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                origins.entry(addr.clone()).or_default().push(id);
-            }
             deny.entry(addr)
                 .and_modify(|existing| match (*existing, exp) {
                     (None, _) | (_, None) => *existing = None,
@@ -1399,13 +1486,7 @@ fn load_effective_lists_in_tx(
                 .or_insert(exp);
         }
     }
-    origins.retain(|_, ids| {
-        ids.sort_unstable();
-        ids.dedup();
-        ids.as_slice() != [0]
-    });
     Ok(AgentListsPayload {
-        origins,
         allow: allow_set.into_iter().collect(),
         deny,
     })
@@ -1478,6 +1559,9 @@ struct ValidatedProfile {
 }
 
 fn validate_profile_input(input: &ProfileInput) -> Result<ValidatedProfile> {
+    if let Some(protection) = &input.protection {
+        protection.validate().map_err(anyhow::Error::msg)?;
+    }
     let name = input.name.trim();
     ensure!(
         !name.is_empty() && name.len() <= 80,
@@ -1549,15 +1633,27 @@ fn validate_protocol(p: &PolicyProtocol) -> Result<()> {
     Rule::new(p.threshold, p.window, p.duration)
         .map_err(|e| anyhow!("{proto:?}: {e}"))?;
 
-    if let Some(ref path) = p.path {
-        ensure!(
-            !path.contains('\0') && path.len() <= 1024 && !path.starts_with(r"\\") && !path.starts_with("//"),
-            "{proto:?}: invalid log file path"
-        );
-    }
+    let opt = &p.options;
+    let paths = p.path.iter().chain(opt.paths.iter().flatten());
+    let path_count = paths.clone().count();
+    ensure!(path_count <= 32 && paths.into_iter().all(|path| guard_core::windows_local_path(path.trim())),
+        "{proto:?}: укажите до 32 локальных путей Windows");
+    ensure!(opt.ports.as_ref().is_none_or(|v| v.len() <= 16 && !v.contains(&0)),
+        "{proto:?}: укажите до 16 портов от 1 до 65535");
+    ensure!(opt.exclusions.as_ref().is_none_or(|v| v.len() <= 128 &&
+        v.iter().all(|s| s.trim().parse::<Network>().is_ok())),
+        "{proto:?}: проверьте исключения IP и CIDR (до 128 записей)");
+    ensure!(opt.server_type.as_ref().is_none_or(|v| v.len() <= 64 && !v.chars().any(char::is_control)),
+        "{proto:?}: неверный тип сервера");
+    let monitor = opt.monitor_mode.as_deref().unwrap_or("logs");
+    ensure!(matches!(monitor, "logs" | "traffic" | "both")
+        && (monitor == "logs" || matches!(p.index, 0..=5 | 8 | 11))
+        && !(proto == Protocol::Rdp && monitor == "traffic")
+        && opt.traffic_method.as_deref().is_none_or(|m| matches!(m, "npcap" | "raw_sockets")),
+        "{proto:?}: недоступный способ мониторинга");
     if let Some(ref pattern) = p.pattern {
         ensure!(
-            pattern.len() <= 1024 && p.path.is_some(),
+            pattern.len() <= 1024 && path_count > 0,
             "{proto:?}: pattern requires a log path and at most 1024 bytes"
         );
         let re = regex::RegexBuilder::new(pattern)
@@ -1569,12 +1665,12 @@ fn validate_protocol(p: &PolicyProtocol) -> Result<()> {
             "{proto:?}: regex must contain a named (?P<ip>...) capture group"
         );
     }
-    if p.enabled {
+    if p.enabled && monitor != "traffic" {
         use Protocol::*;
-        if p.path.is_none() && !matches!(proto, Rdp | MsSql | MySql | OpenSsh | MsVpn) {
+        if path_count == 0 && !matches!(proto, Rdp | MsSql | MySql | OpenSsh | MsVpn) {
             bail!("{proto:?}: log file path is required when enabled");
         }
-        if (proto == WebForms || (matches!(proto, Rdp | MsVpn) && p.path.is_some()))
+        if (proto == WebForms || (matches!(proto, Rdp | MsVpn) && path_count > 0))
             && p.pattern.is_none()
         {
             bail!("{proto:?}: regex with (?P<ip>...) is required");
@@ -1628,6 +1724,7 @@ pub fn default_protocols() -> Vec<PolicyProtocol> {
                 duration: 3600,
                 path,
                 pattern,
+                options: ProtocolOptions::default(),
             }
         })
         .collect()
@@ -1697,6 +1794,49 @@ mod tests {
     }
 
     #[test]
+    fn changing_profiles_and_reapplying_waits_for_each_agent_ack() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let first = &db.list_profiles()?[0];
+        let mut settings = ProfileInput {
+            name: "Second".into(), mode: "enforce".into(), poll_secs: 5,
+            retention_secs: 604800, share_bans: true, protection: None,
+            protocols: default_protocols(),
+        };
+        let second = db.create_profile(&settings, 10)?;
+        assert_eq!(first.revision, second.revision);
+        let (a, token) = db.create_agent("", "default", Some(first.id), 10)?;
+        let (b, _) = db.create_agent("B", "default", Some(second.id), 10)?;
+        let sync = |rev: u64| -> Result<AgentSyncResponse> {
+            let req = serde_json::from_value(serde_json::json!({
+                "hostname": "A", "mode": "enforce", "policy_revision": rev
+            }))?;
+            db.process_agent_sync(&db.find_agent_by_token(&token)?.unwrap(), &req, 11)
+        };
+        let old = sync(0)?.policy_revision;
+        assert_eq!(db.get_agent(a.id, 12)?.unwrap().name, "A");
+        db.update_agent(a.id, "A", "default", Some(second.id), 13)?;
+        let changed = sync(old)?;
+        assert_eq!(changed.policy.unwrap().poll_secs, 5);
+        assert_ne!(changed.policy_revision, old);
+        assert!(sync(changed.policy_revision)?.policy.is_none());
+        assert!(db.get_agent(a.id, 14)?.unwrap().profile_confirmed);
+        assert!(db.reapply_profile(first.id, first.revision, Some(a.id)).is_err());
+        assert!(db.reapply_profile(second.id, 99, None).is_err());
+        assert_eq!(db.reapply_profile(second.id, 1, Some(b.id))?, 1);
+        assert!(db.get_agent(a.id, 14)?.unwrap().profile_confirmed);
+        assert_eq!(db.reapply_profile(second.id, 1, None)?, 2);
+        assert!(!db.get_agent(a.id, 14)?.unwrap().profile_confirmed);
+        let forced = sync(changed.policy_revision)?;
+        assert!(forced.policy.is_some());
+        assert_eq!(sync(changed.policy_revision)?.policy_revision, forced.policy_revision);
+        assert!(sync(forced.policy_revision)?.policy.is_none());
+        settings.poll_secs = 6;
+        db.update_profile(second.id, &settings, 15)?;
+        assert_eq!(sync(forced.policy_revision)?.policy.unwrap().poll_secs, 6);
+        Ok(())
+    }
+
+    #[test]
     fn shared_bans_respect_allow_list_and_propagate() -> Result<()> {
         let db = ServerDb::open_in_memory()?;
         let now = 1_700_000_000;
@@ -1709,6 +1849,7 @@ mod tests {
                 poll_secs: 2,
                 retention_secs: 604800,
                 share_bans: true,
+                protection: None,
                 protocols: default_protocols(),
             },
             now,
@@ -1735,6 +1876,7 @@ mod tests {
             policy_revision: 0,
             protocols: serde_json::json!([]),
             recent_events: vec![AgentSyncEvent {
+                username: None,
                 seq: Some(1),
                 at: now,
                 ip: "198.51.100.99".into(),
@@ -1772,6 +1914,7 @@ mod tests {
                 poll_secs: 2,
                 retention_secs: 604800,
                 share_bans: false,
+                protection: None,
                 protocols: default_protocols(),
             },
             now,
@@ -1856,7 +1999,10 @@ mod tests {
         let got = db.process_agent_sync(&receiver, &empty, now)?;
         let lists = got.lists.unwrap();
         assert_eq!(lists.deny["198.51.100.2"], Some(now + 60));
-        assert_eq!(lists.origins["198.51.100.2"], [a.id as u64]);
+        let wire = serde_json::to_value(&lists)?;
+        assert_eq!(wire.as_object().unwrap().len(), 2);
+        assert!(wire.get("origins").is_none());
+        assert!(wire.get("deny").is_some() && wire.get("allow").is_some());
         let expired = db.process_agent_sync(&receiver, &empty, now + 60)?;
         assert!(expired.lists.unwrap().deny.is_empty());
         db.process_agent_sync(&sender, &initial, now + 61)?;
@@ -1948,6 +2094,7 @@ mod tests {
             poll_secs: 2,
             retention_secs: 604_800,
             share_bans: true,
+            protection: None,
             protocols: default_protocols(),
         };
         input.protocols[0].window = 3_600;
@@ -1984,6 +2131,7 @@ mod tests {
                     poll_secs: 2,
                     retention_secs: 604800,
                     share_bans: false,
+                    protection: None,
                     protocols: default_protocols(),
                 },
                 now,
@@ -2000,6 +2148,7 @@ mod tests {
                     poll_secs: 2,
                     retention_secs: 0,
                     share_bans: false,
+                    protection: None,
                     protocols: default_protocols(),
                 },
                 now,
@@ -2018,6 +2167,7 @@ mod tests {
                     poll_secs: 5,
                     retention_secs: 86400,
                     share_bans: true,
+                    protection: None,
                     protocols: default_protocols(),
                 },
                 now + 10,

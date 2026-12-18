@@ -35,6 +35,12 @@ install_binary() {
     systemctl stop rustguard-server
   fi
   install -m 0755 "${src}" "${BIN_DST}"
+  local geo_dir
+  geo_dir="$(dirname -- "${src}")/geo"
+  if [[ -f "${geo_dir}/user-country-ipv4.csv" && -f "${geo_dir}/user-country-ipv6.csv" ]]; then
+    install -d -m 0755 /usr/local/share/rustguard
+    install -m 0644 "${geo_dir}/user-country-ipv4.csv" "${geo_dir}/user-country-ipv6.csv" /usr/local/share/rustguard/
+  fi
 }
 
 if [[ -n "${LOCAL_BIN}" ]]; then

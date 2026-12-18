@@ -70,6 +70,48 @@ pub struct BlockingRules {
     pub subnet_threshold: u32,
 }
 
+/// Only protection settings, never command lines or webhook secrets, travel in policy responses.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Protection {
+    pub blocking_rules: BlockingRules,
+    pub geo_mode: String,
+    pub countries: Vec<String>,
+    pub online_lookup: bool,
+    pub geo_db_path: Option<String>,
+    pub actions_enabled: bool,
+    pub timeout_secs: u64,
+}
+
+impl Protection {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.blocking_rules.instant_ban_users.len() > 256
+            || self.blocking_rules.instant_ban_users.iter().any(|u| u.trim().is_empty() || u.len() > 256)
+        {
+            return Err("Проверьте список пользователей для мгновенной блокировки.");
+        }
+        if !matches!(self.geo_mode.as_str(), "off" | "block" | "allow")
+            || (self.geo_mode != "off" && self.countries.is_empty())
+            || self.countries.len() > 256
+            || self.countries.iter().any(|c| c.len() != 2 || !c.bytes().all(|b| b.is_ascii_uppercase()))
+        {
+            return Err("Проверьте режим GeoIP и двухбуквенные коды стран.");
+        }
+        if self.geo_db_path.as_deref().is_some_and(|p| !windows_local_path(p)) {
+            return Err("Для GeoIP укажите локальный путь Windows или оставьте поле пустым.");
+        }
+        if !(1..=60).contains(&self.timeout_secs) {
+            return Err("Таймаут действий должен быть от 1 до 60 секунд.");
+        }
+        Ok(())
+    }
+}
+
+pub fn windows_local_path(p: &str) -> bool {
+    p.len() <= 1024 && !p.chars().any(char::is_control)
+        && matches!(p.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
+}
+
 type Key = (IpAddr, Protocol);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

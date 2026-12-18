@@ -514,10 +514,6 @@ impl Control {
                     }
                 }
                 m.db.replace_central_lists(&allow, &deny)?;
-                self.central_state.origins = lists_obj
-                    .get("origins")
-                    .and_then(|v| serde_json::from_value(v.clone()).ok())
-                    .unwrap_or_default();
             }
             if let Some(rev) = resp.get("lists_revision").and_then(Value::as_u64) {
                 self.central_state.lists_revision = rev;
@@ -526,6 +522,11 @@ impl Control {
 
         if self.central.pull_settings {
             if let Some(policy_obj) = resp.get("policy").and_then(Value::as_object) {
+                let protection = policy_obj.get("protection").filter(|v| !v.is_null())
+                    .map(|v| serde_json::from_value::<guard_core::Protection>(v.clone())).transpose()?;
+                if let Some(ref p) = protection {
+                    p.validate().map_err(anyhow::Error::msg)?;
+                }
                 let next_poll = policy_obj
                     .get("poll_secs")
                     .and_then(Value::as_u64)
@@ -668,6 +669,28 @@ impl Control {
                     self.apply_general(m, next_poll, next_retention)?;
                 }
 
+                if let Some(p) = protection {
+                    let mut geo = self.geoip_cfg.clone();
+                    geo.mode = serde_json::from_value(json!(p.geo_mode))?;
+                    geo.countries = p.countries;
+                    geo.online_lookup = p.online_lookup;
+                    if let Some(path) = p.geo_db_path {
+                        geo.db_path = Some(path);
+                    }
+                    geo.validate().map_err(anyhow::Error::msg)?;
+                    let mut actions = self.actions_cfg.clone();
+                    actions.enabled = p.actions_enabled;
+                    actions.timeout_secs = p.timeout_secs;
+                    actions.validate().map_err(anyhow::Error::msg)?;
+                    m.db.set_advanced_settings(&p.blocking_rules, &geo, &actions)?;
+                    m.engine.set_blocking_rules(p.blocking_rules.clone());
+                    self.blocking_rules = p.blocking_rules;
+                    if self.geoip_cfg != geo {
+                        self.geoip = crate::geoip::GeoIpResolver::from_config(&geo);
+                        self.geoip_cfg = geo;
+                    }
+                    self.actions_cfg = actions;
+                }
                 if let Some(mode_str) = policy_obj.get("mode").and_then(Value::as_str) {
                     let next_mode =
                         crate::config::parse_mode(mode_str).map_err(anyhow::Error::msg)?;
@@ -678,6 +701,7 @@ impl Control {
             }
             if let Some(rev) = resp.get("policy_revision").and_then(Value::as_u64) {
                 self.central_state.policy_revision = rev;
+                self.central_state.profile_revision = resp["profile_revision"].as_u64();
             }
         }
 
@@ -796,6 +820,7 @@ impl Control {
             "recent_events": recent_events,
             "shared_bans": shared_bans,
             "ban_status": {
+                "pull_settings": self.central.pull_settings,
                 "share_bans": self.central.share_bans,
                 "pull_lists": self.central.pull_lists,
                 "local_applied": local_applied,
@@ -825,11 +850,24 @@ impl Control {
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("central worker failed"))??;
+        let previous = (self.central_state.policy_revision, self.central_state.profile_revision);
         self.apply_central_response(m, &response, sync.max_seq)?;
-        self.update(m, now, true)?;
+        if let Err(e) = self.update(m, now, true) {
+            (self.central_state.policy_revision, self.central_state.profile_revision) = previous;
+            return Err(e);
+        }
         self.central_state.last_sync_at = Some(now);
         self.central_state.last_error = None;
-        m.db.set_central_sync_state(&self.central_state)?;
+        if let Err(e) = m.db.set_central_sync_state(&self.central_state) {
+            (self.central_state.policy_revision, self.central_state.profile_revision) = previous;
+            return Err(e.into());
+        }
+        if self.central.pull_settings && response["policy"].is_object()
+            && previous.0 != self.central_state.policy_revision
+        {
+            // Confirm the applied delivery on the next service tick.
+            self.last_sync_attempt = None;
+        }
         if self.mode == Mode::Enforce {
             self.ban_cursor = sync.next_ban;
             if self.ban_cursor.is_some() {
@@ -1105,7 +1143,7 @@ impl Control {
                 "last_sync_at": self.central_state.last_sync_at,
                 "last_error": self.central_state.last_error,
                 "lists_revision": self.central_state.lists_revision,
-                "policy_revision": self.central_state.policy_revision,
+                "policy_revision": self.central_state.profile_revision.unwrap_or(self.central_state.policy_revision),
                 "central_allow_count": self.central_allow_count,
                 "central_deny_count": self.central_deny_count,
             },
@@ -1148,7 +1186,6 @@ impl Control {
                     "until": until,
                     "protocol": protocol,
                     "cloud": cloud,
-                    "origins": self.central_state.origins.get(ip).filter(|_| cloud),
                     "applied": self.mode == Mode::Enforce && self.reconciler.is_applied(ip),
                 })
             })
@@ -1572,13 +1609,13 @@ impl Control {
                 if identity_changed {
                     // A snapshot from the previous tenant must not be used by the new one.
                     m.db.replace_central_lists(&[], &BTreeMap::new())?;
-                    self.central_state.origins.clear();
                     self.server_sharing = None;
                     self.published_bans = None;
                     self.central_state.last_error = None;
                     self.central_state.last_sync_at = None;
                     self.central_state.lists_revision = 0;
                     self.central_state.policy_revision = 0;
+                    self.central_state.profile_revision = None;
                     m.db.set_central_sync_state(&self.central_state)?;
                 }
                 self.last_sync_attempt = None;
@@ -2427,7 +2464,7 @@ mod tests {
         assert_eq!(entries[0]["source"], "deny");
         assert_eq!(entries[1]["source"], "auto");
         assert_eq!(entries[2]["source"], "central_deny");
-        assert_eq!(entries[2]["origins"], json!([2, 3]));
+        assert!(entries[2].get("origins").is_none());
 
         let (automatic, manual, end) =
             c.shared_ban_page(m.engine.ban_details(), &m.db.lists(104)?.deny, 104);
@@ -2551,6 +2588,11 @@ mod tests {
                     "mode": "observe",
                     "poll_secs": 4,
                     "retention_secs": 31_536_000,
+                    "protection": {
+                        "blocking_rules": { "subnet_threshold": 11, "instant_ban_users": ["test-admin"] },
+                        "geo_mode": "off", "countries": ["DE"], "online_lookup": false,
+                        "actions_enabled": false, "timeout_secs": 20
+                    },
                     "protocols": [
                         {
                             "index": 0,
@@ -2558,6 +2600,9 @@ mod tests {
                             "threshold": 5,
                             "window": 3_600,
                             "duration": 31_536_000,
+                            "monitor_mode": "logs",
+                            "ports": [3389, 3390],
+                            "exclusions": ["192.0.2.0/24"],
                             "path": null,
                             "pattern": null
                         }
@@ -2673,6 +2718,11 @@ mod tests {
         assert_eq!(st_after["protocols"][0]["threshold"], 5);
         assert_eq!(st_after["protocols"][0]["window"], 3_600);
         assert_eq!(st_after["protocols"][0]["duration"], 31_536_000);
+        assert_eq!(st_after["protocols"][0]["ports"], json!([3389,3390]));
+        assert_eq!(st_after["protocols"][0]["exclusions"], json!(["192.0.2.0/24"]));
+        assert_eq!(c.blocking_rules.subnet_threshold, 11);
+        assert_eq!(c.geoip_cfg.countries, ["DE"]);
+        assert_eq!(c.actions_cfg.timeout_secs, 20);
         assert_eq!(st_after["central"]["lists_revision"], 5);
         assert_eq!(st_after["central"]["policy_revision"], 3);
         assert_eq!(st_after["central"]["central_allow_count"], 1);
