@@ -18,6 +18,7 @@ use windows_sys::{
     core::w,
 };
 
+const ID_PASTE: i32 = 312;
 const ID_ENABLED: i32 = 300;
 const ID_URL: i32 = 301;
 const ID_TOKEN: i32 = 302;
@@ -48,6 +49,52 @@ fn read_dlg_text(h: HWND, id: i32) -> String {
         let mut buf = vec![0u16; len + 1];
         let n = GetWindowTextW(edit, buf.as_mut_ptr(), buf.len() as i32);
         String::from_utf16_lossy(&buf[..n.max(0) as usize])
+    }
+}
+
+/// Only read the clipboard after an explicit button press. The connection
+/// string is data, never a command. Saving still requires user confirmation.
+fn connection_from_text(text: &str) -> Option<(String, String)> {
+    let payload: Value = serde_json::from_str(text.trim().strip_prefix("RustGuard:")?).ok()?;
+    let token = payload["token"].as_str()?;
+    let url = validate_url(payload["url"].as_str()?).ok()?;
+    if token.len() != 64 || !token.bytes().all(|c| c.is_ascii_hexdigit())
+        || url.len() > 2048 || url.contains(['@', '?', '#', '\\'])
+        || url.chars().any(|c| c.is_control())
+    {
+        return None;
+    }
+    Some((url, token.to_owned()))
+}
+
+fn paste_connection(h: HWND) -> Option<(String, String)> {
+    use windows_sys::Win32::System::{
+        DataExchange::{OpenClipboard, CloseClipboard, GetClipboardData},
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    // SAFETY: bound the CF_UNICODETEXT read by the size of the locked global
+    // memory block and release both handles before returning to the dialog.
+    unsafe {
+        if OpenClipboard(h) == 0 { return None; }
+        let block = GetClipboardData(13);
+        let mut result = None;
+        if !block.is_null() {
+            let count = GlobalSize(block) / 2;
+            if (1..=8192).contains(&count) {
+                let ptr = GlobalLock(block).cast::<u16>();
+                if !ptr.is_null() {
+                    let buf = std::slice::from_raw_parts(ptr, count);
+                    if let Some(n) = buf.iter().position(|&c| c == 0)
+                        && let Ok(text) = String::from_utf16(&buf[..n])
+                    {
+                        result = connection_from_text(&text);
+                    }
+                    GlobalUnlock(block);
+                }
+            }
+        }
+        CloseClipboard();
+        result
     }
 }
 
@@ -129,7 +176,7 @@ pub(crate) fn format_central_status(central: &Value, local_time: bool) -> String
     let enabled = central["enabled"].as_bool().unwrap_or(false);
     let last_sync = match central["last_sync_at"].as_i64() {
         Some(ts) => {
-            let tz = if local_time { "местн." } else { "UTC" };
+            let tz = if local_time { "местное время" } else { "UTC" };
             format!("{} ({tz})", table::format_timestamp(ts, local_time))
         }
         None => "не выполнялась".into(),
@@ -243,15 +290,19 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_ENABLED,
             w!("BUTTON"),
-            "Включить синхронизацию с центральным сервером",
+            "Включить синхронизацию с сервером",
             18,
             14,
-            544,
+            338,
             22,
             0,
             BS_AUTOCHECKBOX as u32 | WS_TABSTOP,
         );
         SendDlgItemMessageW(h, ID_ENABLED, BM_SETCHECK, usize::from(enabled), 0);
+        control(
+            ID_PASTE, w!("BUTTON"), "Вставить подключение",
+            366, 9, 196, 30, 0, WS_TABSTOP,
+        );
 
         control(
             0,
@@ -397,7 +448,7 @@ fn init(h: HWND, c: &Context<'_>) {
             (
                 ID_PULL_LISTS,
                 264,
-                "Получать облачные блокировки и белый список",
+                "Получать базу ИП и белый список",
                 pull_lists,
             ),
             (
@@ -512,6 +563,18 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
             IDCANCEL => {
                 EndDialog(h, 0);
             }
+            ID_PASTE => {
+                let Some((url, token)) = paste_connection(h) else {
+                    MessageBoxW(h, w!("В админке выберите «Уже установлен» и нажмите «Скопировать подключение»."),
+                        w!("Нет данных подключения"), MB_OK | MB_ICONINFORMATION);
+                    return 1;
+                };
+                SetDlgItemTextW(h, ID_URL, wide(&url).as_ptr());
+                SetDlgItemTextW(h, ID_TOKEN, wide(&token).as_ptr());
+                SendDlgItemMessageW(h, ID_ENABLED, BM_SETCHECK, 1, 0);
+                SetDlgItemTextW(h, ID_STATUS, w!("Адрес и токен заполнены. Проверьте адрес сервера и нажмите «Сохранить»."));
+                EnableWindow(GetDlgItem(h, ID_SYNC_NOW), 0);
+            }
             ID_SYNC_NOW => {
                 if !c.central["enabled"].as_bool().unwrap_or(false) {
                     MessageBoxW(
@@ -617,6 +680,20 @@ pub fn show(parent: HWND, snap: Option<&Snapshot>, local_time: bool) -> Option<C
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_clipboard_accepts_only_the_expected_credential_format() {
+        let token = "ab".repeat(32);
+        let valid = format!("RustGuard:{}", serde_json::json!({
+            "url":"https://guard.example:8443", "token":token
+        }));
+        assert_eq!(connection_from_text(&valid), Some(("https://guard.example:8443".into(), token.clone())));
+        assert!(connection_from_text(&valid.replace(&token, "short")).is_none());
+        assert!(connection_from_text(&valid.replace("https://", "file://")).is_none());
+        assert!(connection_from_text(&valid.replace("guard.example", "login@other")).is_none());
+        assert!(connection_from_text("unrelated clipboard data").is_none());
+    }
+
     use serde_json::json;
 
     fn base_form() -> Form {

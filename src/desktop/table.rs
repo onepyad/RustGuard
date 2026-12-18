@@ -29,7 +29,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("IP-адрес", 165),
             ("Страна", 82),
             ("Источник", 175),
-            ("До (UTC)", 172),
+            ("Дата истечения (UTC)", 188),
             ("Протокол", 98),
             ("Правило Firewall", 128),
         ],
@@ -37,31 +37,31 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("IP-адрес", 165),
             ("Страна", 82),
             ("Источник", 175),
-            ("До (местн.)", 172),
+            ("Дата истечения", 188),
             ("Протокол", 98),
             ("Правило Firewall", 128),
         ],
         (Tab::Cloud, false) => &[
             ("IP-адрес", 196),
             ("Страна", 92),
-            ("До (UTC)", 180),
+            ("Дата истечения (UTC)", 188),
             ("Правило Firewall", 136),
         ],
         (Tab::Cloud, true) => &[
             ("IP-адрес", 196),
             ("Страна", 92),
-            ("До (местн.)", 180),
+            ("Дата истечения", 188),
             ("Правило Firewall", 136),
         ],
         (Tab::Allow, _) => &[("IP-адрес или сеть", 270), ("Источник", 220)],
         (Tab::Deny, false) => &[
             ("IP-адрес", 225),
-            ("До (UTC)", 175),
+            ("Дата истечения (UTC)", 188),
             ("Источник", 170),
         ],
         (Tab::Deny, true) => &[
             ("IP-адрес", 225),
-            ("До (местн.)", 175),
+            ("Дата истечения", 188),
             ("Источник", 170),
         ],
         (Tab::History, false) => &[
@@ -72,7 +72,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Дата (UTC)", 150),
             ("Протокол", 78),
             ("Решение", 130),
-            ("До (UTC)", 150),
+            ("Дата истечения (UTC)", 188),
         ],
         (Tab::History, true) => &[
             ("№", 64),
@@ -82,7 +82,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
             ("Дата (местн.)", 150),
             ("Протокол", 78),
             ("Решение", 130),
-            ("До (местн.)", 150),
+            ("Дата истечения", 188),
         ],
         (Tab::ServiceLog, false) => &[("Время (UTC)", 155), ("Событие службы / Отладка", 580)],
         (Tab::ServiceLog, true) => &[("Время (местн.)", 155), ("Событие службы / Отладка", 580)],
@@ -280,7 +280,7 @@ fn parse_service_log_line(line: &str, local: bool) -> (String, String) {
 
 #[cfg(test)]
 fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
-    rows_with_tz(tab, s, filter, false)
+    rows_with_tz(tab, s, filter, false, None)
 }
 
 fn country_cell(country: Option<&str>) -> String {
@@ -317,19 +317,55 @@ pub fn block_counts(s: &Snapshot) -> (usize, usize) {
     }
 }
 
-fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<String>> {
+fn expiry_column(tab: Tab) -> Option<usize> {
+    match tab {
+        Tab::Blocked => Some(3),
+        Tab::Cloud => Some(2),
+        _ => None,
+    }
+}
+
+// Compare the original instants before converting them to local wall time.
+// Rows without a deadline stay below dated rows in either direction.
+fn expiry_key(value: Option<&Value>, ascending: bool) -> (u8, u64) {
+    match value {
+        Some(Value::Null) => (1, 0),
+        Some(v) => v.as_u64().map_or((2, 0), |ts| {
+            (0, if ascending { ts } else { u64::MAX - ts })
+        }),
+        None => (2, 0),
+    }
+}
+
+fn rows_with_tz(
+    tab: Tab, s: &Snapshot, filter: &str, local: bool, by_expiry: Option<bool>,
+) -> Vec<Vec<String>> {
     let mut out = vec![];
     let deny = &s.lists["deny"];
     match tab {
         Tab::Blocked | Tab::Cloud => {
             let cloud = tab == Tab::Cloud;
             if let Some(details) = s.blocked["details"].as_array() {
-                for item in details {
-                    let ip = item["ip"].as_str().unwrap_or("—").to_owned();
+                let mut entries: Vec<_> = details.iter().filter_map(|item| {
                     let remote = item["source"] == "central_deny";
                     if (cloud && !remote && item["cloud"] != true) || (!cloud && remote) {
-                        continue;
+                        return None;
                     }
+                    let ip = item["ip"].as_str().unwrap_or("—");
+                    let deadline = if cloud {
+                        s.lists["central_deny"].get(ip).or_else(|| item.get("until"))
+                    } else if item["source"] == "deny" || !item["until"].is_null() {
+                        item.get("until")
+                    } else {
+                        None
+                    };
+                    Some((item, ip, deadline))
+                }).collect();
+                if let Some(asc) = by_expiry {
+                    entries.sort_by_key(|(_, _, deadline)| expiry_key(*deadline, asc));
+                }
+                for (item, ip, deadline) in entries {
+                    let ip = ip.to_owned();
                     let state = match (s.status["mode"].as_str(), item["applied"].as_bool()) {
                         (Some("observe"), _) => "Наблюдение",
                         (Some("cleanup"), _) => "Очистка",
@@ -338,12 +374,12 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                         _ => "—",
                     };
                     let country = country_cell(item["country"].as_str());
+                    let until = deadline.map_or_else(|| "—".into(), |v| expiry(v, local));
                     if cloud {
-                        let until = s.lists["central_deny"].get(&ip).unwrap_or(&item["until"]);
                         out.push(vec![
                             ip,
                             country,
-                            expiry(until, local),
+                            until,
                             state.into(),
                         ]);
                         continue;
@@ -359,13 +395,6 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                         Some("auto") | None => "Автоматически".to_owned(),
                         Some(other) => other.to_owned(),
                     };
-                    let until = if matches!(src_kind, Some("deny" | "central_deny")) {
-                        expiry(&item["until"], local)
-                    } else if item["until"].is_null() {
-                        "—".to_owned()
-                    } else {
-                        date(&item["until"], local)
-                    };
                     out.push(vec![
                         ip,
                         country,
@@ -377,12 +406,17 @@ fn rows_with_tz(tab: Tab, s: &Snapshot, filter: &str, local: bool) -> Vec<Vec<St
                 }
             } else {
                 let central_deny = &s.lists["central_deny"];
-                for ip in s.blocked["desired"]
+                let mut ips: Vec<_> = s.blocked["desired"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .filter_map(Value::as_str)
-                {
+                    .collect();
+                if let Some(asc) = by_expiry {
+                    let list = if cloud { central_deny } else { deny };
+                    ips.sort_by_key(|ip| expiry_key(list.get(*ip), asc));
+                }
+                for ip in ips {
                     let (source, until) = if cloud {
                         let Some(t) = central_deny.get(ip) else {
                             continue;
@@ -676,13 +710,16 @@ impl Table {
     pub fn update(&mut self, tab: Tab, snapshot: Option<&Snapshot>, filter: &str) {
         let changed = self.tab != Some(tab);
         if changed {
-            self.sort_col = None;
+            self.sort_col = expiry_column(tab);
             self.sort_asc = true;
         }
+        let by_expiry = expiry_column(tab)
+            .filter(|col| Some(*col) == self.sort_col)
+            .map(|_| self.sort_asc);
         let mut next = snapshot
-            .map(|s| rows_with_tz(tab, s, filter, self.use_local_time))
+            .map(|s| rows_with_tz(tab, s, filter, self.use_local_time, by_expiry))
             .unwrap_or_default();
-        if let Some(col) = self.sort_col {
+        if let Some(col) = self.sort_col && by_expiry.is_none() {
             sort_rows(tab, &mut next, col, self.sort_asc);
         }
         if !changed && !self.headers_dirty && self.rows == next {
@@ -990,8 +1027,8 @@ mod tests {
         let local = format_timestamp(1_700_000_000, true);
         assert!(parse_display_date(&local).is_some(), "local={local}");
         assert_eq!(columns(Tab::Blocked, false)[1].0, "Страна");
-        assert_eq!(columns(Tab::Blocked, false)[3].0, "До (UTC)");
-        assert_eq!(columns(Tab::Blocked, true)[3].0, "До (местн.)");
+        assert_eq!(columns(Tab::Blocked, false)[3].0, "Дата истечения (UTC)");
+        assert_eq!(columns(Tab::Blocked, true)[3].0, "Дата истечения");
         assert_eq!(columns(Tab::History, false)[0].0, "№");
         assert_eq!(columns(Tab::History, true)[0].0, "№");
         assert_eq!(columns(Tab::History, false)[1].0, "IP-адрес");
@@ -999,10 +1036,88 @@ mod tests {
         assert_eq!(columns(Tab::History, false)[3].0, "Пользователь");
         assert_eq!(columns(Tab::History, false)[4].0, "Дата (UTC)");
         assert_eq!(columns(Tab::History, true)[4].0, "Дата (местн.)");
-        assert_eq!(columns(Tab::History, false)[7].0, "До (UTC)");
-        assert_eq!(columns(Tab::History, true)[7].0, "До (местн.)");
+        assert_eq!(columns(Tab::History, false)[7].0, "Дата истечения (UTC)");
+        assert_eq!(columns(Tab::History, true)[7].0, "Дата истечения");
         assert_eq!(columns(Tab::ServiceLog, false)[0].0, "Время (UTC)");
         assert_eq!(columns(Tab::ServiceLog, true)[0].0, "Время (местн.)");
+    }
+
+    #[test]
+    fn native_list_applies_expiry_sort_on_entry_and_respects_header_clicks() {
+        let snapshot = Snapshot {
+            status: json!({"mode":"enforce"}),
+            blocked: json!({"details":[
+                {"ip":"192.0.2.1","source":"deny","cloud":true,"until":null},
+                {"ip":"192.0.2.2","source":"auto","cloud":true,"until":7200},
+                {"ip":"192.0.2.3","source":"auto","cloud":true,"until":3600}
+            ]}),
+            lists: json!({"central_deny":{
+                "192.0.2.1":3600,"192.0.2.2":7200,"192.0.2.3":null
+            }}),
+            history: json!([]), service_log: json!([]),
+        };
+        // SAFETY: the hidden parent and child are owned by this test thread.
+        unsafe {
+            let parent = CreateWindowExW(
+                0, windows_sys::w!("STATIC"), null(), WS_POPUP, 0, 0, 900, 400,
+                null_mut(), null_mut(), null_mut(), null(),
+            );
+            assert!(!parent.is_null());
+            let mut table = Table::new(parent, 1.0);
+            assert!(!table.hwnd().is_null());
+            table.set_local_time(true);
+            table.update(Tab::Blocked, Some(&snapshot), "");
+            assert_eq!(table.rows[0][0], "192.0.2.3");
+            assert!(table.export_csv().lines().next().unwrap().contains("Дата истечения"));
+            table.toggle_sort(3);
+            table.update(Tab::Blocked, Some(&snapshot), "");
+            assert_eq!(table.rows[0][0], "192.0.2.2");
+            assert_eq!(table.rows[2][3], "Бессрочно");
+            table.toggle_sort(0);
+            table.update(Tab::Blocked, Some(&snapshot), "");
+            assert_eq!(table.rows[0][0], "192.0.2.1");
+            table.update(Tab::Cloud, Some(&snapshot), "");
+            assert_eq!(table.sort_col, Some(2));
+            assert_eq!(table.rows[0][0], "192.0.2.1");
+            assert_eq!(table.rows[2][2], "Бессрочно");
+            let mut text = [0u16; 64];
+            let mut column = LVCOLUMNW {
+                mask: LVCF_TEXT, pszText: text.as_mut_ptr(),
+                cchTextMax: text.len() as i32, ..Default::default()
+            };
+            assert_ne!(SendMessageW(table.hwnd(), LVM_GETCOLUMNW, 2, &mut column as *mut _ as isize), 0);
+            assert_eq!(String::from_utf16_lossy(&text).trim_end_matches('\0'), "Дата истечения ▲");
+            table.update(Tab::Blocked, Some(&snapshot), "");
+            assert_eq!(table.rows[0][0], "192.0.2.3");
+            assert_ne!(DestroyWindow(parent), 0);
+        }
+    }
+
+    #[test]
+    fn block_tabs_sort_by_their_own_deadlines_across_years_and_time_zones() {
+        let s = Snapshot {
+            status: json!({"mode":"enforce"}),
+            blocked: json!({"details":[
+                {"ip":"192.0.2.1","source":"deny","cloud":true,"until":null},
+                {"ip":"192.0.2.2","source":"auto","cloud":true,"until":1735689600},
+                {"ip":"192.0.2.3","source":"auto","cloud":true,"until":1735689599},
+                {"ip":"192.0.2.4","source":"auto","until":null}
+            ]}),
+            lists: json!({"central_deny":{
+                "192.0.2.1":1735689600,"192.0.2.2":1735689599,"192.0.2.3":null
+            }}),
+            history: json!([]), service_log: json!([]),
+        };
+        assert_eq!(expiry_column(Tab::Blocked), Some(3));
+        assert_eq!(expiry_column(Tab::Cloud), Some(2));
+        assert_eq!(expiry_column(Tab::History), None);
+        for local in [true, false] {
+            let ids = |tab, asc| rows_with_tz(tab, &s, "", local, Some(asc))
+                .iter().map(|r| r[0].clone()).collect::<Vec<_>>();
+            assert_eq!(ids(Tab::Blocked, true), ["192.0.2.3", "192.0.2.2", "192.0.2.1", "192.0.2.4"]);
+            assert_eq!(ids(Tab::Cloud, true), ["192.0.2.2", "192.0.2.1", "192.0.2.3"]);
+            assert_eq!(ids(Tab::Cloud, false), ["192.0.2.1", "192.0.2.2", "192.0.2.3"]);
+        }
     }
 
     #[test]
@@ -1108,7 +1223,7 @@ mod tests {
         assert_eq!(filtered[0][1], "[DEBUG] rdp capture started");
 
         // Local time conversion yields valid display date
-        let local_rows = rows_with_tz(Tab::ServiceLog, &s, "", true);
+        let local_rows = rows_with_tz(Tab::ServiceLog, &s, "", true, None);
         assert!(parse_display_date(&local_rows[0][0]).is_some());
         assert_eq!(local_rows[1][0], "—");
 

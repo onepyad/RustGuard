@@ -707,7 +707,11 @@ impl ServerDb {
         profile_id: Option<i64>,
         now: u64,
     ) -> Result<Option<AgentView>> {
-        let clean_name = validate_agent_name(name)?;
+        let clean_name = if name.trim().is_empty() {
+            String::new()
+        } else {
+            validate_agent_name(name)?
+        };
         let clean_group = validate_group_name(group_name)?;
         if let Some(pid) = profile_id {
             ensure!(
@@ -716,7 +720,8 @@ impl ServerDb {
             );
         }
         let changed = self.conn.execute(
-            "UPDATE agents SET name = ?1, group_name = ?2, profile_id = ?3 WHERE id = ?4",
+            "UPDATE agents SET name = CASE WHEN ?1='' THEN substr(hostname,1,80) ELSE ?1 END,
+             group_name = ?2, profile_id = ?3 WHERE id = ?4",
             params![clean_name, clean_group, profile_id, id],
         )?;
         if changed == 0 {
@@ -1591,7 +1596,7 @@ pub fn validate_scope(scope: &str) -> Result<String> {
 
 fn validate_agent_name(name: &str) -> Result<String> {
     let s = name.trim();
-    ensure!(!s.is_empty() && s.len() <= 80, "agent name must be 1..=80 chars");
+    ensure!(!s.is_empty() && s.chars().count() <= 80, "Имя сервера должно содержать от 1 до 80 символов");
     Ok(s.to_string())
 }
 

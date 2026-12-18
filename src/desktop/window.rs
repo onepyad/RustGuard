@@ -62,7 +62,7 @@ const VIEWS: [Tab; 6] = [
 ];
 const MAIN_TABS: [(i32, &str, i32); 4] = [
     (10, "Мои IP", 128),
-    (15, "Облачные IP", 166),
+    (15, "База ИП", 166),
     (13, "Журнал", 148),
     (14, "Лог службы", 124),
 ];
@@ -1159,7 +1159,7 @@ impl App {
         if let Some(s) = &self.snap {
             let (own, cloud) = super::table::block_counts(s);
             put(self.child(10), &format!("Мои IP ({own})"));
-            put(self.child(15), &format!("Облачные IP ({cloud})"));
+            put(self.child(15), &format!("База ИП ({cloud})"));
             if let Some(total) = s.status["history_total"].as_u64() {
                 put(self.child(13), &format!("Журнал ({total})"));
             } else {
@@ -1167,7 +1167,7 @@ impl App {
             }
         } else {
             put(self.child(10), "Мои IP");
-            put(self.child(15), "Облачные IP");
+            put(self.child(15), "База ИП");
             put(self.child(13), "Журнал");
         }
         put(
@@ -1304,8 +1304,8 @@ impl App {
             _ => "Работает",
         };
         let section = match self.tab {
-            Tab::Cloud if mode == Some("enforce") => "Блокировки (облачные IP)",
-            Tab::Cloud => "Облачные IP по правилам",
+            Tab::Cloud if mode == Some("enforce") => "База ИП",
+            Tab::Cloud => "База ИП · по правилам",
             Tab::Blocked if mode == Some("enforce") => "Блокировки (мои IP)",
             Tab::Blocked => "IP-адреса по правилам",
             Tab::Allow => "Белый список",
@@ -1955,7 +1955,7 @@ impl App {
                     MessageBoxW(
                         self.hwnd,
                         w!(
-                            "Снять местные блокировки и очистить местный чёрный список?\n\nОблачные блокировки сохранятся."
+                            "Снять местные блокировки и очистить местный чёрный список?\n\nБлокировки из базы ИП сохранятся."
                         ),
                         w!("Снять мои блокировки"),
                         MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
@@ -2522,7 +2522,7 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                     } else if central["last_sync_at"].is_null() {
                                         "Ожидание первой синхронизации"
                                     } else {
-                                        "Нет облачных IP для блокировки"
+                                        "В базе ИП нет адресов для блокировки"
                                     }
                                 }
                                 Tab::Allow => "Введите доверенный IP-адрес или сеть в поле ниже",

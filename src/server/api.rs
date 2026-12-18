@@ -204,7 +204,8 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
         ("GET", ["agents"]) => admin_list_agents(state),
         ("POST", ["agents"]) => admin_create_agent(state, req),
         ("PUT", ["agents", id_str]) => admin_update_agent(state, req, id_str),
-        ("POST", ["agents", id_str, "rotate-token"]) => admin_rotate_token(state, req, id_str),
+        ("POST", ["agents", id_str, "rotate-token"]) => admin_rotate_token(state, req, id_str, false),
+        ("POST", ["agents", id_str, "reissue"]) => admin_rotate_token(state, req, id_str, true),
         ("DELETE", ["agents", id_str]) => admin_delete_agent(state, id_str),
 
         ("GET", ["lists"]) => admin_list_lists(state),
@@ -328,12 +329,27 @@ fn admin_update_agent(state: &AppState, req: &HttpRequest, id_str: &str) -> Http
     }
 }
 
-fn admin_rotate_token(state: &AppState, req: &HttpRequest, id_str: &str) -> HttpResponse {
+fn admin_rotate_token(state: &AppState, req: &HttpRequest, id_str: &str, pending_only: bool) -> HttpResponse {
     let id = match parse_id(id_str) {
         Ok(v) => v,
         Err(r) => return r,
     };
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    // The same DB guard also serializes the first successful agent sync.
+    // A stale "get new command" action must never revoke a connected agent.
+    if pending_only {
+        if req.header("x-rustguard-action") != Some("reissue") {
+            return HttpResponse::error(400, "invalid onboarding request");
+        }
+        match db.get_agent(id, now_secs()) {
+            Ok(Some(a)) if a.last_seen_at.is_some() => {
+                return HttpResponse::error(409, "Сервер уже подключён. Токен сохранён.");
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => return HttpResponse::error(404, "Сервер не найден"),
+            Err(e) => return HttpResponse::error(500, e.to_string()),
+        }
+    }
     match db.rotate_agent_token(id, now_secs()) {
         Ok(Some((agent, token))) => {
             let server_url = state.effective_server_url(req);

@@ -433,6 +433,16 @@ mod tests {
         assert_eq!(events.status, 200);
         assert_eq!(events.json()["events"].as_array().unwrap().len(), 1);
 
+        // Refreshing a pending command in a stale browser tab must not
+        // invalidate a token that was already used for the first sync.
+        let mut reissue_headers = auth_hdr.to_vec();
+        reissue_headers.push(("X-RustGuard-Action", "reissue"));
+        let stale = send_http(
+            addr, "POST", &format!("/api/v1/admin/agents/{agent_a_id}/reissue"),
+            &reissue_headers, Some("{}"),
+        );
+        assert_eq!(stale.status, 409);
+
         // 11. Rotate Agent A token -> old token rejected, new token accepted
         let rotate = send_http(
             addr,
