@@ -108,6 +108,8 @@ pub struct AgentView {
     pub published_bans: u64,
     pub profile_revision: Option<u64>,
     pub profile_confirmed: bool,
+    pub updater: Option<guard_core::UpdateReport>,
+    pub update_requested_at: Option<u64>,
     pub last_seen_at: Option<u64>,
     pub online: bool,
     pub created_at: u64,
@@ -217,6 +219,7 @@ pub struct BanPage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncRequest {
+    pub updater: Option<guard_core::UpdateReport>,
     #[serde(default)]
     pub agent_name: String,
     #[serde(default)]
@@ -264,6 +267,8 @@ pub struct AgentPolicyPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSyncResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update_job: Option<String>,
     pub ok: bool,
     pub server_time: u64,
     pub agent_id: i64,
@@ -355,6 +360,17 @@ impl ServerDb {
                 last_seen_at INTEGER,
                 created_at INTEGER NOT NULL
             ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS pending_updates (
+                agent_id INTEGER PRIMARY KEY REFERENCES agents(id) ON DELETE CASCADE,
+                receipt TEXT NOT NULL,
+                requested_at INTEGER NOT NULL
+            ) STRICT;
+            CREATE TRIGGER IF NOT EXISTS cancel_update_on_rotation
+            AFTER UPDATE OF token_hash ON agents WHEN OLD.token_hash != NEW.token_hash
+            BEGIN
+                DELETE FROM pending_updates WHERE agent_id=NEW.id;
+            END;
 
             CREATE TABLE IF NOT EXISTS policy_delivery (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -620,7 +636,8 @@ impl ServerDb {
                     a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
                        AND (g.expires IS NULL OR g.expires > ?1)),
-                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision)
+                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
+                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id)
              FROM agents a
              LEFT JOIN policy_profiles p ON p.id = a.profile_id
              ORDER BY a.id ASC",
@@ -641,7 +658,8 @@ impl ServerDb {
                         a.uptime_secs, a.status_json, a.last_seen_at, a.created_at,
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
                        AND (g.expires IS NULL OR g.expires > ?2)),
-                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision)
+                    p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
+                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id)
                  FROM agents a
                  LEFT JOIN policy_profiles p ON p.id = a.profile_id
                  WHERE a.id = ?1",
@@ -709,6 +727,30 @@ impl ServerDb {
         self.get_agent(id, now)
     }
 
+    /// Queue only agents that advertised service updates. Duplicate clicks keep
+    /// the first receipt, including when a device is offline or restarting.
+    pub fn queue_updates(&self, agent: Option<i64>, now: u64) -> Result<(usize, usize, usize)> {
+        let tx = self.conn.unchecked_transaction()?;
+        let agents = self.list_agents(now)?;
+        let (mut queued, mut pending, mut legacy) = (0, 0, 0);
+        for a in agents.into_iter().filter(|a| agent.is_none_or(|id| id == a.id)) {
+            if a.updater.is_none() {
+                legacy += 1;
+            } else if a.update_requested_at.is_some() {
+                pending += 1;
+            } else {
+                tx.execute(
+                    "INSERT INTO pending_updates(agent_id,receipt,requested_at) VALUES(?1,?2,?3)",
+                    params![a.id, crypto::random_hex(16), now],
+                )?;
+                queued += 1;
+            }
+        }
+        ensure!(agent.is_none() || queued + pending + legacy > 0, "Устройство не найдено");
+        tx.commit()?;
+        Ok((queued, pending, legacy))
+    }
+
     pub fn rotate_agent_token(&self, id: i64, now: u64) -> Result<Option<(AgentView, String)>> {
         let token = crypto::random_hex(32);
         let token_hash = crypto::hash_token(&token);
@@ -765,6 +807,7 @@ impl ServerDb {
             "protocols": protocols,
             "ban_status": req.ban_status,
             "policy_revision": req.policy_revision,
+            "updater": req.updater,
         }))?;
 
         tx.execute(
@@ -910,9 +953,23 @@ impl ServerDb {
             None => (0, None),
         };
 
+        let mut update_job = None;
+        if let Some(report) = &req.updater {
+            if report.finished(&agent_version) && let Some(receipt) = &report.job {
+                tx.execute(
+                    "DELETE FROM pending_updates WHERE agent_id=?1 AND receipt=?2",
+                    params![agent.id, receipt],
+                )?;
+            }
+            update_job = tx.query_row(
+                "SELECT receipt FROM pending_updates WHERE agent_id=?1",
+                [agent.id], |r| r.get(0),
+            ).optional()?;
+        }
         tx.commit()?;
 
         Ok(AgentSyncResponse {
+            update_job,
             ok: true,
             server_time: now,
             agent_id: agent.id,
@@ -1275,6 +1332,7 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
     let mut status: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
     // Existing databases contain just the protocol array.
     let ban_status = serde_json::from_value(status["ban_status"].clone()).ok();
+    let updater = serde_json::from_value(status["updater"].clone()).ok();
     let ticket: Option<u64> = r.get(16)?;
     let profile_confirmed = ticket.is_some() && ticket == status["policy_revision"].as_u64();
     let protocols = if status.is_array() {
@@ -1301,6 +1359,8 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         published_bans: r.get(14)?,
         profile_revision: r.get(15)?,
         profile_confirmed,
+        updater,
+        update_requested_at: r.get(17)?,
         last_seen_at,
         online,
         created_at: r.get::<_, i64>(13)? as u64,
@@ -1794,6 +1854,43 @@ mod tests {
     }
 
     #[test]
+    fn updates_only_target_capable_devices_and_require_matching_receipts() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let (a, ta) = db.create_agent("A", "g", None, 1)?;
+        let (b, tb) = db.create_agent("B", "g", None, 1)?;
+        let (_old, old) = db.create_agent("Old", "g", None, 1)?;
+        let sync = |token: &str, report: Option<guard_core::UpdateReport>| -> Result<_> {
+            let req = serde_json::from_value(serde_json::json!({
+                "agent_version":"0.4.11","updater":report
+            }))?;
+            db.process_agent_sync(&db.find_agent_by_token(token)?.unwrap(), &req, 2)
+        };
+        let report = guard_core::UpdateReport::default();
+        for token in [&ta, &tb] {
+            assert_eq!(sync(token, Some(report.clone()))?.update_job, None);
+        }
+        assert!(db.queue_updates(Some(99), 3).is_err());
+        assert_eq!(db.queue_updates(Some(a.id), 300)?, (1,0,0));
+        assert_eq!(sync(&tb, Some(report.clone()))?.update_job, None);
+        let job = sync(&ta, Some(report.clone()))?.update_job.unwrap();
+        assert_eq!(db.queue_updates(None, 301)?, (1,1,1));
+        assert_eq!(sync(&old, None)?.update_job, None);
+        let mut done = guard_core::UpdateReport {
+            phase: guard_core::UpdatePhase::Updated,
+            target: Some("0.4.12".into()), job: Some(job.clone()), ..report.clone()
+        };
+        assert_eq!(sync(&ta, Some(done.clone()))?.update_job.as_ref(), Some(&job));
+        done.target = Some("0.4.11".into());
+        assert_ne!(sync(&tb, Some(done.clone()))?.update_job, done.job);
+        assert!(sync(&ta, Some(done))?.update_job.is_none());
+        assert!(db.get_agent(a.id, 305)?.unwrap().update_requested_at.is_none());
+        assert_eq!(db.get_agent(b.id, 305)?.unwrap().update_requested_at, Some(301));
+        db.rotate_agent_token(b.id, 306)?;
+        assert!(db.get_agent(b.id, 307)?.unwrap().update_requested_at.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn changing_profiles_and_reapplying_waits_for_each_agent_ack() -> Result<()> {
         let db = ServerDb::open_in_memory()?;
         let first = &db.list_profiles()?[0];
@@ -1865,6 +1962,7 @@ mod tests {
         let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
 
         let mut request = AgentSyncRequest {
+            updater: None,
             agent_name: agent_a.name,
             hostname: "SRV-A".into(),
             os_version: "Windows Server 2022".into(),
@@ -1942,6 +2040,7 @@ mod tests {
         let resp_b = db.process_agent_sync(
             &auth_b,
             &AgentSyncRequest {
+                updater: None,
                 agent_name: "SRV-B".into(),
                 hostname: "SRV-B".into(),
                 os_version: "Windows Server 2022".into(),
@@ -2034,6 +2133,7 @@ mod tests {
         let sync_dmz = db.process_agent_sync(
             &auth_dmz,
             &AgentSyncRequest {
+                updater: None,
                 agent_name: "DMZ-1".into(),
                 hostname: String::new(),
                 os_version: String::new(),
@@ -2060,6 +2160,7 @@ mod tests {
         let sync_corp = db.process_agent_sync(
             &auth_corp,
             &AgentSyncRequest {
+                updater: None,
                 agent_name: "CORP-1".into(),
                 hostname: String::new(),
                 os_version: String::new(),

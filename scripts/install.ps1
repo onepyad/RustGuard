@@ -56,6 +56,9 @@ foreach ($file in @($coreSrc, $guiSrc)) {
     }
 }
 
+New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+$updateLock = [IO.File]::Open((Join-Path $InstallDir '.guard-update.lock'),'OpenOrCreate','ReadWrite','None')
+try {
 # Stop existing service if running before replacing binaries.
 $existingSvc = Get-Service -Name "GuardObserver" -ErrorAction SilentlyContinue
 if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
@@ -69,7 +72,6 @@ Get-Process -Name "RustGuard" -ErrorAction SilentlyContinue | Where-Object {
     try { $_.Path -and $_.Path.StartsWith($InstallDir, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
 } | Stop-Process -Force -ErrorAction SilentlyContinue
 
-New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
 Copy-Item -LiteralPath $coreSrc -Destination (Join-Path $InstallDir "guard-core.exe") -Force
 Copy-Item -LiteralPath $guiSrc  -Destination (Join-Path $InstallDir "RustGuard.exe")  -Force
 
@@ -182,3 +184,6 @@ Write-Host "Установка RustGuard завершена." -ForegroundColor G
 Write-Host "  Файлы:        $InstallDir"
 Write-Host "  Конфигурация: $ConfigPath"
 Write-Host "  Ярлык:        $shortcutPath"
+} finally {
+    $updateLock.Dispose()
+}

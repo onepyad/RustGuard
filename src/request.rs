@@ -74,6 +74,11 @@ pub enum Request {
     },
     UnblockAll,
     ClearHistory,
+    ConfigureUpdates {
+        check: bool,
+        install: bool,
+    },
+    InstallLatest,
     UpdateGeneral {
         poll_secs: u64,
         retention_secs: u64,

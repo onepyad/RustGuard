@@ -104,7 +104,10 @@ fn annotate_status(status: &mut Value, action: &Request, outcome: Option<Result<
                 };
                 status["command_notice"] = Value::String(msg);
             }
-            Request::UpdateGeneral { .. } => {
+            Request::InstallLatest => {
+                status["command_notice"] = Value::String("Служба проверяет обновления GitHub".into());
+            }
+            Request::ConfigureUpdates { .. } | Request::UpdateGeneral { .. } => {
                 status["saved"] = Value::Bool(true);
                 status["command_notice"] = Value::String("Общие настройки сохранены".into());
             }

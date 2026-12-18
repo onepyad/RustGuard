@@ -196,6 +196,11 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
     match (method, segments.as_slice()) {
         ("GET", ["overview"]) => admin_overview(state),
 
+        ("POST", ["agents", "update-all"]) => admin_queue_updates(state, req, None),
+        ("POST", ["agents", id, "update"]) => match id.parse::<i64>() {
+            Ok(id) if id > 0 => admin_queue_updates(state, req, Some(id)),
+            _ => HttpResponse::error(400, "invalid agent id"),
+        },
         ("GET", ["agents"]) => admin_list_agents(state),
         ("POST", ["agents"]) => admin_create_agent(state, req),
         ("PUT", ["agents", id_str]) => admin_update_agent(state, req, id_str),
@@ -230,6 +235,22 @@ fn admin_overview(state: &AppState) -> HttpResponse {
     match db.overview(now_secs()) {
         Ok(stats) => HttpResponse::json(200, &stats),
         Err(e) => HttpResponse::error(500, format!("overview error: {e}")),
+    }
+}
+
+fn admin_queue_updates(state: &AppState, req: &HttpRequest, agent: Option<i64>) -> HttpResponse {
+    // Explicit, non-simple request. Never accept a command, URL or version.
+    if req.header("x-rustguard-action") != Some("update")
+        || serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
+    {
+        return HttpResponse::error(400, "invalid update request");
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.queue_updates(agent, now_secs()) {
+        Ok((queued, pending, legacy)) => HttpResponse::json(200, &json!({
+            "queued":queued, "pending":pending, "legacy":legacy
+        })),
+        Err(e) => HttpResponse::error(400, e.to_string()),
     }
 }
 

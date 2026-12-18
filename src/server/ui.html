@@ -340,7 +340,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
           <input type="checkbox" id="auto-refresh" checked>
           Автообновление (15с)
         </label>
-        <button class="btn btn-sm" id="refresh-btn">Обновить</button>
+        <button class="btn btn-sm" id="refresh-btn">Обновить данные</button>
       </div>
     </header>
     <main class="content" id="main-content"></main>
@@ -804,6 +804,62 @@ function showTokenModal(res, isRotation) {
   if (!isRotation) watchConnection(res.agent.id);
 }
 
+function firstUpdate() {
+  openModal(`<div class="modal"><div class="modal-head"><h3>Первое обновление службы</h3>
+    <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
+    <div class="modal-body">
+    <p>Клиенты до 0.4.11 не принимают команды обновления.</p>
+    <p>На компьютере откройте RustGuard → Служба → Проверить обновления (GitHub)… и подтвердите установку.</p>
+    <p class="muted small">После следующей синхронизации появится кнопка «Обновить». Дальше служба сможет обновляться даже после выхода всех пользователей.</p>
+    </div><div class="modal-foot"><a class="btn" href="https://github.com/onepyad/RustGuard/releases/latest" target="_blank" rel="noopener noreferrer">Открыть релиз на GitHub</a></div></div>`);
+}
+
+function updateStatus(a) {
+  const u = a.updater;
+  if (!u) return a.last_seen_at ? '<button class="btn btn-sm" onclick="firstUpdate()">Как обновить</button>' : '';
+  const errors = {
+    start:'Не удалось запустить PowerShell',busy:'Установщик занят',github:'GitHub недоступен',
+    release:'Проверьте файлы релиза',download:'Ошибка загрузки',checksum:'Не совпала SHA-256',
+    archive:'Ошибка архива или версии',install:'Служба изменилась',rollback:'Проверьте службу вручную',
+    restored:'Восстановлена прежняя версия',interrupted:'Обновление прервано',version:'Версия не совпала',
+    state:'Ошибка записи состояния'
+  };
+  const phases = {idle:'Проверка по расписанию',checking:'Проверка GitHub…',downloading:'Загрузка…',
+    installing:'Установка…',updated:'Обновлено',available:'Доступна версия',current:'Актуальная версия',failed:'Ошибка'};
+  const busy = ['checking','downloading','installing'].includes(u.phase);
+  const queued = a.update_requested_at && !busy;
+  const label = u.phase==='updated' && u.target!==a.agent_version ? 'Проверяем версию' : queued ? (a.online?'В очереди':'Ждём подключения')
+    : u.phase==='failed' ? errors[u.error] || 'Ошибка обновления'
+    : u.phase==='idle' && !u.auto_check ? 'Автопроверка выключена'
+    : (phases[u.phase] || 'Нет данных')+(u.target && ['available','downloading','installing'].includes(u.phase)?' '+u.target:'');
+  const color = queued || busy ? 'accent' : u.phase==='failed' ? 'red' : ['updated','current'].includes(u.phase)?'green':'muted';
+  const when = a.update_requested_at ? 'Задание от '+fmtTime(a.update_requested_at)
+    : 'Последняя проверка · '+fmtTime(u.checked_at);
+  const policy = !u.auto_check?'Расписание выключено':u.auto_install?'Автоустановка включена':'Только проверка';
+  return `<div class="small" title="${esc(when+' · '+policy)}" style="color:var(--${color})">${esc(label)}</div>
+    <button class="btn btn-sm" style="margin-top:4px" onclick="queueUpdate(${a.id})" ${a.update_requested_at?'disabled':''}>Обновить</button>`;
+}
+
+async function queueUpdate(id = null) {
+  const a = state.agents.find(x=>x.id===id);
+  if (id!==null && !a) return;
+  const agents = a ? [a] : state.agents;
+  const capable = agents.filter(x=>x.updater);
+  if (!capable.length) return firstUpdate();
+  const ready = capable.filter(x=>!x.update_requested_at);
+  if (!ready.length) return toast('Обновление уже в очереди.');
+  const scope = a ? agentName(a) : 'все доступные для обновления устройства ('+ready.length+')';
+  const legacy = agents.length-capable.length;
+  const extra = legacy ? '\nБез поддержки команды · '+legacy+'. Их нужно обновить вручную.' : '';
+  if (!confirm('Обновить '+scope+'?\nСлужба проверит GitHub вне расписания, даже если автопроверка выключена. При наличии новой версии защита кратковременно прервётся для перезапуска службы. Офлайн-устройства получат задание при подключении.'+extra)) return;
+  try {
+    const url = '/api/v1/admin/agents/'+(a?a.id+'/update':'update-all');
+    const data = await api(url,{method:'POST',headers:{'X-RustGuard-Action':'update','Content-Type':'application/json'},body:'{}'});
+    toast('Поставлено в очередь · '+data.queued+'   Уже в очереди · '+data.pending+'   Без поддержки · '+data.legacy);
+    await loadCurrentView();
+  } catch(e) { toast(e.message); }
+}
+
 function renderAgents() {
   const rows = state.agents.map(a => {
     const report = a.ban_status;
@@ -820,8 +876,8 @@ function renderAgents() {
     return `
       <tr>
         <td>
-          <div>${statusHtml}</div>
-          <div class="small muted">${esc(fmtRelative(a.last_seen_at))}</div>
+          <div style="white-space:nowrap">${statusHtml}</div>
+          <div class="small muted" style="white-space:nowrap">${esc(fmtRelative(a.last_seen_at))}</div>
         </td>
         <td>
           <div style="font-weight:600">№${esc(a.id)} · ${esc(a.name || a.hostname || "Ожидает подключения")}</div>
@@ -832,6 +888,7 @@ function renderAgents() {
         <td>
           <div class="small">${esc(a.os_version || '—')}</div>
           <div class="small muted">${a.agent_version ? 'v' + esc(a.agent_version) : ''}</div>
+          ${updateStatus(a)}
         </td>
         <td>${modeBadge(a.mode)}${monitoring(a)}</td>
         <td>
@@ -846,8 +903,9 @@ function renderAgents() {
           <div style="display:flex;gap:6px;flex-wrap:wrap">
             ${a.profile_id ? `<button class="btn btn-sm" onclick="applyProfile(${a.profile_id}, ${a.id})">Применить профиль</button>` : ''}
             <button class="btn btn-sm" onclick="openEditAgentModal(${a.id})">Настроить</button>
+            <details><summary style="cursor:pointer;font-size:12px;padding:5px">Ещё</summary>
             <button class="btn btn-sm" onclick="rotateAgentToken(${a.id})">Токен</button>
-            <button class="btn btn-sm btn-danger" onclick="deleteAgent(${a.id}, this.dataset.name)" data-name="${esc(agentName(a))}">Удалить</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteAgent(${a.id}, this.dataset.name)" data-name="${esc(agentName(a))}">Удалить</button></details>
           </div>
         </td>
       </tr>
@@ -858,7 +916,10 @@ function renderAgents() {
     <div class="panel">
       <div class="panel-head">
         <h3>Подключённые серверы Windows (${state.agents.length})</h3>
-        <button class="btn btn-primary" onclick="openCreateAgentModal()">+ Добавить сервер</button>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn" onclick="queueUpdate()" ${state.agents.length?'':'disabled'}>Обновить все</button>
+          <button class="btn btn-primary" onclick="openCreateAgentModal()">+ Добавить сервер</button>
+        </div>
       </div>
       <div class="table-wrap">
         <table>

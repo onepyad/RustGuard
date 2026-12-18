@@ -233,10 +233,10 @@ fn winhttp_get_https(host: &str, path: &str) -> Result<String, String> {
 }
 
 /// Checks GitHub Releases (`latest`) for a newer version of RustGuard.
-pub fn check_for_updates() -> Result<UpdateStatus, String> {
+pub fn check_for_updates(current: &str) -> Result<UpdateStatus, String> {
     let path = format!("/repos/{GITHUB_REPO}/releases/latest");
     let raw = winhttp_get_https("api.github.com", &path)?;
-    update_status(CURRENT_VERSION, parse_release_json(&raw)?)
+    update_status(current, parse_release_json(&raw)?)
 }
 
 fn update_status(current: &str, release: ReleaseInfo) -> Result<UpdateStatus, String> {

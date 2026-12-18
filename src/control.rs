@@ -26,6 +26,7 @@ struct PendingSync {
 }
 
 pub struct Control {
+    pub(crate) updater: Option<crate::service_update::Updater>,
     mode: Mode,
     mode_overridden: bool,
     debug: bool,
@@ -132,6 +133,7 @@ impl Control {
             central_allow_count: 0,
             central_deny_count: 0,
             server_sharing: None,
+            updater: None,
             published_bans: None,
             last_sync_attempt: None,
             pending_sync: None,
@@ -392,6 +394,21 @@ impl Control {
             None => true,
             Some(last) => last.elapsed() >= Duration::from_secs(self.central.sync_secs),
         }
+    }
+
+    pub fn tick_updates(&mut self, db: &Store, now: u64) {
+        let Some(updater) = &mut self.updater else { return };
+        match updater.tick(db, now) {
+            Ok(false) => return,
+            Ok(true) => {
+                let report = updater.report();
+                let msg = format!("service_update phase={:?} target={} error={}",
+                    report.phase, report.target.as_deref().unwrap_or("-"), report.error.as_deref().unwrap_or("-"));
+                self.audit(&msg);
+            }
+            Err(e) => self.audit(&format!("service_update error={e:#}")),
+        }
+        self.last_sync_attempt = None;
     }
 
     pub fn maybe_sync_central(&mut self, m: &mut Monitor, now: u64) {
@@ -811,6 +828,7 @@ impl Control {
             "hostname": host,
             "os_version": crate::central::os_version(),
             "agent_version": env!("CARGO_PKG_VERSION"),
+            "updater": self.updater.as_ref().map(|u| u.report()),
             "mode": mode_name(self.mode),
             "desired_count": self.desired.len(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
@@ -850,6 +868,9 @@ impl Control {
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("central worker failed"))??;
+        if response["ok"] == true && let Some(updater) = &mut self.updater {
+            updater.receive(response["update_job"].as_str());
+        }
         let previous = (self.central_state.policy_revision, self.central_state.profile_revision);
         self.apply_central_response(m, &response, sync.max_seq)?;
         if let Err(e) = self.update(m, now, true) {
@@ -1107,6 +1128,7 @@ impl Control {
             "debug": self.debug,
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "version": env!("CARGO_PKG_VERSION"),
+            "updater": self.updater.as_ref().map(|u| u.report()),
             "poll_secs": self.poll_secs,
             "retention_secs": self.retention_secs,
             "config_path": self
@@ -1554,6 +1576,16 @@ impl Control {
                     "cleared": cleared,
                 }));
             }
+            Request::ConfigureUpdates { check, install } => {
+                let updater = self.updater.as_mut().context("Требуется служба GuardObserver")?;
+                updater.configure(&m.db, check, install, now)?;
+                self.last_sync_attempt = None;
+                return Ok(json!({"saved":true}));
+            }
+            Request::InstallLatest => {
+                self.updater.as_mut().context("Требуется служба GuardObserver")?.request()?;
+                return Ok(json!({"queued":true}));
+            }
             Request::UpdateGeneral {
                 poll_secs,
                 retention_secs,
@@ -1606,6 +1638,9 @@ impl Control {
                 }
                 self.central = next.clone();
                 self.sources.config.central = next;
+                if identity_changed || !enabled {
+                    if let Some(updater) = &mut self.updater { updater.receive(None); }
+                }
                 if identity_changed {
                     // A snapshot from the previous tenant must not be used by the new one.
                     m.db.replace_central_lists(&[], &BTreeMap::new())?;

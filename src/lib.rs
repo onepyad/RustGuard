@@ -508,3 +508,54 @@ impl Engine {
         Ok(self.apply_ban(at, protocol, ip, rule.ban_secs()))
     }
 }
+
+/// An update request is just an opaque receipt. Only the installed service chooses
+/// a release, a repository and the code that runs with service privileges.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdatePhase {
+    #[default]
+    Idle,
+    Checking,
+    Downloading,
+    Installing,
+    Available,
+    Current,
+    Updated,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct UpdateReport {
+    pub auto_check: bool,
+    pub auto_install: bool,
+    pub phase: UpdatePhase,
+    pub job: Option<String>,
+    pub target: Option<String>,
+    pub error: Option<String>,
+    pub checked_at: Option<u64>,
+}
+
+impl Default for UpdateReport {
+    fn default() -> Self {
+        Self {
+            auto_check: true,
+            auto_install: true,
+            phase: UpdatePhase::Idle,
+            job: None,
+            target: None,
+            error: None,
+            checked_at: None,
+        }
+    }
+}
+
+impl UpdateReport {
+    pub fn finished(&self, running: &str) -> bool {
+        match self.phase {
+            UpdatePhase::Current | UpdatePhase::Failed => true,
+            UpdatePhase::Updated => self.target.as_deref() == Some(running),
+            _ => false,
+        }
+    }
+}

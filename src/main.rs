@@ -16,6 +16,7 @@ mod lists;
 mod log_web;
 mod request;
 mod service;
+mod service_update;
 mod storage;
 mod traffic;
 use config::Config;

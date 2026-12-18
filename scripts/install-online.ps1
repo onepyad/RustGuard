@@ -225,6 +225,7 @@ if ($null -eq $sumsAsset) {
 
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("rustguard-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
+$updateLock = $null
 
 try {
     $zipName = $zipAsset.name
@@ -275,6 +276,9 @@ try {
         return
     }
 
+    # Serialize the file swap with the unattended service updater.
+    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
+    $updateLock = [IO.File]::Open((Join-Path $InstallDir '.guard-update.lock'),'OpenOrCreate','ReadWrite','None')
     # Останавливаем службу и GUI перед заменой файлов (обновление без потери guard.toml и SQLite).
     $existingSvc = Get-Service -Name "GuardObserver" -ErrorAction SilentlyContinue
     if ($existingSvc -and $existingSvc.Status -ne "Stopped") {
@@ -284,7 +288,6 @@ try {
     }
     Get-Process -Name "RustGuard" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
 
-    New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
     $installedCore = Join-Path $InstallDir "guard-core.exe"
     $installedGui = Join-Path $InstallDir "RustGuard.exe"
     $installedUninstall = Join-Path $InstallDir "uninstall.ps1"
@@ -391,6 +394,7 @@ try {
         }
     }
 } finally {
+    if ($null -ne $updateLock) { $updateLock.Dispose() }
     if (Test-Path -LiteralPath $tempDir) {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
     }

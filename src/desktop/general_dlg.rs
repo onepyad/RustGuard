@@ -131,10 +131,6 @@ impl Prefs {
                 prefs.tray_notifications =
                     read_reg_bool(key, "TrayNotifications", prefs.tray_notifications);
                 prefs.local_time = read_reg_bool(key, "LocalTime", prefs.local_time);
-                prefs.auto_check_updates =
-                    read_reg_bool(key, "AutoCheckUpdates", prefs.auto_check_updates);
-                prefs.auto_install_updates =
-                    read_reg_bool(key, "AutoInstallUpdates", prefs.auto_install_updates);
                 RegCloseKey(key);
             }
         }
@@ -160,8 +156,6 @@ impl Prefs {
             {
                 write_reg_bool(key, "TrayNotifications", self.tray_notifications);
                 write_reg_bool(key, "LocalTime", self.local_time);
-                write_reg_bool(key, "AutoCheckUpdates", self.auto_check_updates);
-                write_reg_bool(key, "AutoInstallUpdates", self.auto_install_updates);
                 RegCloseKey(key);
             }
         }
@@ -354,6 +348,7 @@ fn shell_open(parent: HWND, path: &Path, not_found_msg: &str) {
 pub struct GeneralOutcome {
     pub prefs: Prefs,
     pub service_req: Option<Request>,
+    pub update_req: Option<Request>,
 }
 
 struct Context<'a> {
@@ -587,7 +582,7 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_CHK_AUTO_CHECK_UPDATES,
             w!("BUTTON"),
-            "Автоматически проверять обновления с GitHub",
+            "Служба проверяет GitHub даже после выхода из Windows",
             18,
             252,
             484,
@@ -606,7 +601,7 @@ fn init(h: HWND, c: &Context<'_>) {
         control(
             ID_CHK_AUTO_INSTALL_UPDATES,
             w!("BUTTON"),
-            "Автоматически устанавливать найденные обновления с GitHub",
+            "Служба автоматически устанавливает новые версии",
             18,
             280,
             484,
@@ -622,6 +617,9 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
         );
 
+        let managed = c.snap.is_some_and(|s| s.status["updater"].is_object());
+        EnableWindow(GetDlgItem(h, ID_CHK_AUTO_CHECK_UPDATES), managed as i32);
+        EnableWindow(GetDlgItem(h, ID_CHK_AUTO_INSTALL_UPDATES), (managed && c.initial_prefs.auto_check_updates) as i32);
         control(0, w!("STATIC"), "Быстрый доступ:", 18, 318, 484, 20, 0, 0);
         control(
             ID_OPEN_CONFIG,
@@ -694,6 +692,10 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
         match (wp & 0xffff) as i32 {
             IDCANCEL => {
                 EndDialog(h, 0);
+            }
+            ID_CHK_AUTO_CHECK_UPDATES => {
+                let on = SendDlgItemMessageW(h, ID_CHK_AUTO_CHECK_UPDATES, BM_GETCHECK, 0, 0) == 1;
+                EnableWindow(GetDlgItem(h, ID_CHK_AUTO_INSTALL_UPDATES), on as i32);
             }
             ID_OPEN_CONFIG => {
                 let fallback = service_dlg::query_scm_info()
@@ -784,7 +786,13 @@ extern "system" fn dialog(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> isize {
                     ) == 1,
                 };
                 prefs.save();
-                c.outcome.replace(Some(GeneralOutcome { prefs, service_req }));
+                let update_req = (prefs.auto_check_updates != c.initial_prefs.auto_check_updates
+                    || prefs.auto_install_updates != c.initial_prefs.auto_install_updates)
+                    .then_some(Request::ConfigureUpdates {
+                        check: prefs.auto_check_updates,
+                        install: prefs.auto_install_updates,
+                    });
+                c.outcome.replace(Some(GeneralOutcome { prefs, service_req, update_req }));
                 EndDialog(h, 1);
             }
             _ => return 0,
@@ -802,6 +810,9 @@ pub fn show(parent: HWND, snap: Option<&Snapshot>, prefs: Prefs) -> Option<Gener
     let initial_retention = snap
         .and_then(|s| s.status["retention_secs"].as_u64())
         .unwrap_or(86_400);
+    let mut prefs = prefs;
+    prefs.auto_check_updates = snap.and_then(|s| s.status["updater"]["auto_check"].as_bool()).unwrap_or(false);
+    prefs.auto_install_updates = snap.and_then(|s| s.status["updater"]["auto_install"].as_bool()).unwrap_or(false);
     let initial_autostart = is_autostart_enabled();
     unsafe {
         let font = CreateFontW(

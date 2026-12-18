@@ -751,7 +751,7 @@ fn service_main(_: Vec<OsString>) {
     let Some(path) = CONFIG.get() else { return };
     let result = (|| -> Result<()> {
         status(ServiceState::StartPending, 0)?;
-        run(path, rx, false, || {
+        run(path, rx, false, true, || {
             status(ServiceState::Running, 0)?;
             Ok(())
         })
@@ -773,7 +773,7 @@ pub fn console(path: &Path, debug: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let _guard = ConsoleCtrlGuard::install(tx)?;
     let _debug_guard = ConsoleDebugGuard::activate(debug);
-    let res = run(path, rx, debug, || {
+    let res = run(path, rx, debug, false, || {
         println!(
             "GuardObserver: started{}",
             if debug { " (debug echo enabled)" } else { "" }
@@ -798,6 +798,7 @@ fn run(
     path: &Path,
     rx: Receiver<()>,
     force_debug: bool,
+    scm: bool,
     ready: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let mut cfg = load(path)?;
@@ -820,6 +821,13 @@ fn run(
         db_path.clone(),
         log_path.clone(),
     );
+    if scm {
+        // A broken updater must not interrupt firewall protection.
+        match crate::service_update::Updater::open(&db, clock()?) {
+            Ok(updater) => control.updater = Some(updater),
+            Err(e) => append_audit_log(&log_path, &format!("updater_disabled error={e:#}")),
+        }
+    }
     if force_debug {
         control.enable_runtime_debug();
     }
@@ -851,6 +859,7 @@ fn run(
     loop {
         let now = clock()?;
 
+        control.tick_updates(&m.db, now);
         let rescan = now >= maintenance;
         if rescan {
             let keep = m
@@ -905,6 +914,8 @@ fn run(
                             | cli::Request::ObserveAfterCleanup
                             | cli::Request::EnforceWithTrustedIp { .. }
                             | cli::Request::UpdateGeneral { .. }
+                            | cli::Request::InstallLatest
+                            | cli::Request::ConfigureUpdates { .. }
                             | cli::Request::ConfigureCentral { .. }
                             | cli::Request::CentralSyncNow
                     );
