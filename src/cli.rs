@@ -1054,7 +1054,7 @@ mod tests {
                     pull_settings: true,
                     pull_lists: true,
                     push_events: true,
-                    share_bans: false,
+                    share_bans: true,
                 },
                 None
             )

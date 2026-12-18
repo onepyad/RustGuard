@@ -108,7 +108,7 @@ impl Default for CentralConfig {
             pull_settings: true,
             pull_lists: true,
             push_events: true,
-            share_bans: false,
+            share_bans: true,
         }
     }
 }
@@ -685,7 +685,7 @@ mod tests {
         assert!(base.central.pull_settings);
         assert!(base.central.pull_lists);
         assert!(base.central.push_events);
-        assert!(!base.central.share_bans);
+        assert!(base.central.share_bans);
 
         // Partial [central] section inherits defaults
         let with_central = format!(
@@ -700,7 +700,7 @@ mod tests {
         assert!(parsed.central.pull_settings);
         assert!(parsed.central.pull_lists);
         assert!(parsed.central.push_events);
-        assert!(!parsed.central.share_bans);
+        assert!(parsed.central.share_bans);
 
         // IPv6 host URL and sync_secs boundaries
         let mut ok_cfg = CentralConfig {

@@ -275,7 +275,7 @@ impl ServerDb {
                 mode TEXT NOT NULL DEFAULT 'observe',
                 poll_secs INTEGER NOT NULL DEFAULT 2,
                 retention_secs INTEGER NOT NULL DEFAULT 604800,
-                share_bans INTEGER NOT NULL DEFAULT 0 CHECK(share_bans IN (0,1)),
+                share_bans INTEGER NOT NULL DEFAULT 1 CHECK(share_bans IN (0,1)),
                 protocols_json TEXT NOT NULL,
                 revision INTEGER NOT NULL DEFAULT 1,
                 updated_at INTEGER NOT NULL
@@ -351,7 +351,7 @@ impl ServerDb {
         let json = serde_json::to_string(&protocols)?;
         self.conn.execute(
             "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at)
-             VALUES(?1, 'observe', 2, 604800, 0, ?2, 1, ?3)",
+             VALUES(?1, 'observe', 2, 604800, 1, ?2, 1, ?3)",
             params!["Windows Default", json, now as i64],
         )?;
         Ok(())
@@ -728,11 +728,9 @@ impl ServerDb {
             None => None,
         };
 
-        // Import shared bans if assigned profile enables share_bans
-        if let Some(ref prof) = profile
-            && prof.share_bans
-            && !req.shared_bans.is_empty()
-        {
+        // Import shared bans pushed by any authenticated agent (client already controls
+        // whether to send `shared_bans`; allow-list entries always take precedence).
+        if !req.shared_bans.is_empty() {
             // Collect effective allow networks (global + agent group) so we never share-ban an allowed IP
             let allow_nets = load_allow_networks_in_tx(&tx, &agent.group_name)?;
             let source = format!("shared:{}", truncate(&agent.name, 48));
