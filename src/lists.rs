@@ -21,6 +21,7 @@ pub const DEFAULT_LOCAL_NETWORKS: &[&str] = &[
 pub struct Lists {
     pub allow: Vec<Network>,
     pub deny: BTreeMap<IpAddr, Option<u64>>,
+    pub deny_networks: BTreeMap<Network, Option<u64>>,
 }
 
 fn network(value: &str) -> Result<Network> {

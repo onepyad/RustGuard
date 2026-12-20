@@ -42,7 +42,9 @@ pub struct Control {
     firewall: Option<WindowsFirewall>,
     reconciler: Reconciler,
     applied_ips: BTreeSet<IpAddr>,
+    applied_networks: BTreeSet<Network>,
     desired: BTreeSet<IpAddr>,
+    desired_networks: BTreeSet<Network>,
     errors: Vec<String>,
     last_collector_errors: BTreeMap<Protocol, String>,
     last_firewall_errors: Vec<String>,
@@ -126,7 +128,9 @@ impl Control {
             firewall,
             reconciler: Reconciler::default(),
             applied_ips: BTreeSet::new(),
+            applied_networks: BTreeSet::new(),
             desired: BTreeSet::new(),
+            desired_networks: BTreeSet::new(),
             errors: vec![],
             last_collector_errors: BTreeMap::new(),
             last_firewall_errors: vec![],
@@ -175,7 +179,8 @@ impl Control {
         control.sources.set_debug(debug);
         control.central_state = central_state;
         control.central_allow_count = cached_central.allow.len();
-        control.central_deny_count = cached_central.deny.len();
+        control.central_deny_count =
+            cached_central.deny.len() + cached_central.deny_networks.len();
         control.sources.hydrate_stats(db)?;
         Ok(control)
     }
@@ -455,6 +460,7 @@ impl Control {
             self.firewall = None;
             self.reconciler = Reconciler::default();
             self.applied_ips.clear();
+            self.applied_networks.clear();
             self.errors.clear();
         } else if let Some(fw) = next_fw {
             self.firewall = Some(fw);
@@ -533,7 +539,20 @@ impl Control {
                         deny.insert(ip.clone(), expiry);
                     }
                 }
-                m.db.replace_central_lists(&allow, &deny)?;
+                let mut deny_networks = BTreeMap::new();
+                if let Some(map) = lists_obj.get("deny_networks").and_then(Value::as_object) {
+                    for (cidr, exp) in map {
+                        let expiry = if exp.is_null() {
+                            None
+                        } else {
+                            Some(exp.as_u64().with_context(|| {
+                                format!("invalid central deny network expiry for {cidr}")
+                            })?)
+                        };
+                        deny_networks.insert(cidr.clone(), expiry);
+                    }
+                }
+                m.db.replace_central_lists(&allow, &deny, &deny_networks)?;
             }
             if let Some(rev) = resp.get("lists_revision").and_then(Value::as_u64) {
                 self.central_state.lists_revision = rev;
@@ -817,6 +836,15 @@ impl Control {
                     cloud_applied += 1;
                 }
             }
+            if self.central.pull_lists {
+                for net in &self.desired_networks {
+                    if self.applied_networks.contains(net)
+                        && cloud.deny_networks.contains_key(net)
+                    {
+                        cloud_applied += 1;
+                    }
+                }
+            }
         }
 
         let host = crate::central::hostname();
@@ -835,7 +863,7 @@ impl Control {
             "updater": self.updater.as_ref().map(|u| u.report()),
             "mode": mode_name(self.mode),
             "firewall_enabled": firewall_enabled,
-            "desired_count": self.desired.len(),
+            "desired_count": self.desired.len() + self.desired_networks.len(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "lists_revision": self.central_state.lists_revision,
             "policy_revision": self.central_state.policy_revision,
@@ -1046,7 +1074,7 @@ impl Control {
         let lists = m.db.lists(now)?;
         let central_lists = m.db.central_lists(now)?;
         self.central_allow_count = central_lists.allow.len();
-        self.central_deny_count = central_lists.deny.len();
+        self.central_deny_count = central_lists.deny.len() + central_lists.deny_networks.len();
         let mut trusted = self.trusted.clone();
         trusted.extend(lists.allow);
         if self.central.enabled && self.central.pull_lists {
@@ -1066,30 +1094,52 @@ impl Control {
             .copied()
             .filter(|ip| !trusted.iter().any(|net| net.contains(*ip)))
             .collect();
+        self.desired_networks = if self.central.enabled && self.central.pull_lists {
+            central_lists
+                .deny_networks
+                .keys()
+                .copied()
+                .filter(|net| !trusted.iter().any(|allow_net| allow_net.overlaps(net)))
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
         self.sources.set_blocked_ips(&self.desired);
         m.engine.set_trusted(trusted);
         self.sources.sync_exclusions(&mut m.engine)?;
         if let Some(fw) = &mut self.firewall {
             if rescan {
-                let applied = if self.mode == Mode::Cleanup {
-                    fw.all_managed_ips()?
+                let (applied, applied_nets) = if self.mode == Mode::Cleanup {
+                    (fw.all_managed_ips()?, fw.all_managed_networks()?)
                 } else {
-                    fw.inventory()?
+                    (fw.inventory()?, fw.inventory_networks()?)
                 };
                 self.applied_ips = applied.clone();
+                self.applied_networks = applied_nets;
                 self.reconciler = Reconciler::from_applied(applied);
                 fw.invalidate_batch_cache();
             }
             let empty = BTreeSet::new();
+            let empty_nets = BTreeSet::new();
             let target = if self.mode == Mode::Cleanup {
                 &empty
             } else {
                 &self.desired
             };
+            let target_networks = if self.mode == Mode::Cleanup {
+                &empty_nets
+            } else {
+                &self.desired_networks
+            };
             self.errors = fw
-                .sync_batched(target, &mut self.applied_ips)
+                .sync_batched(
+                    target,
+                    target_networks,
+                    &mut self.applied_ips,
+                    &mut self.applied_networks,
+                )
                 .into_iter()
-                .map(|(ip, e)| format!("{ip}: {e}"))
+                .map(|(entry, e)| format!("{entry}: {e}"))
                 .collect();
             self.reconciler = Reconciler::from_applied(self.applied_ips.clone());
             if self.errors != self.last_firewall_errors {
@@ -1153,7 +1203,7 @@ impl Control {
             "history_total": m.db.history_count()?,
             "protocols": self.sources.status(),
             "cursor": m.db.cursor()?,
-            "desired_count": self.desired.len(),
+            "desired_count": self.desired.len() + self.desired_networks.len(),
             "firewall_errors": self.errors,
             "firewall_profiles": fw_profiles,
             "geoip_db_ranges": self.geoip.len(),
@@ -1229,12 +1279,18 @@ impl Control {
 
     fn lists_json(&self, lists: &Lists, central: &Lists) -> Value {
         let names = |nets: &[Network]| nets.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let central_deny_networks: BTreeMap<String, Option<u64>> = central
+            .deny_networks
+            .iter()
+            .map(|(net, &exp)| (net.to_string(), exp))
+            .collect();
         json!({
             "allow": names(&lists.allow),
             "trusted_config": names(&self.trusted),
             "deny": lists.deny,
             "central_allow": names(&central.allow),
             "central_deny": central.deny,
+            "central_deny_networks": central_deny_networks,
         })
     }
 
@@ -1376,11 +1432,10 @@ impl Control {
                     self.errors
                 );
                 ensure!(
-                    self.firewall
+                    !self.firewall
                         .as_ref()
                         .context("Firewall unavailable")?
-                        .all_managed_ips()?
-                        .is_empty(),
+                        .has_any_managed_rules()?,
                     "В брандмауэре остались правила RustGuard"
                 );
                 self.apply_mode(m, Mode::Observe)?;
@@ -1652,7 +1707,7 @@ impl Control {
                 }
                 if identity_changed {
                     // A snapshot from the previous tenant must not be used by the new one.
-                    m.db.replace_central_lists(&[], &BTreeMap::new())?;
+                    m.db.replace_central_lists(&[], &BTreeMap::new(), &BTreeMap::new())?;
                     self.server_sharing = None;
                     self.published_bans = None;
                     self.central_state.last_error = None;

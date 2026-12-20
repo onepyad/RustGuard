@@ -184,7 +184,7 @@ pub struct OverviewStats {
     pub circuit_breaker_tripped_at: Option<u64>,
 }
 
-pub const DEFAULT_FEED_MAX_IPS: usize = 5000;
+pub const DEFAULT_FEED_MAX_IPS: usize = 10_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -403,6 +403,8 @@ pub struct AgentSyncRequest {
 pub struct AgentListsPayload {
     pub allow: Vec<String>,
     pub deny: BTreeMap<String, Option<u64>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deny_networks: BTreeMap<String, Option<u64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1849,16 +1851,16 @@ impl ServerDb {
 
         let mut desired_addrs = BTreeSet::new();
         for raw in ips {
-            let Ok(canonical) = validate_deny_address(raw) else {
+            let Ok(canonical) = validate_deny_entry(raw) else {
                 continue;
             };
-            let Ok(ip) = canonical.parse::<IpAddr>() else {
+            let Ok(net) = canonical.parse::<Network>() else {
                 continue;
             };
-            if is_private_or_special(ip) {
+            if is_special_or_private_network(net) {
                 continue;
             }
-            if allowed.iter().any(|net| net.contains(ip)) {
+            if allowed.iter().any(|allow_net| allow_net.overlaps(&net)) {
                 continue;
             }
             desired_addrs.insert(canonical);
@@ -2283,6 +2285,7 @@ fn load_effective_lists_in_tx(
     )?;
     let mut allow_set = BTreeSet::new();
     let mut deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
+    let mut deny_networks: BTreeMap<String, Option<u64>> = BTreeMap::new();
     let mut rows = stmt.query([group_name, own_scope])?;
     while let Some(row) = rows.next()? {
         let is_allow = row.get::<_, i64>(0)? != 0;
@@ -2291,7 +2294,13 @@ fn load_effective_lists_in_tx(
         if is_allow {
             allow_set.insert(addr);
         } else {
-            deny.entry(addr)
+            let target = if addr.contains('/') {
+                &mut deny_networks
+            } else {
+                &mut deny
+            };
+            target
+                .entry(addr)
                 .and_modify(|existing| match (*existing, exp) {
                     (None, _) | (_, None) => *existing = None,
                     (Some(a), Some(b)) => *existing = Some(a.max(b)),
@@ -2302,6 +2311,7 @@ fn load_effective_lists_in_tx(
     Ok(AgentListsPayload {
         allow: allow_set.into_iter().collect(),
         deny,
+        deny_networks,
     })
 }
 
@@ -2408,6 +2418,37 @@ pub fn is_private_or_special(ip: IpAddr) -> bool {
     }
 }
 
+pub fn is_special_or_private_network(net: Network) -> bool {
+    static BLOCKED_RANGES: std::sync::LazyLock<Vec<Network>> = std::sync::LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "127.0.0.0/8",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "224.0.0.0/3",
+            "::/128",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10",
+            "ff00::/8",
+        ]
+        .into_iter()
+        .map(|s| s.parse::<Network>().expect("valid static CIDR"))
+        .collect()
+    });
+    if net.is_ipv4() {
+        if net.prefix() < 8 {
+            return true;
+        }
+    } else if net.prefix() < 16 {
+        return true;
+    }
+    BLOCKED_RANGES.iter().any(|blocked| net.overlaps(blocked))
+}
+
 pub fn parse_feed_ips(body: &str, max_ips: usize) -> Vec<String> {
     let cap = max_ips.min(100_000);
     let mut seen = HashSet::new();
@@ -2428,29 +2469,13 @@ pub fn parse_feed_ips(body: &str, max_ips: usize) -> Vec<String> {
         if token.is_empty() {
             continue;
         }
-        let candidate = if let Some(v4_str) = token.strip_suffix("/32") {
-            if v4_str.parse::<std::net::Ipv4Addr>().is_ok() {
-                v4_str
-            } else {
-                continue;
-            }
-        } else if let Some(v6_str) = token.strip_suffix("/128") {
-            if v6_str.parse::<std::net::Ipv6Addr>().is_ok() {
-                v6_str
-            } else {
-                continue;
-            }
-        } else {
-            token
-        };
-        let Ok(parsed) = candidate.parse::<IpAddr>() else {
+        let Ok(net) = token.parse::<Network>() else {
             continue;
         };
-        let ip = normalize(parsed);
-        if is_private_or_special(ip) {
+        if is_special_or_private_network(net) {
             continue;
         }
-        let s = ip.to_string();
+        let s = net.to_string();
         if seen.insert(s.clone()) {
             out.push(s);
         }
@@ -2477,6 +2502,22 @@ pub fn validate_deny_address(value: &str) -> Result<String> {
         "forbidden deny address (loopback/unspecified/multicast): {ip}"
     );
     Ok(ip.to_string())
+}
+
+pub fn validate_deny_entry(value: &str) -> Result<String> {
+    let net = value
+        .trim()
+        .parse::<Network>()
+        .map_err(|e| anyhow!("invalid deny IP/CIDR '{}': {e}", value.trim()))?;
+    if net.is_host() {
+        validate_deny_address(&net.base().to_string())
+    } else {
+        ensure!(
+            !is_special_or_private_network(net),
+            "forbidden deny CIDR subnet (too broad or private/special): {net}"
+        );
+        Ok(net.to_string())
+    }
 }
 
 pub fn validate_scope(scope: &str) -> Result<String> {
@@ -3308,7 +3349,12 @@ mod tests {
         let ips = parse_feed_ips(raw, 5000);
         assert_eq!(
             ips,
-            vec!["198.51.100.10", "203.0.113.55", "2001:db8::1"]
+            vec![
+                "198.51.100.10",
+                "203.0.113.55",
+                "2001:db8::1",
+                "198.51.100.0/24",
+            ]
         );
         // Max cap respected
         assert_eq!(parse_feed_ips(raw, 2).len(), 2);
@@ -3325,20 +3371,20 @@ mod tests {
         })?;
         let rev_before = db.lists_revision()?;
         let applied = db.apply_feed_ips(feed.id, &ips, now)?;
-        assert_eq!(applied, 2);
+        assert_eq!(applied, 3);
         let rev_after = db.lists_revision()?;
         assert!(rev_after > rev_before);
 
         let (_, items) = db.list_global_lists(now)?;
         let feed_source = format!("feed:{}", feed.id);
         let feed_items: Vec<_> = items.iter().filter(|i| i.source == feed_source).collect();
-        assert_eq!(feed_items.len(), 2);
+        assert_eq!(feed_items.len(), 3);
         assert!(feed_items.iter().all(|i| i.address != "203.0.113.55"));
         assert!(feed_items.iter().all(|i| i.expires == Some(now + 86_400)));
 
         let updated_feed = db.get_feed(feed.id)?.unwrap();
         assert_eq!(updated_feed.last_fetch_at, Some(now));
-        assert_eq!(updated_feed.last_count, 2);
+        assert_eq!(updated_feed.last_count, 3);
         assert!(updated_feed.last_error.is_none());
 
         // Deleting feed removes its global_lists entries and bumps revision
@@ -3347,6 +3393,82 @@ mod tests {
         assert!(rev_del > rev_after);
         let (_, items_after) = db.list_global_lists(now)?;
         assert!(!items_after.iter().any(|i| i.source == feed_source));
+        Ok(())
+    }
+
+    #[test]
+    fn threat_feeds_cidr_firehol_allowlist_overlap_and_agent_sync() -> Result<()> {
+        let firehol = "
+            # FireHOL Level 1 sample
+            0.0.0.0/8
+            10.0.0.0/8
+            100.64.0.0/10
+            127.0.0.0/8
+            169.254.0.0/16
+            172.16.0.0/12
+            192.168.0.0/16
+            224.0.0.0/3
+            0.0.0.0/0
+            1.0.0.0/7
+            ::/0
+            ::/128
+            ::1/128
+            fc00::/7
+            fe80::/10
+            ff00::/8
+            2001::/15
+            # Public CIDRs & single hosts
+            1.10.16.0/20
+            5.188.86.0/24 ; trailing comment
+            198.51.100.0/24
+            203.0.113.42/32
+            203.0.113.42
+            2001:db8::/32
+            2001:db8:1::9/128
+        ";
+        let parsed = parse_feed_ips(firehol, DEFAULT_FEED_MAX_IPS);
+        assert_eq!(
+            parsed,
+            vec![
+                "1.10.16.0/20",
+                "5.188.86.0/24",
+                "198.51.100.0/24",
+                "203.0.113.42",
+                "2001:db8::/32",
+                "2001:db8:1::9",
+            ]
+        );
+
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000u64;
+        // Allow a single IP inside 198.51.100.0/24 -> the whole feed CIDR 198.51.100.0/24 must be skipped!
+        db.add_global_list(true, "198.51.100.5", None, "global", "manual", "my-host", now)?;
+        let feed = db.create_feed(&ThreatFeedInput {
+            name: "FireHOL Level 1".into(),
+            url: "https://iplists.firehol.org/files/firehol_level1.netset".into(),
+            enabled: true,
+            refresh_mins: 360,
+        })?;
+        let applied = db.apply_feed_ips(feed.id, &parsed, now)?;
+        assert_eq!(applied, 5);
+
+        // Agent sync delivers single IPs in `lists.deny` and CIDRs in `lists.deny_networks`
+        let (_, tok) = db.create_agent("SRV-CIDR", "prod", None, now)?;
+        let auth = db.find_agent_by_token(&tok)?.unwrap();
+        let req: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "lists_revision": 0
+        }))?;
+        let resp = db.process_agent_sync(&auth, &req, now + 1)?;
+        let lists = resp.lists.expect("lists payload");
+        assert!(lists.deny.contains_key("203.0.113.42"));
+        assert!(lists.deny.contains_key("2001:db8:1::9"));
+        assert_eq!(lists.deny.len(), 2);
+        assert!(lists.deny_networks.contains_key("1.10.16.0/20"));
+        assert!(lists.deny_networks.contains_key("5.188.86.0/24"));
+        assert!(lists.deny_networks.contains_key("2001:db8::/32"));
+        assert!(!lists.deny_networks.contains_key("198.51.100.0/24"));
+        assert_eq!(lists.deny_networks.len(), 3);
         Ok(())
     }
 

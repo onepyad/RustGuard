@@ -2,13 +2,13 @@
 //! via `windows-sys` (no `combase.dll` or WinRT dependencies, compatible with
 //! Windows 7 / Windows Server 2008 R2 through Windows 11 / Server 2025).
 use anyhow::{Result, anyhow, bail, ensure};
-use guard_core::Firewall;
+use guard_core::{Firewall, Network};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,
     fmt::Write as _,
     marker::PhantomData,
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     ptr::{self, NonNull},
     rc::Rc,
 };
@@ -491,39 +491,69 @@ fn is_batch_rule_name(value: &str) -> bool {
     identify_batch_rule(value).is_some()
 }
 
-fn parse_remote_addresses(remote: &str) -> BTreeSet<IpAddr> {
+fn parse_remote_entry_token(token: &str) -> Option<Network> {
+    let token = token.trim();
+    if token.is_empty() {
+        return None;
+    }
+    let net = if let Some((addr, mask)) = token.split_once('/') {
+        let addr = addr.trim();
+        let mask = mask.trim();
+        if let Ok(mask_v4) = mask.parse::<Ipv4Addr>() {
+            let v4 = addr.parse::<Ipv4Addr>().ok()?;
+            let m = u32::from(mask_v4);
+            let prefix = m.leading_ones() as u8;
+            let expected = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+            if m != expected {
+                return None;
+            }
+            format!("{v4}/{prefix}").parse::<Network>().ok()?
+        } else {
+            format!("{addr}/{mask}").parse::<Network>().ok()?
+        }
+    } else {
+        Network::from_ip(token.parse::<IpAddr>().ok()?)
+    };
+    (net.prefix() > 0).then_some(net)
+}
+
+fn parse_remote_entries(remote: &str) -> BTreeSet<Network> {
     let mut out = BTreeSet::new();
     for raw_token in remote.split(',') {
-        let token = raw_token.trim();
-        if token.is_empty() {
-            continue;
-        }
-        if let Some((addr, mask)) = token.split_once('/') {
-            let Ok(ip) = addr.trim().parse::<IpAddr>() else {
-                continue;
-            };
-            let mask = mask.trim();
-            let valid_host_mask = match ip {
-                IpAddr::V4(_) => matches!(mask, "32" | "255.255.255.255"),
-                IpAddr::V6(_) => mask == "128",
-            };
-            if valid_host_mask {
-                out.insert(guard_core::normalize(ip));
-            }
-        } else if let Ok(ip) = token.parse::<IpAddr>() {
-            out.insert(guard_core::normalize(ip));
+        if let Some(net) = parse_remote_entry_token(raw_token) {
+            out.insert(net);
         }
     }
     out
 }
 
-fn plan_batch_chunks(desired: &BTreeSet<IpAddr>) -> Vec<(usize, Vec<IpAddr>)> {
+#[cfg(test)]
+fn parse_remote_addresses(remote: &str) -> BTreeSet<IpAddr> {
+    parse_remote_entries(remote)
+        .into_iter()
+        .filter(Network::is_host)
+        .map(|net| net.base())
+        .collect()
+}
+
+fn plan_batch_chunks(
+    desired: &BTreeSet<IpAddr>,
+    desired_networks: &BTreeSet<Network>,
+) -> Vec<(usize, Vec<Network>)> {
+    let mut combined = BTreeSet::new();
+    for &ip in desired {
+        combined.insert(Network::from_ip(ip));
+    }
+    for &net in desired_networks {
+        combined.insert(net);
+    }
     let mut v4 = Vec::new();
     let mut v6 = Vec::new();
-    for &ip in desired {
-        match ip {
-            IpAddr::V4(_) => v4.push(ip),
-            IpAddr::V6(_) => v6.push(ip),
+    for net in combined {
+        if net.is_ipv4() {
+            v4.push(net);
+        } else {
+            v6.push(net);
         }
     }
     let mut chunks = Vec::new();
@@ -538,13 +568,13 @@ fn plan_batch_chunks(desired: &BTreeSet<IpAddr>) -> Vec<(usize, Vec<IpAddr>)> {
     chunks
 }
 
-fn format_remote_addresses(ips: &[IpAddr]) -> String {
+fn format_remote_addresses(entries: &[Network]) -> String {
     let mut out = String::new();
-    for (i, ip) in ips.iter().enumerate() {
+    for (i, entry) in entries.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        let _ = write!(&mut out, "{ip}");
+        let _ = write!(&mut out, "{entry}");
     }
     out
 }
@@ -556,10 +586,29 @@ fn is_valid_firewall_ip(ip: IpAddr) -> bool {
         && guard_core::normalize(ip) == ip
 }
 
+fn is_valid_firewall_network(net: Network) -> bool {
+    static RESTRICTED_RANGES: std::sync::LazyLock<Vec<Network>> = std::sync::LazyLock::new(|| {
+        [
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "224.0.0.0/4",
+            "::/128",
+            "::1/128",
+            "ff00::/8",
+        ]
+        .into_iter()
+        .map(|s| s.parse::<Network>().expect("valid static CIDR"))
+        .collect()
+    });
+    net.prefix() > 0 && !RESTRICTED_RANGES.iter().any(|r| net.overlaps(r))
+}
+
 struct ManagedRulesSnapshot {
     inbound_ips: BTreeSet<IpAddr>,
     outbound_ips: BTreeSet<IpAddr>,
-    batch_rules: BTreeMap<(RuleDirection, usize), BTreeSet<IpAddr>>,
+    inbound_networks: BTreeSet<Network>,
+    outbound_networks: BTreeSet<Network>,
+    batch_rules: BTreeMap<(RuleDirection, usize), BTreeSet<Network>>,
     corrupt_batch_names: Vec<String>,
     legacy_rule_names: Vec<String>,
 }
@@ -665,6 +714,8 @@ impl WindowsFirewall {
             let it: ComPtr<IEnumVariantVtbl> = enum_unk.query_interface(&IID_ENUM_VARIANT)?;
             let mut inbound_ips = BTreeSet::new();
             let mut outbound_ips = BTreeSet::new();
+            let mut inbound_networks = BTreeSet::new();
+            let mut outbound_networks = BTreeSet::new();
             let mut batch_rules = BTreeMap::new();
             let mut corrupt_batch_names = Vec::new();
             let mut legacy_rule_names = Vec::new();
@@ -705,13 +756,19 @@ impl WindowsFirewall {
                             |v| v.get_remote_addresses,
                             "INetFwRule::get_RemoteAddresses",
                         )?;
-                        let ips = parse_remote_addresses(&remote);
-                        let set = match dir {
-                            RuleDirection::Inbound => &mut inbound_ips,
-                            RuleDirection::Outbound => &mut outbound_ips,
+                        let entries = parse_remote_entries(&remote);
+                        let (ip_set, net_set) = match dir {
+                            RuleDirection::Inbound => (&mut inbound_ips, &mut inbound_networks),
+                            RuleDirection::Outbound => (&mut outbound_ips, &mut outbound_networks),
                         };
-                        set.extend(ips.iter().copied());
-                        batch_rules.insert((dir, idx), ips);
+                        for &entry in &entries {
+                            if entry.is_host() {
+                                ip_set.insert(entry.base());
+                            } else {
+                                net_set.insert(entry);
+                            }
+                        }
+                        batch_rules.insert((dir, idx), entries);
                     } else {
                         corrupt_batch_names.push(name);
                     }
@@ -728,6 +785,8 @@ impl WindowsFirewall {
             Ok(ManagedRulesSnapshot {
                 inbound_ips,
                 outbound_ips,
+                inbound_networks,
+                outbound_networks,
                 batch_rules,
                 corrupt_batch_names,
                 legacy_rule_names,
@@ -755,6 +814,38 @@ impl WindowsFirewall {
     pub fn all_managed_ips(&self) -> Result<BTreeSet<IpAddr>> {
         let (inbound, outbound) = self.audit_details()?;
         Ok(inbound.union(&outbound).copied().collect())
+    }
+
+    /// Returns CIDR networks that currently have BOTH Inbound and Outbound managed rules.
+    pub fn inventory_networks(&self) -> Result<BTreeSet<Network>> {
+        let snap = self.scan_managed_rules()?;
+        Ok(snap
+            .inbound_networks
+            .intersection(&snap.outbound_networks)
+            .copied()
+            .collect())
+    }
+
+    /// Returns the union of all CIDR networks that have any managed rule.
+    pub fn all_managed_networks(&self) -> Result<BTreeSet<Network>> {
+        let snap = self.scan_managed_rules()?;
+        Ok(snap
+            .inbound_networks
+            .union(&snap.outbound_networks)
+            .copied()
+            .collect())
+    }
+
+    /// Returns `true` if any managed firewall rule (IP, CIDR, batch, or legacy) still exists.
+    pub fn has_any_managed_rules(&self) -> Result<bool> {
+        let snap = self.scan_managed_rules()?;
+        Ok(!snap.inbound_ips.is_empty()
+            || !snap.outbound_ips.is_empty()
+            || !snap.inbound_networks.is_empty()
+            || !snap.outbound_networks.is_empty()
+            || !snap.batch_rules.is_empty()
+            || !snap.corrupt_batch_names.is_empty()
+            || !snap.legacy_rule_names.is_empty())
     }
 
     fn present_dir(&self, dir: RuleDirection, ip: IpAddr) -> Result<bool> {
@@ -841,11 +932,11 @@ impl WindowsFirewall {
         &mut self,
         dir: RuleDirection,
         idx: usize,
-        ips: &[IpAddr],
+        entries: &[Network],
         exists: bool,
     ) -> Result<()> {
         let name = dir.batch_rule_name(idx);
-        let remote_str = format_remote_addresses(ips);
+        let remote_str = format_remote_addresses(entries);
         if exists {
             let bname = BStr::from_str(&name)?;
             let mut rule_raw = ptr::null_mut();
@@ -880,15 +971,18 @@ impl WindowsFirewall {
     }
 
     /// Reconciles Windows Firewall using batched rules (`RustGuard-Batch-In-NNN` /
-    /// `RustGuard-Batch-Out-NNN`, up to `BATCH_CHUNK_SIZE` IPs per rule separated by IP
-    /// family). Migrates and removes any legacy per-IP rules automatically.
-    /// Does zero COM writes when `desired` already matches the applied firewall state.
+    /// `RustGuard-Batch-Out-NNN`, up to `BATCH_CHUNK_SIZE` entries per rule separated by IP
+    /// family). Supports both single IPs and CIDR subnets. Migrates and removes any legacy
+    /// per-IP rules automatically. Does zero COM writes when `desired` and `desired_networks`
+    /// already match the applied firewall state.
     pub fn sync_batched(
         &mut self,
         desired: &BTreeSet<IpAddr>,
+        desired_networks: &BTreeSet<Network>,
         applied: &mut BTreeSet<IpAddr>,
-    ) -> Vec<(IpAddr, anyhow::Error)> {
-        if self.batch_synced && desired == applied {
+        applied_networks: &mut BTreeSet<Network>,
+    ) -> Vec<(Network, anyhow::Error)> {
+        if self.batch_synced && desired == applied && desired_networks == applied_networks {
             return Vec::new();
         }
         let mut errors = Vec::new();
@@ -897,36 +991,54 @@ impl WindowsFirewall {
             if is_valid_firewall_ip(ip) {
                 valid_desired.insert(ip);
             } else {
-                errors.push((ip, anyhow!("invalid firewall source")));
+                errors.push((Network::from_ip(ip), anyhow!("invalid firewall source")));
             }
         }
+        let mut valid_networks = BTreeSet::new();
+        for &net in desired_networks {
+            if is_valid_firewall_network(net) {
+                if net.is_host() {
+                    valid_desired.insert(net.base());
+                } else {
+                    valid_networks.insert(net);
+                }
+            } else {
+                errors.push((net, anyhow!("invalid firewall network")));
+            }
+        }
+
+        let fallback_entry = || -> Network {
+            valid_desired
+                .iter()
+                .next()
+                .map(|&ip| Network::from_ip(ip))
+                .or_else(|| valid_networks.iter().next().copied())
+                .or_else(|| applied.iter().next().map(|&ip| Network::from_ip(ip)))
+                .or_else(|| applied_networks.iter().next().copied())
+                .unwrap_or_else(|| Network::from_ip(IpAddr::from([0, 0, 0, 0])))
+        };
 
         let snap = match self.scan_managed_rules() {
             Ok(s) => s,
             Err(e) => {
                 self.batch_synced = false;
-                let rep_ip = valid_desired
-                    .iter()
-                    .next()
-                    .or_else(|| applied.iter().next())
-                    .copied()
-                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
-                errors.push((rep_ip, e));
+                errors.push((fallback_entry(), e));
                 return errors;
             }
         };
 
-        let chunks = plan_batch_chunks(&valid_desired);
+        let chunks = plan_batch_chunks(&valid_desired, &valid_networks);
         let exact_batch_match = snap.legacy_rule_names.is_empty()
             && snap.corrupt_batch_names.is_empty()
             && snap.batch_rules.len() == chunks.len() * 2
-            && chunks.iter().all(|(idx, ips)| {
-                let expected: BTreeSet<IpAddr> = ips.iter().copied().collect();
+            && chunks.iter().all(|(idx, entries)| {
+                let expected: BTreeSet<Network> = entries.iter().copied().collect();
                 snap.batch_rules.get(&(RuleDirection::Inbound, *idx)) == Some(&expected)
                     && snap.batch_rules.get(&(RuleDirection::Outbound, *idx)) == Some(&expected)
             });
         if exact_batch_match {
             *applied = valid_desired;
+            *applied_networks = valid_networks;
             self.batch_synced = true;
             return errors;
         }
@@ -935,33 +1047,36 @@ impl WindowsFirewall {
         for corrupt_name in &snap.corrupt_batch_names {
             if let Err(e) = self.remove_rule_by_name(corrupt_name) {
                 all_ok = false;
-                let rep_ip = valid_desired
-                    .iter()
-                    .next()
-                    .copied()
-                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
-                errors.push((rep_ip, e));
+                errors.push((fallback_entry(), e));
             }
         }
 
         let prev_applied = applied.clone();
         let mut new_applied = BTreeSet::new();
-        for (idx, chunk_ips) in &chunks {
-            let chunk_set: BTreeSet<IpAddr> = chunk_ips.iter().copied().collect();
+        let mut new_applied_networks = BTreeSet::new();
+        for (idx, chunk_entries) in &chunks {
+            let chunk_set: BTreeSet<Network> = chunk_entries.iter().copied().collect();
             let mut chunk_ok = true;
             for dir in [RuleDirection::Inbound, RuleDirection::Outbound] {
                 let existing = snap.batch_rules.get(&(dir, *idx));
                 if existing == Some(&chunk_set) {
                     continue;
                 }
-                if let Err(e) = self.upsert_batch_rule(dir, *idx, chunk_ips, existing.is_some()) {
+                if let Err(e) = self.upsert_batch_rule(dir, *idx, chunk_entries, existing.is_some())
+                {
                     chunk_ok = false;
                     all_ok = false;
-                    errors.push((chunk_ips[0], e));
+                    errors.push((chunk_entries[0], e));
                 }
             }
             if chunk_ok {
-                new_applied.extend(chunk_ips.iter().copied());
+                for &entry in chunk_entries {
+                    if entry.is_host() {
+                        new_applied.insert(entry.base());
+                    } else {
+                        new_applied_networks.insert(entry);
+                    }
+                }
             }
         }
 
@@ -970,12 +1085,12 @@ impl WindowsFirewall {
                 let name = dir.batch_rule_name(idx);
                 if let Err(e) = self.remove_rule_by_name(&name) {
                     all_ok = false;
-                    let rep_ip = snap
+                    let rep = snap
                         .batch_rules
                         .get(&(dir, idx))
                         .and_then(|s| s.iter().next().copied())
-                        .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
-                    errors.push((rep_ip, e));
+                        .unwrap_or_else(fallback_entry);
+                    errors.push((rep, e));
                 }
             }
         }
@@ -983,10 +1098,10 @@ impl WindowsFirewall {
         for legacy_name in &snap.legacy_rule_names {
             if let Err(e) = self.remove_rule_by_name(legacy_name) {
                 all_ok = false;
-                let rep_ip = identify_rule(legacy_name)
-                    .map(|(_, ip)| ip)
-                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
-                errors.push((rep_ip, e));
+                let rep = identify_rule(legacy_name)
+                    .map(|(_, ip)| Network::from_ip(ip))
+                    .unwrap_or_else(fallback_entry);
+                errors.push((rep, e));
             }
         }
 
@@ -995,6 +1110,7 @@ impl WindowsFirewall {
         }
 
         *applied = new_applied;
+        *applied_networks = new_applied_networks;
         self.batch_synced = all_ok;
         errors
     }
@@ -1313,12 +1429,13 @@ mod tests {
 
     #[test]
     fn plan_batch_chunks_splits_and_separates_families() {
+        let empty_nets = BTreeSet::new();
         // 0 IPs
-        assert!(plan_batch_chunks(&BTreeSet::new()).is_empty());
+        assert!(plan_batch_chunks(&BTreeSet::new(), &empty_nets).is_empty());
 
         // 1 IP
         let one = BTreeSet::from(["192.0.2.1".parse::<IpAddr>().unwrap()]);
-        let chunks = plan_batch_chunks(&one);
+        let chunks = plan_batch_chunks(&one, &empty_nets);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].0, 0);
         assert_eq!(chunks[0].1.len(), 1);
@@ -1327,7 +1444,7 @@ mod tests {
         let v4_500: BTreeSet<IpAddr> = (1..=500u32)
             .map(|i| IpAddr::from([198, 18, (i / 256) as u8, (i % 256) as u8]))
             .collect();
-        let chunks = plan_batch_chunks(&v4_500);
+        let chunks = plan_batch_chunks(&v4_500, &empty_nets);
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].0, 0);
         assert_eq!(chunks[0].1.len(), 500);
@@ -1335,7 +1452,7 @@ mod tests {
         // 501 IPv4 -> 2 chunks (500 + 1)
         let mut v4_501 = v4_500.clone();
         v4_501.insert(IpAddr::from([198, 19, 0, 1]));
-        let chunks = plan_batch_chunks(&v4_501);
+        let chunks = plan_batch_chunks(&v4_501, &empty_nets);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].0, 0);
         assert_eq!(chunks[0].1.len(), 500);
@@ -1348,14 +1465,59 @@ mod tests {
         mixed.insert("192.0.2.2".parse().unwrap());
         mixed.insert("2001:db8::1".parse().unwrap());
         mixed.insert("2001:db8::2".parse().unwrap());
-        let chunks = plan_batch_chunks(&mixed);
+        let chunks = plan_batch_chunks(&mixed, &empty_nets);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].0, 0);
-        assert!(chunks[0].1.iter().all(IpAddr::is_ipv4));
+        assert!(chunks[0].1.iter().all(Network::is_ipv4));
         assert_eq!(chunks[0].1.len(), 2);
         assert_eq!(chunks[1].0, 1);
-        assert!(chunks[1].1.iter().all(IpAddr::is_ipv6));
+        assert!(chunks[1].1.iter().all(|n| !n.is_ipv4()));
         assert_eq!(chunks[1].1.len(), 2);
+    }
+
+    #[test]
+    fn parse_remote_entries_and_batch_chunks_support_mixed_ips_and_cidrs() {
+        // Windows Firewall returns IPv4 CIDRs as IP/netmask (e.g. 1.10.16.0/255.255.240.0)
+        // and IPv6 CIDRs as prefix length (e.g. 2001:db8::/32).
+        let parsed = parse_remote_entries(
+            "192.0.2.1/255.255.255.255, 1.10.16.0/255.255.240.0, 5.188.86.0/24, 2001:db8::/32, 2001:db8::9/128, *, LocalSubnet, 0.0.0.0/0, 0.0.0.0/0.0.0.0, ::/0, 1.2.3.0/255.0.255.0",
+        );
+        assert_eq!(
+            parsed,
+            BTreeSet::from([
+                "192.0.2.1".parse::<Network>().unwrap(),
+                "1.10.16.0/20".parse::<Network>().unwrap(),
+                "5.188.86.0/24".parse::<Network>().unwrap(),
+                "2001:db8::/32".parse::<Network>().unwrap(),
+                "2001:db8::9".parse::<Network>().unwrap(),
+            ])
+        );
+
+        let ips = BTreeSet::from([
+            "198.51.100.1".parse::<IpAddr>().unwrap(),
+            "2001:db8::9".parse::<IpAddr>().unwrap(),
+        ]);
+        let nets = BTreeSet::from([
+            "1.10.16.0/20".parse::<Network>().unwrap(),
+            "5.188.86.0/24".parse::<Network>().unwrap(),
+            "2001:db8::/32".parse::<Network>().unwrap(),
+        ]);
+        let chunks = plan_batch_chunks(&ips, &nets);
+        assert_eq!(chunks.len(), 2);
+        // Chunk 0: IPv4 hosts + IPv4 CIDRs
+        assert_eq!(chunks[0].0, 0);
+        assert!(chunks[0].1.iter().all(Network::is_ipv4));
+        assert_eq!(
+            format_remote_addresses(&chunks[0].1),
+            "1.10.16.0/20,5.188.86.0/24,198.51.100.1"
+        );
+        // Chunk 1: IPv6 hosts + IPv6 CIDRs
+        assert_eq!(chunks[1].0, 1);
+        assert!(chunks[1].1.iter().all(|n| !n.is_ipv4()));
+        assert_eq!(
+            format_remote_addresses(&chunks[1].1),
+            "2001:db8::/32,2001:db8::9"
+        );
     }
 
     #[test]

@@ -10,13 +10,35 @@ pub fn normalize(ip: IpAddr) -> IpAddr {
 }
 
 /// A host or CIDR range. Native IPv6 ranges never match IPv4 sources.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Network {
     base: IpAddr,
     prefix: u8,
 }
 
 impl Network {
+    pub fn from_ip(ip: IpAddr) -> Self {
+        let base = normalize(ip);
+        let prefix = if base.is_ipv4() { 32 } else { 128 };
+        Self { base, prefix }
+    }
+
+    pub fn base(&self) -> IpAddr {
+        self.base
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    pub fn is_ipv4(&self) -> bool {
+        self.base.is_ipv4()
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.prefix == if self.base.is_ipv4() { 32 } else { 128 }
+    }
+
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.base, normalize(ip)) {
             (IpAddr::V4(a), IpAddr::V4(b)) => {
@@ -27,6 +49,11 @@ impl Network {
             }
             _ => false,
         }
+    }
+
+    /// Returns `true` if `self` and `other` share at least one IP address.
+    pub fn overlaps(&self, other: &Network) -> bool {
+        self.contains(other.base) || other.contains(self.base)
     }
 }
 

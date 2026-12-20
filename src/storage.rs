@@ -572,6 +572,7 @@ impl Store {
         &mut self,
         allow: &[String],
         deny: &BTreeMap<String, Option<u64>>,
+        deny_networks: &BTreeMap<String, Option<u64>>,
     ) -> Result<()> {
         let mut valid_allow = BTreeSet::new();
         for entry in allow {
@@ -582,6 +583,17 @@ impl Store {
         }
 
         let mut valid_deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        let merge_expiry = |map: &mut BTreeMap<String, Option<u64>>, key: String, expires: Option<u64>| {
+            map.entry(key)
+                .and_modify(|prev| {
+                    *prev = match (*prev, expires) {
+                        (None, _) | (_, None) => None,
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                    };
+                })
+                .or_insert(expires);
+        };
+
         for (addr, &expires) in deny {
             if expires == Some(0) {
                 return Err(Error::ToSqlConversionFailure(
@@ -597,16 +609,19 @@ impl Store {
                     format!("refusing restricted central deny address: {ip}").into(),
                 ));
             }
-            let key = ip.to_string();
-            valid_deny
-                .entry(key)
-                .and_modify(|prev| {
-                    *prev = match (*prev, expires) {
-                        (None, _) | (_, None) => None,
-                        (Some(a), Some(b)) => Some(a.max(b)),
-                    };
-                })
-                .or_insert(expires);
+            merge_expiry(&mut valid_deny, ip.to_string(), expires);
+        }
+
+        for (cidr, &expires) in deny_networks {
+            if expires == Some(0) {
+                return Err(Error::ToSqlConversionFailure(
+                    format!("invalid central deny network expiry 0 for {cidr}").into(),
+                ));
+            }
+            let net = validate_central_deny_network(cidr).map_err(|msg| {
+                Error::ToSqlConversionFailure(msg.into())
+            })?;
+            merge_expiry(&mut valid_deny, net.to_string(), expires);
         }
 
         let tx = self
@@ -644,6 +659,15 @@ impl Store {
                     .parse()
                     .map_err(|e: &str| Error::FromSqlConversionFailure(1, Type::Text, e.into()))?;
                 lists.allow.push(net);
+            } else if value.contains('/') {
+                let net = validate_central_deny_network(&value).map_err(|msg| {
+                    Error::FromSqlConversionFailure(1, Type::Text, msg.into())
+                })?;
+                if net.is_host() {
+                    lists.deny.insert(net.base(), row.get(2)?);
+                } else {
+                    lists.deny_networks.insert(net, row.get(2)?);
+                }
             } else {
                 let raw_ip: IpAddr = value
                     .parse()
@@ -694,6 +718,34 @@ impl Store {
         })?;
         rows.collect()
     }
+}
+
+fn validate_central_deny_network(raw: &str) -> std::result::Result<guard_core::Network, String> {
+    static RESTRICTED_RANGES: std::sync::LazyLock<Vec<guard_core::Network>> =
+        std::sync::LazyLock::new(|| {
+            [
+                "0.0.0.0/8",
+                "127.0.0.0/8",
+                "224.0.0.0/4",
+                "::/128",
+                "::1/128",
+                "ff00::/8",
+            ]
+            .into_iter()
+            .map(|s| s.parse::<guard_core::Network>().expect("valid static CIDR"))
+            .collect()
+        });
+    let net: guard_core::Network = raw
+        .trim()
+        .parse()
+        .map_err(|e: &str| format!("invalid central deny network {raw}: {e}"))?;
+    if net.prefix() == 0 {
+        return Err(format!("refusing /0 central deny network: {net}"));
+    }
+    if RESTRICTED_RANGES.iter().any(|r| net.overlaps(r)) {
+        return Err(format!("refusing restricted central deny network: {net}"));
+    }
+    Ok(net)
 }
 
 #[cfg(test)]
@@ -980,7 +1032,7 @@ mod tests {
         deny.insert("::ffff:198.51.100.3".into(), Some(150));
         deny.insert("198.51.100.3".into(), Some(200));
         deny.insert("2001:db8::9".into(), None);
-        db.replace_central_lists(&allow, &deny)?;
+        db.replace_central_lists(&allow, &deny, &BTreeMap::new())?;
 
         let cached = db.central_lists(199)?;
         assert_eq!(cached.allow, vec!["192.0.2.0/24".parse().unwrap()]);
@@ -1015,15 +1067,15 @@ mod tests {
             let mut bad_deny = BTreeMap::new();
             bad_deny.insert(bad_ip.into(), None);
             assert!(
-                db.replace_central_lists(&[], &bad_deny).is_err(),
+                db.replace_central_lists(&[], &bad_deny, &BTreeMap::new()).is_err(),
                 "expected reject for deny={bad_ip}"
             );
         }
         let mut zero_exp = BTreeMap::new();
         zero_exp.insert("198.51.100.4".into(), Some(0));
-        assert!(db.replace_central_lists(&[], &zero_exp).is_err());
+        assert!(db.replace_central_lists(&[], &zero_exp, &BTreeMap::new()).is_err());
         assert!(
-            db.replace_central_lists(&["::1/129".into()], &BTreeMap::new())
+            db.replace_central_lists(&["::1/129".into()], &BTreeMap::new(), &BTreeMap::new())
                 .is_err()
         );
         // Existing cache must still be intact after all rejected updates
@@ -1071,6 +1123,69 @@ mod tests {
         assert_eq!(batch2[0].1["ip"], "203.0.113.2");
 
         assert!(db.events_since_seq(3, 10)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn central_deny_networks_store_read_expire_and_reject_restricted() -> Result<()> {
+        let mut db = Store::open(Path::new(":memory:"))?;
+
+        let mut deny = BTreeMap::new();
+        deny.insert("203.0.113.10".into(), None);
+
+        let mut deny_nets = BTreeMap::new();
+        deny_nets.insert("1.10.16.0/20".into(), Some(500));
+        deny_nets.insert("5.188.86.15/24".into(), None); // canonicalizes to 5.188.86.0/24
+        deny_nets.insert("2001:db8::/32".into(), Some(600));
+        deny_nets.insert("198.51.100.9/32".into(), None); // /32 normalizes to single host
+
+        db.replace_central_lists(&["192.0.2.0/24".into()], &deny, &deny_nets)?;
+
+        let cached = db.central_lists(499)?;
+        assert_eq!(cached.deny.len(), 2);
+        assert!(cached.deny.contains_key(&"203.0.113.10".parse().unwrap()));
+        assert!(cached.deny.contains_key(&"198.51.100.9".parse().unwrap()));
+        assert_eq!(cached.deny_networks.len(), 3);
+        assert_eq!(
+            cached.deny_networks.get(&"1.10.16.0/20".parse().unwrap()),
+            Some(&Some(500))
+        );
+        assert_eq!(
+            cached.deny_networks.get(&"5.188.86.0/24".parse().unwrap()),
+            Some(&None)
+        );
+        assert_eq!(
+            cached.deny_networks.get(&"2001:db8::/32".parse().unwrap()),
+            Some(&Some(600))
+        );
+
+        // At now=500, 1.10.16.0/20 expires while permanent 5.188.86.0/24 and 2001:db8::/32 remain
+        let after = db.central_lists(500)?;
+        assert_eq!(after.deny_networks.len(), 2);
+        assert!(!after.deny_networks.contains_key(&"1.10.16.0/20".parse().unwrap()));
+        assert!(after.deny_networks.contains_key(&"5.188.86.0/24".parse().unwrap()));
+        assert!(after.deny_networks.contains_key(&"2001:db8::/32".parse().unwrap()));
+
+        // Restricted CIDRs must be rejected without corrupting existing cache
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "224.0.0.0/4",
+            "::1/128",
+            "ff00::/8",
+            "not-a-cidr/24",
+        ] {
+            let mut bad_nets = BTreeMap::new();
+            bad_nets.insert(bad.into(), None);
+            assert!(
+                db.replace_central_lists(&[], &BTreeMap::new(), &bad_nets)
+                    .is_err(),
+                "expected reject for deny_network={bad}"
+            );
+        }
+        assert_eq!(db.central_lists(500)?.deny_networks.len(), 2);
         Ok(())
     }
 
