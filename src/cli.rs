@@ -107,13 +107,13 @@ enum Command {
     },
     /// Reset a protocol's runtime overrides back to TOML defaults.
     ResetProtocol {
-        /// Protocol name (e.g. rdp, openssh, http) or index (0..12).
+        /// Protocol name (e.g. rdp, openssh, http) or index (0..13).
         #[arg(value_parser = parse_protocol_index)]
         protocol: usize,
     },
     /// Test a protocol's log file readability and regex/built-in IP extraction.
     TestPattern {
-        /// Protocol name (e.g. rdp, openssh, http) or index (0..12).
+        /// Protocol name (e.g. rdp, openssh, http) or index (0..13).
         #[arg(value_parser = parse_protocol_index)]
         protocol: usize,
         /// Local log file path (supports {yyyyMMdd} and {yyMMdd}).
@@ -341,7 +341,11 @@ fn parse_protocol_index(s: &str) -> Result<usize, String> {
                 .iter()
                 .map(|&p| crate::storage::label(p))
                 .collect();
-            format!("unknown protocol '{s}' (expected 0..12 or one of: {})", names.join(", "))
+            format!(
+                "unknown protocol '{s}' (expected 0..{} or one of: {})",
+                Protocol::ALL.len() - 1,
+                names.join(", ")
+            )
         })
 }
 
@@ -948,7 +952,7 @@ mod tests {
     fn service_management_subcommands_parse() {
         assert!(matches!(
             parse("svc bootstrap C:\\Guard\\guard.toml").command,
-            Command::Svc(Svc::Bootstrap { config }) if config == PathBuf::from(r"C:\Guard\guard.toml")
+            Command::Svc(Svc::Bootstrap { config }) if config == std::path::Path::new(r"C:\Guard\guard.toml")
         ));
         assert!(matches!(
             parse("svc install C:\\Guard\\guard.toml").command,
@@ -1124,7 +1128,7 @@ mod tests {
             "snapshot --limit 0",
             "snapshot --limit 1001",
             "mode invalid",
-            "reset-protocol 13",
+            "reset-protocol 14",
             "reset-protocol unknown",
             "test-pattern 99",
             "block 192.0.2.1 --seconds 0",

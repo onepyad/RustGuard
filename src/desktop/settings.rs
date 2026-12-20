@@ -97,7 +97,7 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 fn events(index: usize) -> bool {
-    matches!(index, 0 | 6 | 7 | 9 | 12)
+    matches!(index, 0 | 6 | 7 | 9 | 12 | 13)
 }
 
 fn traffic_capable(index: usize) -> bool {
@@ -206,6 +206,8 @@ pub(crate) fn telemetry_summary(index: usize, module: &Value) -> String {
         line.push_str(&format!(
             "\nEvent Log: Security 4625 + RdpCoreTS/Operational 140 (NLA — {nla})"
         ));
+    } else if index == 13 {
+        line.push_str("\nEvent Log: Security 4625 (LogonType 3 / NTLM)");
     }
     line
 }
@@ -454,9 +456,9 @@ impl Form {
         if self.enabled && !is_traffic_only && !has_log_source && !events(self.index) {
             return Err("Выберите журнал или папку логов на компьютере службы.".into());
         }
-        if self.enabled && matches!(self.index, 0 | 12) && has_log_source && pattern.is_none() {
+        if self.enabled && matches!(self.index, 0 | 12 | 13) && has_log_source && pattern.is_none() {
             return Err(
-                "Для чтения RDP или VPN из файла задайте шаблон с группой (?P<ip>…).".into(),
+                "Для чтения RDP, VPN или SMB из файла задайте шаблон с группой (?P<ip>…).".into(),
             );
         }
         if self.enabled && self.index == 10 && pattern.is_none() {
@@ -1016,6 +1018,8 @@ fn init(h: HWND, c: &Context<'_>) {
             0,
             if c.index == 0 {
                 "Пусто = Windows Event Log (Security 4625 + RdpCoreTS 140), либо файл/папка."
+            } else if c.index == 13 {
+                "Пусто = Windows Event Log (Security 4625, LogonType 3 / NTLM), либо файл/папка."
             } else if events(c.index) {
                 "Оставьте пустым для журнала событий Windows или выберите файл/папку."
             } else {
@@ -1541,8 +1545,8 @@ mod tests {
 
     #[test]
     fn defaults_for_each_source() {
-        for i in 0..13 {
-            assert_eq!(form(i).validate().is_ok(), [0, 6, 7, 9, 12].contains(&i));
+        for i in 0..14 {
+            assert_eq!(form(i).validate().is_ok(), [0, 6, 7, 9, 12, 13].contains(&i));
         }
     }
 

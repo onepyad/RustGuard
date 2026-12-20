@@ -4,8 +4,9 @@
 use anyhow::{Result, anyhow, bail, ensure};
 use guard_core::Firewall;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::c_void,
+    fmt::Write as _,
     marker::PhantomData,
     net::IpAddr,
     ptr::{self, NonNull},
@@ -29,6 +30,11 @@ use windows_sys::{
 
 const INBOUND_PREFIX: &str = "GuardObserver.Inbound.v1.";
 const OUTBOUND_PREFIX: &str = "GuardObserver.Outbound.v1.";
+const LEGACY_RG_INBOUND_PREFIX: &str = "RustGuard-In-";
+const LEGACY_RG_OUTBOUND_PREFIX: &str = "RustGuard-Out-";
+const BATCH_INBOUND_PREFIX: &str = "RustGuard-Batch-In-";
+const BATCH_OUTBOUND_PREFIX: &str = "RustGuard-Batch-Out-";
+const BATCH_CHUNK_SIZE: usize = 500;
 const OWNER: &str = "GuardObserver managed rule 91e26ab3-f331-4710-a92d-331558a366fb";
 
 // Windows Firewall COM CLSIDs / IIDs.
@@ -411,7 +417,7 @@ fn check_hr(hr: HRESULT, op: &str) -> Result<()> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum RuleDirection {
     Inbound,
     Outbound,
@@ -425,6 +431,20 @@ impl RuleDirection {
         }
     }
 
+    fn legacy_rg_prefix(self) -> &'static str {
+        match self {
+            Self::Inbound => LEGACY_RG_INBOUND_PREFIX,
+            Self::Outbound => LEGACY_RG_OUTBOUND_PREFIX,
+        }
+    }
+
+    fn batch_prefix(self) -> &'static str {
+        match self {
+            Self::Inbound => BATCH_INBOUND_PREFIX,
+            Self::Outbound => BATCH_OUTBOUND_PREFIX,
+        }
+    }
+
     fn fw_dir(self) -> i32 {
         match self {
             Self::Inbound => NET_FW_RULE_DIR_IN,
@@ -435,16 +455,113 @@ impl RuleDirection {
     fn rule_name(self, ip: IpAddr) -> String {
         format!("{}{ip}", self.prefix())
     }
+
+    fn batch_rule_name(self, idx: usize) -> String {
+        format!("{}{idx:03}", self.batch_prefix())
+    }
 }
 
 fn identify_rule(value: &str) -> Option<(RuleDirection, IpAddr)> {
     for dir in [RuleDirection::Inbound, RuleDirection::Outbound] {
-        if let Some(rest) = value.strip_prefix(dir.prefix()) {
-            let ip = rest.parse().ok()?;
-            return (dir.rule_name(ip) == value).then_some((dir, ip));
+        for prefix in [dir.prefix(), dir.legacy_rg_prefix()] {
+            if let Some(rest) = value.strip_prefix(prefix) {
+                let ip: IpAddr = rest.parse().ok()?;
+                return (format!("{prefix}{ip}") == value).then_some((dir, ip));
+            }
         }
     }
     None
+}
+
+fn identify_batch_rule(value: &str) -> Option<(RuleDirection, usize)> {
+    for dir in [RuleDirection::Inbound, RuleDirection::Outbound] {
+        if let Some(rest) = value.strip_prefix(dir.batch_prefix()) {
+            if rest.len() < 3 || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let idx: usize = rest.parse().ok()?;
+            return (dir.batch_rule_name(idx) == value).then_some((dir, idx));
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn is_batch_rule_name(value: &str) -> bool {
+    identify_batch_rule(value).is_some()
+}
+
+fn parse_remote_addresses(remote: &str) -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    for raw_token in remote.split(',') {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((addr, mask)) = token.split_once('/') {
+            let Ok(ip) = addr.trim().parse::<IpAddr>() else {
+                continue;
+            };
+            let mask = mask.trim();
+            let valid_host_mask = match ip {
+                IpAddr::V4(_) => matches!(mask, "32" | "255.255.255.255"),
+                IpAddr::V6(_) => mask == "128",
+            };
+            if valid_host_mask {
+                out.insert(guard_core::normalize(ip));
+            }
+        } else if let Ok(ip) = token.parse::<IpAddr>() {
+            out.insert(guard_core::normalize(ip));
+        }
+    }
+    out
+}
+
+fn plan_batch_chunks(desired: &BTreeSet<IpAddr>) -> Vec<(usize, Vec<IpAddr>)> {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for &ip in desired {
+        match ip {
+            IpAddr::V4(_) => v4.push(ip),
+            IpAddr::V6(_) => v6.push(ip),
+        }
+    }
+    let mut chunks = Vec::new();
+    for slice in v4.chunks(BATCH_CHUNK_SIZE) {
+        let idx = chunks.len();
+        chunks.push((idx, slice.to_vec()));
+    }
+    for slice in v6.chunks(BATCH_CHUNK_SIZE) {
+        let idx = chunks.len();
+        chunks.push((idx, slice.to_vec()));
+    }
+    chunks
+}
+
+fn format_remote_addresses(ips: &[IpAddr]) -> String {
+    let mut out = String::new();
+    for (i, ip) in ips.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(&mut out, "{ip}");
+    }
+    out
+}
+
+fn is_valid_firewall_ip(ip: IpAddr) -> bool {
+    !ip.is_loopback()
+        && !ip.is_multicast()
+        && !ip.is_unspecified()
+        && guard_core::normalize(ip) == ip
+}
+
+struct ManagedRulesSnapshot {
+    inbound_ips: BTreeSet<IpAddr>,
+    outbound_ips: BTreeSet<IpAddr>,
+    batch_rules: BTreeMap<(RuleDirection, usize), BTreeSet<IpAddr>>,
+    corrupt_batch_names: Vec<String>,
+    legacy_rule_names: Vec<String>,
 }
 
 // COM initialization belongs to the current thread. Release interfaces first.
@@ -459,6 +576,7 @@ impl Drop for Apartment {
 pub struct WindowsFirewall {
     policy: ComPtr<INetFwPolicy2Vtbl>,
     rules: ComPtr<INetFwRulesVtbl>,
+    batch_synced: bool,
     _apartment: Apartment,
 }
 
@@ -492,9 +610,14 @@ impl WindowsFirewall {
             Ok(Self {
                 policy,
                 rules,
+                batch_synced: false,
                 _apartment: apartment,
             })
         }
+    }
+
+    pub fn invalidate_batch_cache(&mut self) {
+        self.batch_synced = false;
     }
 
     /// Queries Windows Firewall enabled state for each profile, returning
@@ -529,8 +652,7 @@ impl WindowsFirewall {
         Ok((domain, private, public))
     }
 
-    /// Enumerates all managed firewall rules, returning `(inbound_ips, outbound_ips)`.
-    pub fn audit_details(&self) -> Result<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)> {
+    fn scan_managed_rules(&self) -> Result<ManagedRulesSnapshot> {
         // SAFETY: all COM calls stay on the owning thread. Each VARIANT is initialized,
         // scoped to its iteration, and released via VariantClear after querying INetFwRule.
         unsafe {
@@ -541,8 +663,11 @@ impl WindowsFirewall {
             )?;
             let enum_unk: ComPtr<IUnknown_Vtbl> = ComPtr::from_raw(enum_raw)?;
             let it: ComPtr<IEnumVariantVtbl> = enum_unk.query_interface(&IID_ENUM_VARIANT)?;
-            let mut inbound = BTreeSet::new();
-            let mut outbound = BTreeSet::new();
+            let mut inbound_ips = BTreeSet::new();
+            let mut outbound_ips = BTreeSet::new();
+            let mut batch_rules = BTreeMap::new();
+            let mut corrupt_batch_names = Vec::new();
+            let mut legacy_rule_names = Vec::new();
             loop {
                 let mut value = VariantGuard::new();
                 let mut fetched = 0u32;
@@ -569,19 +694,52 @@ impl WindowsFirewall {
                     "INetFwRule QueryInterface",
                 )?;
                 let rule: ComPtr<INetFwRuleVtbl> = ComPtr::from_raw(rule_raw)?;
-                if let Some((dir, ip)) =
-                    identify_rule(&rule_bstr(&rule, |v| v.get_name, "get_Name")?)
-                {
-                    verify(&rule, dir, ip)?;
+                let name = rule_bstr(&rule, |v| v.get_name, "INetFwRule::get_Name")?;
+                if let Some((dir, idx)) = identify_batch_rule(&name) {
+                    let desc =
+                        rule_bstr(&rule, |v| v.get_description, "INetFwRule::get_Description")?;
+                    ensure!(desc == OWNER, "refusing foreign batch rule {name}");
+                    if verify_batch_properties(&rule, dir)? {
+                        let remote = rule_bstr(
+                            &rule,
+                            |v| v.get_remote_addresses,
+                            "INetFwRule::get_RemoteAddresses",
+                        )?;
+                        let ips = parse_remote_addresses(&remote);
+                        let set = match dir {
+                            RuleDirection::Inbound => &mut inbound_ips,
+                            RuleDirection::Outbound => &mut outbound_ips,
+                        };
+                        set.extend(ips.iter().copied());
+                        batch_rules.insert((dir, idx), ips);
+                    } else {
+                        corrupt_batch_names.push(name);
+                    }
+                } else if let Some((dir, ip)) = identify_rule(&name) {
+                    verify_legacy(&rule, &name, dir, ip)?;
                     let set = match dir {
-                        RuleDirection::Inbound => &mut inbound,
-                        RuleDirection::Outbound => &mut outbound,
+                        RuleDirection::Inbound => &mut inbound_ips,
+                        RuleDirection::Outbound => &mut outbound_ips,
                     };
-                    ensure!(set.insert(ip), "ambiguous rule name for {ip}");
+                    set.insert(ip);
+                    legacy_rule_names.push(name);
                 }
             }
-            Ok((inbound, outbound))
+            Ok(ManagedRulesSnapshot {
+                inbound_ips,
+                outbound_ips,
+                batch_rules,
+                corrupt_batch_names,
+                legacy_rule_names,
+            })
         }
+    }
+
+    /// Enumerates all managed firewall rules (both batch and legacy per-IP),
+    /// returning `(inbound_ips, outbound_ips)`.
+    pub fn audit_details(&self) -> Result<(BTreeSet<IpAddr>, BTreeSet<IpAddr>)> {
+        let snap = self.scan_managed_rules()?;
+        Ok((snap.inbound_ips, snap.outbound_ips))
     }
 
     /// Returns IPs that currently have BOTH Inbound and Outbound managed rules.
@@ -616,13 +774,10 @@ impl WindowsFirewall {
         Ok(true)
     }
 
-    fn add_rule(&mut self, dir: RuleDirection, ip: IpAddr) -> Result<()> {
-        if self.present_dir(dir, ip)? {
-            return Ok(());
-        }
-        let rule_name = BStr::from_str(&dir.rule_name(ip))?;
+    fn create_rule_raw(&mut self, name: &str, dir: RuleDirection, remote_addrs: &str) -> Result<()> {
+        let rule_name = BStr::from_str(name)?;
         let rule_desc = BStr::from_str(OWNER)?;
-        let rule_remote = BStr::from_str(&ip.to_string())?;
+        let rule_remote = BStr::from_str(remote_addrs)?;
         let rule_iface_types = BStr::from_str("All")?;
         // SAFETY: initialize a new detached rule entirely before publishing it.
         unsafe {
@@ -682,6 +837,175 @@ impl WindowsFirewall {
         Ok(())
     }
 
+    fn upsert_batch_rule(
+        &mut self,
+        dir: RuleDirection,
+        idx: usize,
+        ips: &[IpAddr],
+        exists: bool,
+    ) -> Result<()> {
+        let name = dir.batch_rule_name(idx);
+        let remote_str = format_remote_addresses(ips);
+        if exists {
+            let bname = BStr::from_str(&name)?;
+            let mut rule_raw = ptr::null_mut();
+            // SAFETY: `bname` is a valid BSTR alive for the duration of `Item`.
+            let hr = unsafe {
+                (self.rules.vtbl().item)(self.rules.as_raw(), bname.as_raw(), &mut rule_raw)
+            };
+            if hr != HRESULT_FILE_NOT_FOUND {
+                check_hr(hr, "INetFwRules::Item")?;
+                // SAFETY: `Item` succeeded and populated `rule_raw` with an owned `INetFwRule`.
+                let rule: ComPtr<INetFwRuleVtbl> = unsafe { ComPtr::from_raw(rule_raw)? };
+                let remote_bstr = BStr::from_str(&remote_str)?;
+                // SAFETY: `rule` is a live `INetFwRule` bound to the firewall store.
+                let put_hr = unsafe {
+                    (rule.vtbl().put_remote_addresses)(rule.as_raw(), remote_bstr.as_raw())
+                };
+                check_hr(put_hr, "INetFwRule::put_RemoteAddresses")?;
+                return Ok(());
+            }
+        }
+        self.create_rule_raw(&name, dir, &remote_str)
+    }
+
+    fn remove_rule_by_name(&mut self, name: &str) -> Result<()> {
+        let canonical = BStr::from_str(name)?;
+        // SAFETY: `canonical` is a valid BSTR alive for the duration of `Remove`.
+        let hr = unsafe { (self.rules.vtbl().remove)(self.rules.as_raw(), canonical.as_raw()) };
+        if hr == HRESULT_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        check_hr(hr, "INetFwRules::Remove")
+    }
+
+    /// Reconciles Windows Firewall using batched rules (`RustGuard-Batch-In-NNN` /
+    /// `RustGuard-Batch-Out-NNN`, up to `BATCH_CHUNK_SIZE` IPs per rule separated by IP
+    /// family). Migrates and removes any legacy per-IP rules automatically.
+    /// Does zero COM writes when `desired` already matches the applied firewall state.
+    pub fn sync_batched(
+        &mut self,
+        desired: &BTreeSet<IpAddr>,
+        applied: &mut BTreeSet<IpAddr>,
+    ) -> Vec<(IpAddr, anyhow::Error)> {
+        if self.batch_synced && desired == applied {
+            return Vec::new();
+        }
+        let mut errors = Vec::new();
+        let mut valid_desired = BTreeSet::new();
+        for &ip in desired {
+            if is_valid_firewall_ip(ip) {
+                valid_desired.insert(ip);
+            } else {
+                errors.push((ip, anyhow!("invalid firewall source")));
+            }
+        }
+
+        let snap = match self.scan_managed_rules() {
+            Ok(s) => s,
+            Err(e) => {
+                self.batch_synced = false;
+                let rep_ip = valid_desired
+                    .iter()
+                    .next()
+                    .or_else(|| applied.iter().next())
+                    .copied()
+                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+                errors.push((rep_ip, e));
+                return errors;
+            }
+        };
+
+        let chunks = plan_batch_chunks(&valid_desired);
+        let exact_batch_match = snap.legacy_rule_names.is_empty()
+            && snap.corrupt_batch_names.is_empty()
+            && snap.batch_rules.len() == chunks.len() * 2
+            && chunks.iter().all(|(idx, ips)| {
+                let expected: BTreeSet<IpAddr> = ips.iter().copied().collect();
+                snap.batch_rules.get(&(RuleDirection::Inbound, *idx)) == Some(&expected)
+                    && snap.batch_rules.get(&(RuleDirection::Outbound, *idx)) == Some(&expected)
+            });
+        if exact_batch_match {
+            *applied = valid_desired;
+            self.batch_synced = true;
+            return errors;
+        }
+
+        let mut all_ok = true;
+        for corrupt_name in &snap.corrupt_batch_names {
+            if let Err(e) = self.remove_rule_by_name(corrupt_name) {
+                all_ok = false;
+                let rep_ip = valid_desired
+                    .iter()
+                    .next()
+                    .copied()
+                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+                errors.push((rep_ip, e));
+            }
+        }
+
+        let prev_applied = applied.clone();
+        let mut new_applied = BTreeSet::new();
+        for (idx, chunk_ips) in &chunks {
+            let chunk_set: BTreeSet<IpAddr> = chunk_ips.iter().copied().collect();
+            let mut chunk_ok = true;
+            for dir in [RuleDirection::Inbound, RuleDirection::Outbound] {
+                let existing = snap.batch_rules.get(&(dir, *idx));
+                if existing == Some(&chunk_set) {
+                    continue;
+                }
+                if let Err(e) = self.upsert_batch_rule(dir, *idx, chunk_ips, existing.is_some()) {
+                    chunk_ok = false;
+                    all_ok = false;
+                    errors.push((chunk_ips[0], e));
+                }
+            }
+            if chunk_ok {
+                new_applied.extend(chunk_ips.iter().copied());
+            }
+        }
+
+        for &(dir, idx) in snap.batch_rules.keys() {
+            if idx >= chunks.len() {
+                let name = dir.batch_rule_name(idx);
+                if let Err(e) = self.remove_rule_by_name(&name) {
+                    all_ok = false;
+                    let rep_ip = snap
+                        .batch_rules
+                        .get(&(dir, idx))
+                        .and_then(|s| s.iter().next().copied())
+                        .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+                    errors.push((rep_ip, e));
+                }
+            }
+        }
+
+        for legacy_name in &snap.legacy_rule_names {
+            if let Err(e) = self.remove_rule_by_name(legacy_name) {
+                all_ok = false;
+                let rep_ip = identify_rule(legacy_name)
+                    .map(|(_, ip)| ip)
+                    .unwrap_or_else(|| IpAddr::from([0, 0, 0, 0]));
+                errors.push((rep_ip, e));
+            }
+        }
+
+        for &ip in new_applied.difference(&prev_applied) {
+            let _ = drop_active_tcp_connections(ip);
+        }
+
+        *applied = new_applied;
+        self.batch_synced = all_ok;
+        errors
+    }
+
+    fn add_rule(&mut self, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+        if self.present_dir(dir, ip)? {
+            return Ok(());
+        }
+        self.create_rule_raw(&dir.rule_name(ip), dir, &ip.to_string())
+    }
+
     fn remove_rule(&mut self, dir: RuleDirection, ip: IpAddr) -> Result<()> {
         if self.present_dir(dir, ip)? {
             let canonical = BStr::from_str(&dir.rule_name(ip))?;
@@ -739,14 +1063,36 @@ fn exact(remote: &str, ip: IpAddr) -> bool {
     (!remote.contains('/') || valid) && addr.parse::<IpAddr>() == Ok(ip)
 }
 
-fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+fn verify_batch_properties(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection) -> Result<bool> {
+    let iface = rule_bstr(
+        rule,
+        |v| v.get_interface_types,
+        "INetFwRule::get_InterfaceTypes",
+    )?;
+    Ok(
+        rule_i32(rule, |v| v.get_profiles, "INetFwRule::get_Profiles")? == NET_FW_PROFILE2_ALL
+            && rule_i32(rule, |v| v.get_direction, "INetFwRule::get_Direction")? == dir.fw_dir()
+            && (iface.is_empty() || iface.eq_ignore_ascii_case("all"))
+            && rule_i32(rule, |v| v.get_action, "INetFwRule::get_Action")? == NET_FW_ACTION_BLOCK
+            && rule_i32(rule, |v| v.get_protocol, "INetFwRule::get_Protocol")?
+                == NET_FW_IP_PROTOCOL_ANY
+            && rule_enabled(rule)? == VARIANT_TRUE,
+    )
+}
+
+fn verify_legacy(
+    rule: &ComPtr<INetFwRuleVtbl>,
+    expected_name: &str,
+    dir: RuleDirection,
+    ip: IpAddr,
+) -> Result<()> {
     let iface = rule_bstr(
         rule,
         |v| v.get_interface_types,
         "INetFwRule::get_InterfaceTypes",
     )?;
     ensure!(
-        rule_bstr(rule, |v| v.get_name, "INetFwRule::get_Name")? == dir.rule_name(ip)
+        rule_bstr(rule, |v| v.get_name, "INetFwRule::get_Name")? == expected_name
             && rule_bstr(rule, |v| v.get_description, "INetFwRule::get_Description")? == OWNER
             && rule_i32(rule, |v| v.get_profiles, "INetFwRule::get_Profiles")?
                 == NET_FW_PROFILE2_ALL
@@ -767,6 +1113,10 @@ fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Resu
         "refusing foreign or modified rule for {ip}"
     );
     Ok(())
+}
+
+fn verify(rule: &ComPtr<INetFwRuleVtbl>, dir: RuleDirection, ip: IpAddr) -> Result<()> {
+    verify_legacy(rule, &dir.rule_name(ip), dir, ip)
 }
 
 /// Keep the administrator's inbound and outbound policies intact.
@@ -800,13 +1150,8 @@ pub fn enable_profiles() -> Result<()> {
 impl Firewall for WindowsFirewall {
     type Error = anyhow::Error;
     fn block(&mut self, ip: IpAddr) -> Result<()> {
-        ensure!(
-            !ip.is_loopback()
-                && !ip.is_multicast()
-                && !ip.is_unspecified()
-                && guard_core::normalize(ip) == ip,
-            "invalid firewall source"
-        );
+        ensure!(is_valid_firewall_ip(ip), "invalid firewall source");
+        self.batch_synced = false;
         self.add_rule(RuleDirection::Inbound, ip)?;
         self.add_rule(RuleDirection::Outbound, ip)?;
         let _ = drop_active_tcp_connections(ip);
@@ -814,6 +1159,7 @@ impl Firewall for WindowsFirewall {
     }
 
     fn unblock(&mut self, ip: IpAddr) -> Result<()> {
+        self.batch_synced = false;
         self.remove_rule(RuleDirection::Inbound, ip)?;
         self.remove_rule(RuleDirection::Outbound, ip)?;
         Ok(())
@@ -924,5 +1270,130 @@ mod tests {
         assert_eq!(drop_active_tcp_connections(test_v4), 0);
         let test_v6: IpAddr = "2001:db8::254".parse().unwrap();
         assert_eq!(drop_active_tcp_connections(test_v6), 0);
+    }
+
+    #[test]
+    fn parse_remote_addresses_handles_host_formats_and_ignores_wildcards() {
+        assert_eq!(
+            parse_remote_addresses("192.0.2.1"),
+            BTreeSet::from(["192.0.2.1".parse().unwrap()])
+        );
+        assert_eq!(
+            parse_remote_addresses("192.0.2.1/255.255.255.255"),
+            BTreeSet::from(["192.0.2.1".parse().unwrap()])
+        );
+        assert_eq!(
+            parse_remote_addresses("192.0.2.1/32"),
+            BTreeSet::from(["192.0.2.1".parse().unwrap()])
+        );
+        assert_eq!(
+            parse_remote_addresses("2001:db8::1"),
+            BTreeSet::from(["2001:db8::1".parse().unwrap()])
+        );
+        assert_eq!(
+            parse_remote_addresses("2001:db8::1/128"),
+            BTreeSet::from(["2001:db8::1".parse().unwrap()])
+        );
+        let mixed = parse_remote_addresses(
+            "192.0.2.1/255.255.255.255, 198.51.100.2/32, 203.0.113.3, 2001:db8::1/128, *, LocalSubnet, 10.0.0.0/24, 2001:db8::/64, , ",
+        );
+        assert_eq!(
+            mixed,
+            BTreeSet::from([
+                "192.0.2.1".parse().unwrap(),
+                "198.51.100.2".parse().unwrap(),
+                "203.0.113.3".parse().unwrap(),
+                "2001:db8::1".parse().unwrap(),
+            ])
+        );
+        assert!(parse_remote_addresses("*").is_empty());
+        assert!(parse_remote_addresses("LocalSubnet,DNS,DHCP").is_empty());
+        assert!(parse_remote_addresses("").is_empty());
+    }
+
+    #[test]
+    fn plan_batch_chunks_splits_and_separates_families() {
+        // 0 IPs
+        assert!(plan_batch_chunks(&BTreeSet::new()).is_empty());
+
+        // 1 IP
+        let one = BTreeSet::from(["192.0.2.1".parse::<IpAddr>().unwrap()]);
+        let chunks = plan_batch_chunks(&one);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(chunks[0].1.len(), 1);
+
+        // 500 IPv4 -> 1 chunk
+        let v4_500: BTreeSet<IpAddr> = (1..=500u32)
+            .map(|i| IpAddr::from([198, 18, (i / 256) as u8, (i % 256) as u8]))
+            .collect();
+        let chunks = plan_batch_chunks(&v4_500);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(chunks[0].1.len(), 500);
+
+        // 501 IPv4 -> 2 chunks (500 + 1)
+        let mut v4_501 = v4_500.clone();
+        v4_501.insert(IpAddr::from([198, 19, 0, 1]));
+        let chunks = plan_batch_chunks(&v4_501);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, 0);
+        assert_eq!(chunks[0].1.len(), 500);
+        assert_eq!(chunks[1].0, 1);
+        assert_eq!(chunks[1].1.len(), 1);
+
+        // Mixed IPv4 + IPv6 -> separated into distinct chunks
+        let mut mixed = BTreeSet::new();
+        mixed.insert("192.0.2.1".parse().unwrap());
+        mixed.insert("192.0.2.2".parse().unwrap());
+        mixed.insert("2001:db8::1".parse().unwrap());
+        mixed.insert("2001:db8::2".parse().unwrap());
+        let chunks = plan_batch_chunks(&mixed);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].0, 0);
+        assert!(chunks[0].1.iter().all(IpAddr::is_ipv4));
+        assert_eq!(chunks[0].1.len(), 2);
+        assert_eq!(chunks[1].0, 1);
+        assert!(chunks[1].1.iter().all(IpAddr::is_ipv6));
+        assert_eq!(chunks[1].1.len(), 2);
+    }
+
+    #[test]
+    fn batch_rule_name_vs_legacy_rule_name() {
+        assert!(is_batch_rule_name("RustGuard-Batch-In-000"));
+        assert!(is_batch_rule_name("RustGuard-Batch-Out-000"));
+        assert!(is_batch_rule_name("RustGuard-Batch-In-042"));
+        assert!(is_batch_rule_name("RustGuard-Batch-Out-1000"));
+        assert_eq!(
+            identify_batch_rule("RustGuard-Batch-In-000"),
+            Some((RuleDirection::Inbound, 0))
+        );
+        assert_eq!(
+            identify_batch_rule("RustGuard-Batch-Out-012"),
+            Some((RuleDirection::Outbound, 12))
+        );
+
+        // Non-canonical batch names rejected
+        assert!(!is_batch_rule_name("RustGuard-Batch-In-0"));
+        assert!(!is_batch_rule_name("RustGuard-Batch-In-01"));
+        assert!(!is_batch_rule_name("RustGuard-Batch-In-0001"));
+        assert!(!is_batch_rule_name("RustGuard-Batch-In-000 duplicate"));
+        assert!(!is_batch_rule_name("RustGuard-Batch-In-abc"));
+
+        // Legacy per-IP names are NOT batch names, but ARE identified by identify_rule
+        let ip: IpAddr = "192.0.2.1".parse().unwrap();
+        assert!(!is_batch_rule_name("GuardObserver.Inbound.v1.192.0.2.1"));
+        assert!(!is_batch_rule_name("GuardObserver.Outbound.v1.192.0.2.1"));
+        assert!(!is_batch_rule_name("RustGuard-In-192.0.2.1"));
+        assert!(!is_batch_rule_name("RustGuard-Out-192.0.2.1"));
+        assert_eq!(
+            identify_rule("RustGuard-In-192.0.2.1"),
+            Some((RuleDirection::Inbound, ip))
+        );
+        assert_eq!(
+            identify_rule("RustGuard-Out-192.0.2.1"),
+            Some((RuleDirection::Outbound, ip))
+        );
+        assert_eq!(identify_rule("RustGuard-Batch-In-000"), None);
     }
 }

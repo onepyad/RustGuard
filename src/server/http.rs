@@ -22,6 +22,7 @@ pub struct HttpRequest {
     pub headers: BTreeMap<String, String>,
     pub cookies: BTreeMap<String, String>,
     pub body: Vec<u8>,
+    pub peer_ip: String,
 }
 
 impl HttpRequest {
@@ -135,6 +136,7 @@ fn status_reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         _ => "Unknown",
@@ -283,6 +285,10 @@ enum ParseErr {
 }
 
 fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpRequest>, ParseErr> {
+    let peer_ip = stream
+        .peer_addr()
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default();
     let mut reader = BufReader::with_capacity(8192, stream);
     let mut line = String::new();
     let mut header_bytes = 0usize;
@@ -384,6 +390,7 @@ fn read_request(stream: &mut TcpStream) -> std::result::Result<Option<HttpReques
         headers,
         cookies,
         body,
+        peer_ip,
     }))
 }
 

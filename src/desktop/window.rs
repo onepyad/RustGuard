@@ -1263,23 +1263,29 @@ impl App {
             .snap
             .as_ref()
             .and_then(|s| s.status["protocols"].as_array())
-            .filter(|a| a.len() == 13);
+            .filter(|a| a.len() >= 13);
         let enabled = std::array::from_fn(|i| {
             modules
-                .and_then(|m| {
-                    m[i]["running"]
+                .and_then(|m| m.get(i))
+                .and_then(|item| {
+                    item["running"]
                         .as_bool()
-                        .or_else(|| m[i]["enabled"].as_bool())
+                        .or_else(|| item["enabled"].as_bool())
                 })
                 .unwrap_or(false)
         });
-        let errors = std::array::from_fn(|i| modules.is_some_and(|m| m[i]["error"].is_string()));
+        let errors = std::array::from_fn(|i| {
+            modules
+                .and_then(|m| m.get(i))
+                .is_some_and(|item| item["error"].is_string())
+        });
         let counts = std::array::from_fn(|i| {
             modules
-                .map(|m| {
+                .and_then(|m| m.get(i))
+                .map(|item| {
                     (
-                        m[i]["events_seen"].as_u64().unwrap_or(0),
-                        m[i]["blocks_triggered"].as_u64().unwrap_or(0),
+                        item["events_seen"].as_u64().unwrap_or(0),
+                        item["blocks_triggered"].as_u64().unwrap_or(0),
                     )
                 })
                 .unwrap_or((0, 0))
@@ -1740,7 +1746,7 @@ impl App {
                 }
                 return;
             }
-            100..=112 => {
+            100..=113 => {
                 self.module(id - 100);
                 return;
             }
@@ -2504,15 +2510,14 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if hdr.hwndFrom == a.table.hwnd() && hdr.code == LVN_GETEMPTYMARKUP {
                         let empty = &mut *(lp as *mut NMLVEMPTYMARKUP);
                         empty.dwFlags = EMF_CENTERED;
-                        let hint = if a.snap.is_none() {
-                            "Нет данных от службы GuardObserver"
-                        } else if !read(a.child(30)).trim().is_empty() {
-                            "По вашему запросу ничего не найдено"
-                        } else {
-                            match a.tab {
-                                Tab::Blocked => "Нет местных блокировок",
-                                Tab::Cloud => {
-                                    let central = &a.snap.as_ref().unwrap().status["central"];
+                        let hint = if let Some(snap) = &a.snap {
+                            if !read(a.child(30)).trim().is_empty() {
+                                "По вашему запросу ничего не найдено"
+                            } else {
+                                match a.tab {
+                                    Tab::Blocked => "Нет местных блокировок",
+                                    Tab::Cloud => {
+                                        let central = &snap.status["central"];
                                     if central["enabled"] != true {
                                         "Подключите центральный сервер в настройках"
                                     } else if central["pull_lists"] == false {
@@ -2529,9 +2534,12 @@ extern "system" fn procedure(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESU
                                 Tab::Deny => {
                                     "Введите IP-адрес ниже. Пустой срок означает бессрочный запрет."
                                 }
-                                Tab::History => "Событий пока нет",
-                                Tab::ServiceLog => "Журнал службы пуст",
+                                    Tab::History => "Событий пока нет",
+                                    Tab::ServiceLog => "Журнал службы пуст",
+                                }
                             }
+                        } else {
+                            "Нет данных от службы GuardObserver"
                         };
                         copy_utf16_truncated(&mut empty.szMarkup, hint);
                         return Some(1);
@@ -2767,7 +2775,7 @@ mod tests {
                     Ok(match q {
                         Request::Snapshot { .. } => json!({
                             "status": {
-                                "protocols": (0..13).map(|i| json!({"enabled": i == 0, "available": true, "events_seen": i, "blocks_triggered": 0})).collect::<Vec<_>>(),
+                                "protocols": (0..14).map(|i| json!({"enabled": i == 0, "available": true, "events_seen": i, "blocks_triggered": 0})).collect::<Vec<_>>(),
                                 "mode": "observe",
                                 "desired_count": 1
                             },
@@ -2876,7 +2884,7 @@ mod tests {
                             .as_array()
                             .unwrap()
                             .len(),
-                        13
+                        14
                     );
                     if i == 14 {
                         use windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;

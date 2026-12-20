@@ -197,6 +197,31 @@ fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
                 };
                 (ip, username)
             }
+            Protocol::Smb
+                if id == "4625"
+                    && (provider == "Microsoft-Windows-Security-Auditing"
+                        || (!strict && provider.is_empty()))
+                    && field("LogonType") == Some("3") =>
+            {
+                let ip = field("IpAddress")
+                    .and_then(|v| v.parse::<IpAddr>().ok())
+                    .filter(|ip| {
+                        let norm = guard_core::normalize(*ip);
+                        !norm.is_loopback() && !norm.is_unspecified()
+                    });
+                let username = if ip.is_some() {
+                    let user = field("TargetUserName").and_then(sanitize_username);
+                    let domain = field("TargetDomainName").and_then(sanitize_username);
+                    match (domain, user) {
+                        (Some(d), Some(u)) => sanitize_username(&format!("{d}\\{u}")),
+                        (None, Some(u)) => Some(u),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                (ip, username)
+            }
             Protocol::OpenSsh if id == "4" && provider == "OpenSSH" => {
                 match parts.iter().find_map(|s| log_failure_with_user(p, s)) {
                     Some((ip, user)) => (Some(ip), user),
@@ -373,6 +398,10 @@ mod win {
             (
                 "MS VPN (System 20271)".into(),
                 probe_module(Protocol::MsVpn),
+            ),
+            (
+                "SMB (Security 4625 / LogonType 3)".into(),
+                probe_module(Protocol::Smb),
             ),
         ]
     }
@@ -551,7 +580,7 @@ mod tests {
 
 fn source(p: Protocol) -> Result<(&'static str, &'static str), String> {
     Ok(match p {
-        Protocol::Rdp => ("Security", "EventID=4625"),
+        Protocol::Rdp | Protocol::Smb => ("Security", "EventID=4625"),
         Protocol::MsSql => ("Application", "EventID=18456"),
         Protocol::MySql => (
             "Application",
@@ -814,6 +843,12 @@ mod sources {
                 "Microsoft-Windows-Security-Auditing",
                 "<Data Name='LogonType'>10</Data><Data Name='IpAddress'>2001:db8::1</Data>",
             ),
+            (
+                Smb,
+                4625,
+                "Microsoft-Windows-Security-Auditing",
+                "<Data Name='LogonType'>3</Data><Data Name='IpAddress'>2001:db8::1</Data>",
+            ),
         ] {
             let channel = source(p).unwrap().0;
             let xml = format!(
@@ -903,6 +938,52 @@ mod sources {
             Some("vpnuser")
         );
     }
+
+    #[test]
+    fn smb_logon_type_3_and_rdp_isolation() {
+        let make = |logon_type: &str, ip: &str, domain: &str, user: &str| {
+            format!(
+                "<Event><System><TimeCreated SystemTime='2025-01-01T00:00:00Z'/>\
+                 <Provider Name='Microsoft-Windows-Security-Auditing'/>\
+                 <Channel>Security</Channel><EventID>4625</EventID><EventRecordID>77</EventRecordID></System>\
+                 <EventData>\
+                   <Data Name='LogonType'>{logon_type}</Data>\
+                   <Data Name='IpAddress'>{ip}</Data>\
+                   <Data Name='TargetDomainName'>{domain}</Data>\
+                   <Data Name='TargetUserName'>{user}</Data>\
+                 </EventData></Event>"
+            )
+        };
+
+        // SMB matches LogonType 3 and extracts IP + DOMAIN\User
+        let smb_xml = make("3", "203.0.113.44", "WORKGROUP", "Administrator");
+        let ev = parse_module(Smb, &smb_xml).unwrap();
+        assert_eq!(ev.record, 77);
+        assert_eq!(ev.ip, Some("203.0.113.44".parse().unwrap()));
+        assert_eq!(ev.username.as_deref(), Some("WORKGROUP\\Administrator"));
+
+        // RDP ignores LogonType 3
+        let rdp_on_3 = parse_module(Rdp, &smb_xml).unwrap();
+        assert_eq!(rdp_on_3.ip, None);
+        assert_eq!(rdp_on_3.username, None);
+
+        // SMB ignores LogonType 10, while RDP matches it
+        let rdp_xml = make("10", "203.0.113.45", "-", "rdpuser");
+        let smb_on_10 = parse_module(Smb, &rdp_xml).unwrap();
+        assert_eq!(smb_on_10.ip, None);
+        assert_eq!(smb_on_10.username, None);
+
+        let rdp_on_10 = parse_module(Rdp, &rdp_xml).unwrap();
+        assert_eq!(rdp_on_10.ip, Some("203.0.113.45".parse().unwrap()));
+        assert_eq!(rdp_on_10.username.as_deref(), Some("rdpuser"));
+
+        // SMB ignores "-", loopback, and unspecified addresses
+        for ignored_ip in ["-", "127.0.0.1", "::1", "0.0.0.0", "::", "::ffff:127.0.0.1"] {
+            let ev = parse_module(Smb, &make("3", ignored_ip, "CORP", "bob")).unwrap();
+            assert_eq!(ev.ip, None, "expected None for {ignored_ip}");
+            assert_eq!(ev.username, None, "expected None username for {ignored_ip}");
+        }
+    }
 }
 
 #[cfg(all(test, windows))]
@@ -915,6 +996,7 @@ fn probe_windows_channels() {
         Protocol::MySql,
         Protocol::MsVpn,
         Protocol::OpenSsh,
+        Protocol::Smb,
     ] {
         let result = poll_module(p, None, 1).and_then(|v| {
             let pos = v.first().map_or(0, |e| e.record);

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod bg;
 mod country;
 mod crypto;
 mod db;
@@ -94,6 +95,7 @@ fn main() -> Result<()> {
     }
 
     let state = Arc::new(api::AppState::new(db, public_url));
+    bg::start_background_worker(Arc::clone(&state));
     let state_handler = Arc::clone(&state);
     let handle = http::start_server(&listen, move |req| {
         api::handle_request(&state_handler, req)
@@ -479,6 +481,225 @@ mod tests {
         assert_eq!(logout.status, 200);
         let after_logout = send_http(addr, "GET", "/api/v1/admin/overview", &auth_hdr, None);
         assert_eq!(after_logout.status, 401);
+
+        server.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn login_rate_limiter_and_change_password_http_flow() -> Result<()> {
+        let db = db::ServerDb::open_in_memory()?;
+        db.create_user_fast("admin", "initial-pass-123")?;
+        let state = Arc::new(api::AppState::new(db, None));
+        let st = Arc::clone(&state);
+        let server = http::start_server("127.0.0.1:0", move |req| api::handle_request(&st, req))?;
+        let addr = server.addr;
+
+        // 1. Brute-force from IP 198.51.100.10 (via X-Forwarded-For from loopback):
+        //    attempts 1..=4 -> 401, attempt 5 -> 429 with Retry-After, attempt 6 -> 429
+        let bad_body = json!({"username": "admin", "password": "wrong"}).to_string();
+        let xff_attacker = [("X-Forwarded-For", "198.51.100.10, 10.0.0.1")];
+        for i in 1..=4 {
+            let r = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&bad_body));
+            assert_eq!(r.status, 401, "attempt {i} should be 401");
+        }
+        let blocked = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&bad_body));
+        assert_eq!(blocked.status, 429, "5th failure should trigger 429");
+        assert!(blocked.header("retry-after").is_some());
+        assert!(blocked.json()["error"].as_str().unwrap().contains("Слишком много"));
+
+        // Even with the right password, blocked IP still gets 429
+        let good_body = json!({"username": "admin", "password": "initial-pass-123"}).to_string();
+        let still_blocked = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&good_body));
+        assert_eq!(still_blocked.status, 429);
+
+        // 2. Different IP fails twice then succeeds -> resets its failure counter
+        let xff_admin = [("X-Forwarded-For", "203.0.113.50")];
+        for _ in 0..2 {
+            let r = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&bad_body));
+            assert_eq!(r.status, 401);
+        }
+        let login1 = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        assert_eq!(login1.status, 200);
+        let cookie1 = login1.cookie_pair("rg_session").unwrap();
+
+        // Second session to verify invalidation of other sessions on password change
+        let login2 = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        assert_eq!(login2.status, 200);
+        let cookie2 = login2.cookie_pair("rg_session").unwrap();
+
+        // 3. Change password validation
+        let auth1 = [("Cookie", cookie1.as_str())];
+        let auth2 = [("Cookie", cookie2.as_str())];
+
+        let too_short = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/auth/change-password",
+            &auth1,
+            Some(&json!({"current_password": "initial-pass-123", "new_password": "short"}).to_string()),
+        );
+        assert_eq!(too_short.status, 400);
+
+        let wrong_curr = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/auth/change-password",
+            &auth1,
+            Some(&json!({"current_password": "wrong-password", "new_password": "new-strong-pass-456"}).to_string()),
+        );
+        assert_eq!(wrong_curr.status, 400);
+
+        // 4. Successful password change keeps session 1 and invalidates session 2
+        let ok_change = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/auth/change-password",
+            &auth1,
+            Some(&json!({"current_password": "initial-pass-123", "new_password": "new-strong-pass-456"}).to_string()),
+        );
+        assert_eq!(ok_change.status, 200, "change-password: {}", ok_change.body);
+
+        let check1 = send_http(addr, "GET", "/api/v1/admin/overview", &auth1, None);
+        assert_eq!(check1.status, 200);
+        let check2 = send_http(addr, "GET", "/api/v1/admin/overview", &auth2, None);
+        assert_eq!(check2.status, 401, "other session must be invalidated");
+
+        // Old password fails, new password works
+        let old_login = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        assert_eq!(old_login.status, 401);
+        let new_login = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_admin,
+            Some(&json!({"username": "admin", "password": "new-strong-pass-456"}).to_string()),
+        );
+        assert_eq!(new_login.status, 200);
+
+        server.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn settings_analytics_feeds_circuit_breaker_and_release_http_flow() -> Result<()> {
+        let db = db::ServerDb::open_in_memory()?;
+        db.create_user_fast("admin", "test-pass-123")?;
+        let state = Arc::new(api::AppState::new(db, None));
+        {
+            let mut rel = state.latest_release.write().unwrap();
+            rel.latest_version = Some("9.9.9".into());
+            rel.release_url = Some("https://github.com/onepyad/RustGuard/releases/tag/v9.9.9".into());
+            rel.checked_at = Some(db::now_secs());
+        }
+        let st = Arc::clone(&state);
+        let server = http::start_server("127.0.0.1:0", move |req| api::handle_request(&st, req))?;
+        let addr = server.addr;
+
+        let login = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &[],
+            Some(&json!({"username":"admin","password":"test-pass-123"}).to_string()),
+        );
+        assert_eq!(login.status, 200);
+        let cookie = login.cookie_pair("rg_session").unwrap();
+        let auth_hdr = [("Cookie", cookie.as_str())];
+
+        // 1. Settings GET/PUT with token preservation & clearing
+        let get_s = send_http(addr, "GET", "/api/v1/admin/settings", &auth_hdr, None);
+        assert_eq!(get_s.status, 200);
+        assert_eq!(get_s.json()["telegram_bot_token_set"], false);
+
+        let put_s = send_http(
+            addr,
+            "PUT",
+            "/api/v1/admin/settings",
+            &auth_hdr,
+            Some(&json!({
+                "telegram_bot_token": "999:secret-token",
+                "telegram_chat_id": "12345",
+                "circuit_breaker_limit_per_min": 2
+            }).to_string()),
+        );
+        assert_eq!(put_s.status, 200, "put settings: {}", put_s.body);
+        assert_eq!(put_s.json()["settings"]["telegram_bot_token"], "");
+        assert_eq!(put_s.json()["settings"]["telegram_bot_token_set"], true);
+
+        // Updating without token keeps existing token
+        let put_s2 = send_http(
+            addr,
+            "PUT",
+            "/api/v1/admin/settings",
+            &auth_hdr,
+            Some(&json!({
+                "telegram_chat_id": "12345",
+                "circuit_breaker_limit_per_min": 2
+            }).to_string()),
+        );
+        assert_eq!(put_s2.status, 200);
+        assert_eq!(put_s2.json()["settings"]["telegram_bot_token_set"], true);
+
+        // 2. Feeds CRUD
+        let create_f = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/feeds",
+            &auth_hdr,
+            Some(&json!({"name": "Test Feed", "url": "https://example.com/list.txt", "refresh_mins": 60}).to_string()),
+        );
+        assert_eq!(create_f.status, 201);
+        let feed_id = create_f.json()["feed"]["id"].as_i64().unwrap();
+
+        let list_f = send_http(addr, "GET", "/api/v1/admin/feeds", &auth_hdr, None);
+        assert_eq!(list_f.status, 200);
+        assert_eq!(list_f.json()["feeds"].as_array().unwrap().len(), 1);
+
+        let upd_f = send_http(
+            addr,
+            "PUT",
+            &format!("/api/v1/admin/feeds/{feed_id}"),
+            &auth_hdr,
+            Some(&json!({"name": "Renamed Feed", "url": "https://example.com/list2.txt", "enabled": false, "refresh_mins": 120}).to_string()),
+        );
+        assert_eq!(upd_f.status, 200);
+        assert_eq!(upd_f.json()["feed"]["name"], "Renamed Feed");
+        assert_eq!(upd_f.json()["feed"]["enabled"], false);
+
+        let del_f = send_http(
+            addr,
+            "DELETE",
+            &format!("/api/v1/admin/feeds/{feed_id}"),
+            &auth_hdr,
+            None,
+        );
+        assert_eq!(del_f.status, 200);
+
+        // 3. Overview includes release check info
+        let ov = send_http(addr, "GET", "/api/v1/admin/overview", &auth_hdr, None);
+        assert_eq!(ov.status, 200);
+        let ov_j = ov.json();
+        assert_eq!(ov_j["server_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(ov_j["latest_server_version"], "9.9.9");
+        assert_eq!(ov_j["server_update_available"], true);
+        assert_eq!(ov_j["circuit_breaker_tripped"], false);
+
+        // 4. Analytics endpoint returns 24 hourly buckets
+        let an = send_http(addr, "GET", "/api/v1/admin/analytics", &auth_hdr, None);
+        assert_eq!(an.status, 200);
+        assert_eq!(an.json()["hourly_24h"].as_array().unwrap().len(), 24);
+
+        // 5. Circuit breaker reset endpoint
+        let cb_reset = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/circuit-breaker/reset",
+            &auth_hdr,
+            Some("{}"),
+        );
+        assert_eq!(cb_reset.status, 200);
+        assert_eq!(cb_reset.json()["ok"], true);
 
         server.shutdown();
         Ok(())

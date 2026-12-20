@@ -609,6 +609,16 @@ pub fn detect_from_probe(probe: &impl SystemProbe) -> Vec<DetectedService> {
         );
     }
 
+    // 10. SMB / LanmanServer (index 13)
+    if probe.query_service("LanmanServer").running {
+        push_if_absent(
+            &mut found,
+            Protocol::Smb,
+            "Служба сервера Windows (LanmanServer / SMB 445)",
+            None,
+        );
+    }
+
     found.into_values().collect()
 }
 
@@ -988,6 +998,25 @@ mod tests {
         assert_eq!(r4[1].protocol, "sip");
         assert_eq!(r4[1].index, 8);
         assert_eq!(r4[1].path.as_deref(), Some(ASTERISK_LOG_FILE));
+    }
+
+    #[test]
+    fn detects_smb_only_when_lanmanserver_is_running() {
+        let mut stopped = MockProbe::default();
+        stopped.add_stopped_auto("LanmanServer");
+        assert!(detect_from_probe(&stopped).is_empty());
+
+        let mut disabled = MockProbe::default();
+        disabled.add_disabled("LanmanServer");
+        assert!(detect_from_probe(&disabled).is_empty());
+
+        let mut running = MockProbe::default();
+        running.add_running("LanmanServer");
+        let found = detect_from_probe(&running);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].protocol, "smb");
+        assert_eq!(found[0].index, 13);
+        assert_eq!(found[0].path, None);
     }
 
     #[test]

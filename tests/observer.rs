@@ -100,7 +100,7 @@ fn probe_all_json_lists_six_channels_including_rdp_nla() {
     let stdout = String::from_utf8(output.stdout).unwrap();
     let v: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
     let items = v.as_array().expect("probe --all --json must return array");
-    assert_eq!(items.len(), 6, "expected 6 channels, got: {v}");
+    assert_eq!(items.len(), 7, "expected 7 channels, got: {v}");
     for item in items {
         assert!(item["channel"].is_string());
         assert!(item["ok"].is_boolean());
@@ -112,6 +112,14 @@ fn probe_all_json_lists_six_channels_including_rdp_nla() {
                 .is_some_and(|c| c.contains("RdpCoreTS/Operational"))
         }),
         "missing RDP NLA channel in: {v}"
+    );
+    assert!(
+        items.iter().any(|item| {
+            item["channel"]
+                .as_str()
+                .is_some_and(|c| c.contains("SMB"))
+        }),
+        "missing SMB channel in: {v}"
     );
 }
 

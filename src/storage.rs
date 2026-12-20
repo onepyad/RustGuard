@@ -43,6 +43,7 @@ pub fn label(protocol: Protocol) -> &'static str {
         Protocol::WebForms => "webforms",
         Protocol::RdWebAccess => "rdweb",
         Protocol::MsVpn => "msvpn",
+        Protocol::Smb => "smb",
     }
 }
 

@@ -108,6 +108,12 @@ threshold = 3
 window_secs = 300
 ban_secs = 3600
 
+[protocols.smb]
+enabled = false
+threshold = 5
+window_secs = 300
+ban_secs = 3600
+
 # Optional central management server synchronization.
 # [central]
 # enabled = false

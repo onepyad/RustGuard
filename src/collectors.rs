@@ -1291,8 +1291,9 @@ mod tests {
             "FAIL 192.0.2.11",
             "401 192.0.2.12 /RDWeb/login 1",
             "FAIL 192.0.2.13",
+            "FAIL 192.0.2.14",
         ];
-        let files: Vec<_> = (0..13).map(|i| Temp::new(&i.to_string())).collect();
+        let files: Vec<_> = (0..14).map(|i| Temp::new(&i.to_string())).collect();
         for (i, f) in files.iter().enumerate() {
             let header = if i == 11 {
                 "#Fields: sc-status c-ip cs-uri-stem sc-substatus\n"
@@ -1300,7 +1301,7 @@ mod tests {
                 "old ignored\n"
             };
             std::fs::write(&f.0, header)?;
-            sources.configure(&mut m, i, rule(f, matches!(i, 0 | 10 | 12)))?;
+            sources.configure(&mut m, i, rule(f, matches!(i, 0 | 10 | 12 | 13)))?;
         }
         assert!(sources.configure(&mut m, 0, rule(&files[0], true)).is_err());
         assert!(!sources.poll(&mut m, 20, false)?);
@@ -1314,7 +1315,7 @@ mod tests {
         }
         sources.poll(&mut m, 22, false)?;
         let rows = m.db.history(0)?;
-        assert_eq!(rows.len(), 13, "{rows:?}");
+        assert_eq!(rows.len(), 14, "{rows:?}");
         for (i, (_, ip, p)) in rows.into_iter().enumerate() {
             assert_eq!(p, Protocol::ALL[i]);
             assert_eq!(ip.to_string(), format!("192.0.2.{}", i + 1));
@@ -1323,14 +1324,14 @@ mod tests {
         let mut sources = Sources::new(&original)?;
         let mut m = Monitor::restore(m.db, original, 23)?;
         sources.poll(&mut m, 23, false)?;
-        assert_eq!(m.db.history(0)?.len(), 13);
+        assert_eq!(m.db.history(0)?.len(), 14);
         std::fs::remove_file(&files[0].0)?;
         for (f, line) in files.iter().zip(records).skip(1) {
             f.append(format!("{line}\n").as_bytes());
         }
         sources.poll(&mut m, 24, false)?;
         assert!(sources.status()[0]["error"].is_string());
-        assert_eq!(m.engine.blocked().len(), 12);
+        assert_eq!(m.engine.blocked().len(), 13);
         Ok(())
     }
 

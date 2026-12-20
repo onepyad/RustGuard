@@ -78,7 +78,7 @@ fn all_modules_ipv6() {
         let ip = format!("2001:db8::{i}").parse().unwrap();
         assert_eq!(e.failure(0, module, ip), Ok(BlockUntil(30)));
     }
-    assert_eq!(e.blocked().len(), 13);
+    assert_eq!(e.blocked().len(), 14);
     e.advance(30).unwrap();
     assert!(e.blocked().is_empty());
 }

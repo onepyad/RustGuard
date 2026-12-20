@@ -6,7 +6,7 @@ use windows_sys::{
     core::w,
 };
 
-pub const LABELS: [&str; 13] = [
+pub const LABELS: [&str; 14] = [
     "RDP",
     "FTP",
     "HTTP",
@@ -20,9 +20,10 @@ pub const LABELS: [&str; 13] = [
     "Web Forms",
     "RD Web Access",
     "MS VPN (RRAS)",
+    "SMB",
 ];
 
-pub const TILE_LABELS: [&str; 13] = [
+pub const TILE_LABELS: [&str; 14] = [
     "RDP",
     "FTP",
     "HTTP",
@@ -36,6 +37,7 @@ pub const TILE_LABELS: [&str; 13] = [
     "Web Forms",
     "RD-WEB",
     "MS-VPN",
+    "SMB",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,9 +59,9 @@ pub fn led_state(connected: bool, enabled: bool, has_error: bool) -> LedState {
     }
 }
 
-/// Computes the 2-row horizontal tile rectangles for all 13 monitored protocols
-/// (9 tiles on row 1, 4 tiles on row 2), matching the RdpGuard Dashboard layout.
-pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 13] {
+/// Computes the 2-row horizontal tile rectangles for all 14 monitored protocols
+/// (7 tiles on row 1, 7 tiles on row 2), matching the RdpGuard Dashboard layout.
+pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 14] {
     let px = |n: i32| (n as f32 * scale).round() as i32;
     let gap = px(8);
     let tile_h = px(34);
@@ -67,14 +69,14 @@ pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 13] {
     let row2_top = row1_top + tile_h + gap;
 
     let avail = width.clamp(px(690), px(985));
-    let available = avail - gap * 8;
-    // Give MySQL and MS-SQL a little more room than SIP and FTP.
-    let weights = [0, 10, 20, 31, 42, 53, 64, 77, 90, 100];
+    let available = avail - gap * 6;
+    let row1_weights = [0, 14, 28, 42, 56, 70, 84, 100];
+    let row2_weights = [0, 15, 27, 42, 60, 74, 88, 100];
 
-    let mut rects = [RECT::default(); 13];
-    for (i, slot) in rects.iter_mut().enumerate().take(9) {
-        let left = x + i as i32 * gap + available * weights[i] / 100;
-        let right = x + i as i32 * gap + available * weights[i + 1] / 100;
+    let mut rects = [RECT::default(); 14];
+    for (i, slot) in rects.iter_mut().enumerate().take(7) {
+        let left = x + i as i32 * gap + available * row1_weights[i] / 100;
+        let right = x + i as i32 * gap + available * row1_weights[i + 1] / 100;
         *slot = RECT {
             left,
             top: row1_top,
@@ -82,14 +84,14 @@ pub fn tile_rects(x: i32, y: i32, width: i32, scale: f32) -> [RECT; 13] {
             bottom: row1_top + tile_h,
         };
     }
-    let r2_w = available * 14 / 100;
-    for (j, slot) in rects.iter_mut().enumerate().skip(9) {
-        let col = (j - 9) as i32;
-        let left = x + col * (r2_w + gap);
+    for (j, slot) in rects.iter_mut().enumerate().skip(7) {
+        let col = j - 7;
+        let left = x + col as i32 * gap + available * row2_weights[col] / 100;
+        let right = x + col as i32 * gap + available * row2_weights[col + 1] / 100;
         *slot = RECT {
             left,
             top: row2_top,
-            right: left + r2_w,
+            right,
             bottom: row2_top + tile_h,
         };
     }
@@ -234,9 +236,9 @@ pub fn draw_protocols(
     y: i32,
     width: i32,
     scale: f32,
-    enabled: &[bool; 13],
-    errors: &[bool; 13],
-    counts: &[(u64, u64); 13],
+    enabled: &[bool; 14],
+    errors: &[bool; 14],
+    counts: &[(u64, u64); 14],
     connected: bool,
     hovered: Option<usize>,
 ) {

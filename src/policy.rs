@@ -16,10 +16,11 @@ pub enum Protocol {
     WebForms,
     RdWebAccess,
     MsVpn,
+    Smb,
 }
 
 impl Protocol {
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::Rdp,
         Self::Ftp,
         Self::Http,
@@ -33,6 +34,7 @@ impl Protocol {
         Self::WebForms,
         Self::RdWebAccess,
         Self::MsVpn,
+        Self::Smb,
     ];
 }
 

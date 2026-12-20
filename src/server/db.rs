@@ -3,7 +3,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use guard_core::{MAX_SYNC_BATCH, Network, Protocol, Rule, normalize};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -113,6 +113,7 @@ pub struct AgentView {
     pub last_seen_at: Option<u64>,
     pub online: bool,
     pub created_at: u64,
+    pub firewall_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -178,6 +179,152 @@ pub struct OverviewStats {
     pub lists_revision: u64,
     pub top_ips: Vec<TopIpStat>,
     pub recent_events: Vec<EventRow>,
+    pub circuit_breaker_tripped: bool,
+    pub circuit_breaker_reason: Option<String>,
+    pub circuit_breaker_tripped_at: Option<u64>,
+}
+
+pub const DEFAULT_FEED_MAX_IPS: usize = 5000;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ServerSettings {
+    pub telegram_bot_token: String,
+    pub telegram_chat_id: String,
+    pub webhook_url: String,
+    pub offline_alert_mins: u64,
+    pub spike_threshold_per_min: u32,
+    pub alert_on_firewall_off: bool,
+    pub alert_on_update_error: bool,
+    pub cloud_escalation_min_agents: u32,
+    pub cloud_escalation_ban_secs: u64,
+    pub circuit_breaker_limit_per_min: u32,
+}
+
+impl Default for ServerSettings {
+    fn default() -> Self {
+        Self {
+            telegram_bot_token: String::new(),
+            telegram_chat_id: String::new(),
+            webhook_url: String::new(),
+            offline_alert_mins: 10,
+            spike_threshold_per_min: 50,
+            alert_on_firewall_off: true,
+            alert_on_update_error: true,
+            cloud_escalation_min_agents: 2,
+            cloud_escalation_ban_secs: 2_592_000,
+            circuit_breaker_limit_per_min: 100,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ServerSettingsView {
+    pub telegram_bot_token: String,
+    pub telegram_bot_token_set: bool,
+    pub telegram_chat_id: String,
+    pub webhook_url: String,
+    pub offline_alert_mins: u64,
+    pub spike_threshold_per_min: u32,
+    pub alert_on_firewall_off: bool,
+    pub alert_on_update_error: bool,
+    pub cloud_escalation_min_agents: u32,
+    pub cloud_escalation_ban_secs: u64,
+    pub circuit_breaker_limit_per_min: u32,
+}
+
+impl ServerSettings {
+    pub fn to_view(&self) -> ServerSettingsView {
+        ServerSettingsView {
+            telegram_bot_token: String::new(),
+            telegram_bot_token_set: !self.telegram_bot_token.is_empty(),
+            telegram_chat_id: self.telegram_chat_id.clone(),
+            webhook_url: self.webhook_url.clone(),
+            offline_alert_mins: self.offline_alert_mins,
+            spike_threshold_per_min: self.spike_threshold_per_min,
+            alert_on_firewall_off: self.alert_on_firewall_off,
+            alert_on_update_error: self.alert_on_update_error,
+            cloud_escalation_min_agents: self.cloud_escalation_min_agents,
+            cloud_escalation_ban_secs: self.cloud_escalation_ban_secs,
+            circuit_breaker_limit_per_min: self.circuit_breaker_limit_per_min,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CircuitBreakerState {
+    pub tripped: bool,
+    pub tripped_at: Option<u64>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct HourlyBucket {
+    pub hour_ts: u64,
+    pub events: i64,
+    pub blocks: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CountryCount {
+    pub country: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProtocolCount {
+    pub protocol: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UsernameCount {
+    pub username: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentActivityStat {
+    pub agent_id: i64,
+    pub agent_name: String,
+    pub events: i64,
+    pub blocks: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AnalyticsData {
+    pub hourly_24h: Vec<HourlyBucket>,
+    pub top_countries: Vec<CountryCount>,
+    pub top_protocols: Vec<ProtocolCount>,
+    pub top_usernames: Vec<UsernameCount>,
+    pub top_agents: Vec<AgentActivityStat>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ThreatFeed {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub enabled: bool,
+    pub refresh_mins: u64,
+    pub last_fetch_at: Option<u64>,
+    pub last_count: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ThreatFeedInput {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "enabled_by_default")]
+    pub enabled: bool,
+    #[serde(default = "default_feed_refresh_mins")]
+    pub refresh_mins: u64,
+}
+
+fn default_feed_refresh_mins() -> u64 {
+    360
 }
 
 #[derive(Debug, Clone)]
@@ -248,6 +395,8 @@ pub struct AgentSyncRequest {
     pub ban_page: Option<BanPage>,
     #[serde(default)]
     pub ban_status: Option<BanSyncStatus>,
+    #[serde(default)]
+    pub firewall_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -419,7 +568,23 @@ impl ServerDb {
             CREATE INDEX IF NOT EXISTS idx_events_agent ON events(agent_id, at DESC);
             CREATE INDEX IF NOT EXISTS idx_events_ip ON events(ip);
             CREATE UNIQUE INDEX IF NOT EXISTS idx_events_agent_seq
-                ON events(agent_id, agent_seq) WHERE agent_seq IS NOT NULL;",
+                ON events(agent_id, agent_seq) WHERE agent_seq IS NOT NULL;
+
+            CREATE TABLE IF NOT EXISTS server_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            ) STRICT;
+
+            CREATE TABLE IF NOT EXISTS threat_feeds (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+                refresh_mins INTEGER NOT NULL DEFAULT 360,
+                last_fetch_at INTEGER,
+                last_count INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+            ) STRICT;",
         )?;
 
         conn.execute(
@@ -432,6 +597,9 @@ impl ServerDb {
         }
         if !conn.prepare("SELECT * FROM events")?.column_names().contains(&"username") {
             conn.execute("ALTER TABLE events ADD COLUMN username TEXT", [])?;
+        }
+        if !conn.prepare("SELECT * FROM agents")?.column_names().contains(&"firewall_enabled") {
+            conn.execute("ALTER TABLE agents ADD COLUMN firewall_enabled INTEGER", [])?;
         }
         let db = Self { conn };
         // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
@@ -573,6 +741,53 @@ impl ServerDb {
         Ok(())
     }
 
+    pub fn change_password(
+        &self,
+        username: &str,
+        current_password: &str,
+        new_password: &str,
+        keep_session_token: Option<&str>,
+    ) -> Result<bool> {
+        ensure!(
+            new_password.len() >= 8 && new_password.len() <= 256,
+            "Новый пароль должен содержать от 8 до 256 символов"
+        );
+        let row: Option<(i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, password_hash FROM users WHERE username = ?1",
+                [username.trim()],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((user_id, hash)) = row else {
+            return Ok(false);
+        };
+        if !crypto::verify_password(current_password, &hash) {
+            return Ok(false);
+        }
+        let new_hash = crypto::hash_password(new_password);
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE users SET password_hash = ?1 WHERE id = ?2",
+            params![new_hash, user_id],
+        )?;
+        match keep_session_token.filter(|t| !t.is_empty()) {
+            Some(tok) => {
+                let keep_hash = crypto::hash_token(tok);
+                tx.execute(
+                    "DELETE FROM sessions WHERE user_id = ?1 AND token_hash != ?2",
+                    params![user_id, keep_hash],
+                )?;
+            }
+            None => {
+                tx.execute("DELETE FROM sessions WHERE user_id = ?1", [user_id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+
     // --- Lists Revision Helpers ---
 
     pub fn lists_revision(&self) -> Result<u64> {
@@ -637,7 +852,8 @@ impl ServerDb {
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
                        AND (g.expires IS NULL OR g.expires > ?1)),
                     p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
-                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id)
+                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id),
+                    a.firewall_enabled
              FROM agents a
              LEFT JOIN policy_profiles p ON p.id = a.profile_id
              ORDER BY a.id ASC",
@@ -659,7 +875,8 @@ impl ServerDb {
                     (SELECT COUNT(*) FROM global_lists g WHERE g.scope = '@agent:' || a.id
                        AND (g.expires IS NULL OR g.expires > ?2)),
                     p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
-                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id)
+                    (SELECT requested_at FROM pending_updates WHERE agent_id=a.id),
+                    a.firewall_enabled
                  FROM agents a
                  LEFT JOIN policy_profiles p ON p.id = a.profile_id
                  WHERE a.id = ?1",
@@ -820,8 +1037,9 @@ impl ServerDb {
              SET name = CASE WHEN name='' THEN substr(?1,1,80) ELSE name END,
                  hostname = ?1, os_version = ?2, agent_version = ?3,
                  mode = ?4, desired_count = ?5, uptime_secs = ?6,
-                 status_json = ?7, last_seen_at = ?8
-             WHERE id = ?9",
+                 status_json = ?7, last_seen_at = ?8,
+                 firewall_enabled = ?9
+             WHERE id = ?10",
             params![
                 hostname,
                 os_version,
@@ -831,6 +1049,7 @@ impl ServerDb {
                 req.uptime_secs as i64,
                 status_json,
                 now as i64,
+                req.firewall_enabled.map(i64::from),
                 agent.id
             ],
         )?;
@@ -1313,6 +1532,7 @@ impl ServerDb {
             limit: 15,
             ..Default::default()
         })?;
+        let cb = self.get_circuit_breaker()?;
 
         Ok(OverviewStats {
             total_agents,
@@ -1326,7 +1546,379 @@ impl ServerDb {
             lists_revision,
             top_ips,
             recent_events,
+            circuit_breaker_tripped: cb.tripped,
+            circuit_breaker_reason: cb.reason,
+            circuit_breaker_tripped_at: cb.tripped_at,
         })
+    }
+
+    // --- Settings & Circuit Breaker ---
+
+    pub fn get_settings(&self) -> Result<ServerSettings> {
+        load_settings_in_tx(&self.conn)
+    }
+
+    pub fn save_settings(&self, settings: &ServerSettings) -> Result<()> {
+        validate_settings(settings)?;
+        let json = serde_json::to_string(settings)?;
+        self.conn.execute(
+            "INSERT INTO server_settings(key, value) VALUES('settings', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [json],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_circuit_breaker(&self) -> Result<CircuitBreakerState> {
+        load_circuit_breaker_in_tx(&self.conn)
+    }
+
+    pub fn reset_circuit_breaker(&self) -> Result<()> {
+        save_circuit_breaker_in_tx(&self.conn, &CircuitBreakerState::default())
+    }
+
+    pub fn count_blocks_since(&self, since: u64) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM events WHERE LOWER(decision) = 'block' AND at >= ?1",
+                [since as i64],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    // --- Analytics ---
+
+    pub fn analytics(
+        &self,
+        now: u64,
+        countries: &crate::country::Countries,
+    ) -> Result<AnalyticsData> {
+        let current_hour = (now / 3600) * 3600;
+        let start_hour = current_hour.saturating_sub(23 * 3600);
+        let end_ts = current_hour.saturating_add(3599);
+        let day_cutoff = now.saturating_sub(24 * 3600) as i64;
+
+        let mut hourly_24h: Vec<HourlyBucket> = (0..24u64)
+            .map(|i| HourlyBucket {
+                hour_ts: start_hour.saturating_add(i * 3600),
+                events: 0,
+                blocks: 0,
+            })
+            .collect();
+
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT (at / 3600) * 3600 AS h,
+                        COUNT(*) AS ev,
+                        SUM(CASE WHEN LOWER(decision) = 'block' THEN 1 ELSE 0 END) AS blk
+                 FROM events
+                 WHERE at >= ?1 AND at <= ?2
+                 GROUP BY h",
+            )?;
+            let rows = stmt.query_map(params![start_hour as i64, end_ts as i64], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as u64,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (h, ev, blk) = row?;
+                if h >= start_hour {
+                    let idx = ((h - start_hour) / 3600) as usize;
+                    if let Some(bucket) = hourly_24h.get_mut(idx) {
+                        bucket.events = ev;
+                        bucket.blocks = blk;
+                    }
+                }
+            }
+        }
+
+        let top_countries = {
+            let mut stmt = self.conn.prepare(
+                "SELECT ip, COUNT(*) FROM events WHERE at >= ?1 GROUP BY ip",
+            )?;
+            let rows = stmt.query_map([day_cutoff], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+            })?;
+            let mut by_country: HashMap<String, i64> = HashMap::new();
+            for row in rows {
+                let (ip, cnt) = row?;
+                if let Some(cc) = countries.lookup(&ip) {
+                    *by_country.entry(cc.to_string()).or_insert(0) += cnt;
+                }
+            }
+            let mut list: Vec<CountryCount> = by_country
+                .into_iter()
+                .map(|(country, count)| CountryCount { country, count })
+                .collect();
+            list.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.country.cmp(&b.country)));
+            list.truncate(10);
+            list
+        };
+
+        let top_protocols = {
+            let mut stmt = self.conn.prepare(
+                "SELECT protocol, COUNT(*) AS cnt
+                 FROM events
+                 WHERE at >= ?1 AND TRIM(protocol) != ''
+                 GROUP BY protocol
+                 ORDER BY cnt DESC, protocol ASC
+                 LIMIT 10",
+            )?;
+            let rows = stmt.query_map([day_cutoff], |r| {
+                Ok(ProtocolCount {
+                    protocol: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let top_usernames = {
+            let mut stmt = self.conn.prepare(
+                "SELECT username, COUNT(*) AS cnt
+                 FROM events
+                 WHERE at >= ?1 AND username IS NOT NULL AND TRIM(username) != ''
+                 GROUP BY username
+                 ORDER BY cnt DESC, username ASC
+                 LIMIT 10",
+            )?;
+            let rows = stmt.query_map([day_cutoff], |r| {
+                Ok(UsernameCount {
+                    username: r.get(0)?,
+                    count: r.get(1)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        let top_agents = {
+            let mut stmt = self.conn.prepare(
+                "SELECT agent_id, MAX(agent_name), COUNT(*) AS cnt,
+                        SUM(CASE WHEN LOWER(decision) = 'block' THEN 1 ELSE 0 END) AS blk
+                 FROM events
+                 WHERE at >= ?1
+                 GROUP BY agent_id
+                 ORDER BY cnt DESC, agent_id ASC
+                 LIMIT 10",
+            )?;
+            let rows = stmt.query_map([day_cutoff], |r| {
+                Ok(AgentActivityStat {
+                    agent_id: r.get(0)?,
+                    agent_name: r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                    events: r.get(2)?,
+                    blocks: r.get(3)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
+        Ok(AnalyticsData {
+            hourly_24h,
+            top_countries,
+            top_protocols,
+            top_usernames,
+            top_agents,
+        })
+    }
+
+    // --- Threat Feeds ---
+
+    pub fn list_feeds(&self) -> Result<Vec<ThreatFeed>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
+             FROM threat_feeds
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], map_feed_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_feed(&self, id: i64) -> Result<Option<ThreatFeed>> {
+        self.conn
+            .query_row(
+                "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
+                 FROM threat_feeds
+                 WHERE id = ?1",
+                [id],
+                map_feed_row,
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub fn list_due_feeds(&self, now: u64) -> Result<Vec<ThreatFeed>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
+             FROM threat_feeds
+             WHERE enabled = 1 AND (last_fetch_at IS NULL OR last_fetch_at + refresh_mins * 60 <= ?1)
+             ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([now as i64], map_feed_row)?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    pub fn create_feed(&self, input: &ThreatFeedInput) -> Result<ThreatFeed> {
+        let (name, url, refresh_mins) = validate_feed_input(input)?;
+        self.conn.execute(
+            "INSERT INTO threat_feeds(name, url, enabled, refresh_mins)
+             VALUES(?1, ?2, ?3, ?4)",
+            params![name, url, if input.enabled { 1i64 } else { 0i64 }, refresh_mins as i64],
+        )?;
+        let id = self.conn.last_insert_rowid();
+        self.get_feed(id)?
+            .ok_or_else(|| anyhow!("failed to load newly created feed"))
+    }
+
+    pub fn update_feed(&self, id: i64, input: &ThreatFeedInput) -> Result<Option<ThreatFeed>> {
+        let (name, url, refresh_mins) = validate_feed_input(input)?;
+        let changed = self.conn.execute(
+            "UPDATE threat_feeds SET name = ?1, url = ?2, enabled = ?3, refresh_mins = ?4 WHERE id = ?5",
+            params![name, url, if input.enabled { 1i64 } else { 0i64 }, refresh_mins as i64, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.get_feed(id)
+    }
+
+    pub fn delete_feed(&self, id: i64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        let changed = tx.execute("DELETE FROM threat_feeds WHERE id = ?1", [id])?;
+        if changed > 0 {
+            let source = format!("feed:{id}");
+            let removed = tx.execute(
+                "DELETE FROM global_lists WHERE source = ?1",
+                [source],
+            )?;
+            if removed > 0 {
+                let next = self.lists_revision()?.saturating_add(1);
+                tx.execute(
+                    "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
+                    [next.to_string()],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
+    pub fn apply_feed_ips(&self, feed_id: i64, ips: &[String], now: u64) -> Result<usize> {
+        let Some(feed) = self.get_feed(feed_id)? else {
+            bail!("threat feed {feed_id} not found");
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let allowed = load_allow_networks_in_tx(&tx, "global")?;
+        let source = format!("feed:{feed_id}");
+        let comment = format!("Фид: {}", truncate(&feed.name, 120));
+        let ttl = feed.refresh_mins.saturating_mul(60).saturating_mul(2).max(86_400);
+        let expires = now.saturating_add(ttl) as i64;
+
+        let mut old_addrs = BTreeSet::new();
+        {
+            let mut stmt = tx.prepare(
+                "SELECT address FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1",
+            )?;
+            let rows = stmt.query_map([&source], |r| r.get::<_, String>(0))?;
+            for r in rows {
+                old_addrs.insert(r?);
+            }
+        }
+
+        let mut desired_addrs = BTreeSet::new();
+        for raw in ips {
+            let Ok(canonical) = validate_deny_address(raw) else {
+                continue;
+            };
+            let Ok(ip) = canonical.parse::<IpAddr>() else {
+                continue;
+            };
+            if is_private_or_special(ip) {
+                continue;
+            }
+            if allowed.iter().any(|net| net.contains(ip)) {
+                continue;
+            }
+            desired_addrs.insert(canonical);
+        }
+
+        let mut changed = false;
+        {
+            let mut del = tx.prepare(
+                "DELETE FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1 AND address = ?2",
+            )?;
+            for addr in old_addrs.difference(&desired_addrs) {
+                changed |= del.execute(params![&source, addr])? > 0;
+            }
+        }
+
+        let mut applied_count = 0usize;
+        {
+            let mut upsert = tx.prepare(
+                "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
+                 VALUES(0, ?1, 'global', ?2, ?3, ?4, ?5)
+                 ON CONFLICT(allow, address, scope) DO UPDATE SET
+                    expires = excluded.expires,
+                    comment = excluded.comment
+                 WHERE global_lists.source = excluded.source",
+            )?;
+            for addr in &desired_addrs {
+                let n = upsert.execute(params![addr, expires, &source, &comment, now as i64])?;
+                if n > 0 {
+                    applied_count += 1;
+                    if !old_addrs.contains(addr) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        tx.execute(
+            "UPDATE threat_feeds SET last_fetch_at = ?1, last_count = ?2, last_error = NULL WHERE id = ?3",
+            params![now as i64, applied_count as i64, feed_id],
+        )?;
+
+        if changed {
+            let next = self.lists_revision()?.saturating_add(1);
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
+                [next.to_string()],
+            )?;
+        }
+
+        tx.commit()?;
+        Ok(applied_count)
+    }
+
+    pub fn record_feed_error(&self, feed_id: i64, error: &str, now: u64) -> Result<()> {
+        let clean_err = truncate(error.trim(), 512);
+        self.conn.execute(
+            "UPDATE threat_feeds SET last_fetch_at = ?1, last_error = ?2 WHERE id = ?3",
+            params![now as i64, clean_err, feed_id],
+        )?;
+        Ok(())
     }
 }
 
@@ -1369,12 +1961,79 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         last_seen_at,
         online,
         created_at: r.get::<_, i64>(13)? as u64,
+        firewall_enabled: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
     })
+}
+
+fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreatFeed> {
+    Ok(ThreatFeed {
+        id: r.get(0)?,
+        name: r.get(1)?,
+        url: r.get(2)?,
+        enabled: r.get::<_, i64>(3)? != 0,
+        refresh_mins: r.get::<_, i64>(4)?.max(5) as u64,
+        last_fetch_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+        last_count: r.get(6)?,
+        last_error: r.get(7)?,
+    })
+}
+
+fn load_settings_in_tx(tx: &Connection) -> Result<ServerSettings> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = 'settings'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(ServerSettings::default()),
+    }
+}
+
+fn load_circuit_breaker_in_tx(tx: &Connection) -> Result<CircuitBreakerState> {
+    let raw: Option<String> = tx
+        .query_row(
+            "SELECT value FROM server_settings WHERE key = 'circuit_breaker'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match raw {
+        Some(json) => Ok(serde_json::from_str(&json).unwrap_or_default()),
+        None => Ok(CircuitBreakerState::default()),
+    }
+}
+
+fn save_circuit_breaker_in_tx(tx: &Connection, state: &CircuitBreakerState) -> Result<()> {
+    let json = serde_json::to_string(state)?;
+    tx.execute(
+        "INSERT INTO server_settings(key, value) VALUES('circuit_breaker', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [json],
+    )?;
+    Ok(())
+}
+
+fn normalize_profile_protocols(raw: Vec<PolicyProtocol>) -> Vec<PolicyProtocol> {
+    let mut by_index: BTreeMap<usize, PolicyProtocol> = default_protocols()
+        .into_iter()
+        .map(|p| (p.index, p))
+        .collect();
+    for item in raw {
+        if item.index < Protocol::ALL.len() {
+            by_index.insert(item.index, item);
+        }
+    }
+    by_index.into_values().collect()
 }
 
 fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyProfileView> {
     let raw_proto: String = r.get(6)?;
-    let protocols = serde_json::from_str(&raw_proto).unwrap_or_else(|_| default_protocols());
+    let protocols = serde_json::from_str::<Vec<PolicyProtocol>>(&raw_proto)
+        .map(normalize_profile_protocols)
+        .unwrap_or_else(|_| default_protocols());
     Ok(PolicyProfileView {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -1461,19 +2120,20 @@ fn reconcile_shared_bans(
     let allowed = load_allow_networks_in_tx(tx, &agent.group_name)?;
     let source = format!("shared:{}", truncate(
         if agent.name.is_empty() { &req.hostname } else { &agent.name }, 48));
-    let mut incoming = BTreeMap::new();
+    let mut incoming: BTreeMap<String, (Option<u64>, String, bool)> = BTreeMap::new();
     let auto = req.shared_bans.iter().map(|b| {
         (
             b.ip.as_str(),
             Some(b.until),
             format!("Автобан ({})", truncate(&b.protocol, 32)),
+            true,
         )
     });
     let manual = page
         .into_iter()
         .flat_map(|p| &p.manual)
-        .map(|(ip, until)| (ip.as_str(), *until, "Ручная блокировка".to_owned()));
-    for (raw, until, comment) in auto.chain(manual) {
+        .map(|(ip, until)| (ip.as_str(), *until, "Ручная блокировка".to_owned(), false));
+    for (raw, until, comment, is_auto) in auto.chain(manual) {
         if until.is_some_and(|t| t <= now || t > i64::MAX as u64) {
             continue;
         }
@@ -1483,7 +2143,7 @@ fn reconcile_shared_bans(
         let ip = address.parse::<IpAddr>()?;
         ensure!(in_range(ip), "IP outside submitted ban interval");
         if !allowed.iter().any(|net| net.contains(ip)) {
-            incoming.insert(address, (until, comment));
+            incoming.insert(address, (until, comment, is_auto));
         }
     }
 
@@ -1499,6 +2159,28 @@ fn reconcile_shared_bans(
         }
     }
 
+    let settings = load_settings_in_tx(tx)?;
+    let mut cb = load_circuit_breaker_in_tx(tx)?;
+    let has_auto = incoming.values().any(|(_, _, is_auto)| *is_auto);
+
+    let mut existing_in_scope = HashSet::new();
+    let mut recent_auto_bans: i64 = 0;
+    if has_auto {
+        let mut stmt = tx.prepare("SELECT address FROM global_lists WHERE allow=0 AND scope=?1")?;
+        for row in stmt.query_map([scope], |r| r.get::<_, String>(0))? {
+            existing_in_scope.insert(row?);
+        }
+        if !cb.tripped && settings.circuit_breaker_limit_per_min > 0 {
+            let cutoff = now.saturating_sub(60) as i64;
+            recent_auto_bans = tx.query_row(
+                "SELECT COUNT(*) FROM global_lists
+                 WHERE allow = 0 AND scope GLOB '@agent:*' AND source LIKE 'shared:%' AND created_at >= ?1",
+                [cutoff],
+                |r| r.get(0),
+            )?;
+        }
+    }
+
     let mut upsert = tx.prepare(
         "INSERT INTO global_lists(allow,address,scope,expires,source,comment,created_at)
          VALUES(0,?1,?2,?3,?4,?5,?6)
@@ -1508,16 +2190,82 @@ fn reconcile_shared_bans(
                 global_lists.source != excluded.source OR global_lists.comment != excluded.comment)
            AND (?7 OR global_lists.expires < excluded.expires)",
     )?;
-    for (address, (until, comment)) in incoming {
-        changed |= upsert.execute(params![
-            address,
+    let mut count_agents_stmt = tx.prepare(
+        "SELECT COUNT(DISTINCT scope) FROM global_lists
+         WHERE allow = 0 AND address = ?1 AND scope GLOB '@agent:*'
+           AND (expires IS NULL OR expires > ?2)",
+    )?;
+    let mut escalate_stmt = tx.prepare(
+        "UPDATE global_lists
+         SET expires = CASE WHEN expires IS NULL THEN NULL WHEN expires < ?1 THEN ?1 ELSE expires END,
+             comment = CASE
+                 WHEN instr(comment, '(эскалация:') > 0 THEN substr(comment, 1, instr(comment, '(эскалация:') - 1) || ?2
+                 ELSE comment || ' ' || ?2
+             END
+         WHERE allow = 0 AND address = ?3 AND scope GLOB '@agent:*'
+           AND (expires IS NULL OR expires > ?4)
+           AND ( (expires IS NOT NULL AND expires < ?5) OR comment NOT LIKE '%' || ?2 || '%' )",
+    )?;
+
+    let mut newly_added_auto: i64 = 0;
+    for (address, (until, comment, is_auto)) in incoming {
+        let already_exists = existing_in_scope.contains(&address);
+        if is_auto && !already_exists {
+            if cb.tripped {
+                continue;
+            }
+            if settings.circuit_breaker_limit_per_min > 0
+                && recent_auto_bans + newly_added_auto >= settings.circuit_breaker_limit_per_min as i64
+            {
+                cb.tripped = true;
+                cb.tripped_at = Some(now);
+                cb.reason = Some(format!(
+                    "Превышен лимит глобальных автобанов: {} за 60 сек (лимит {})",
+                    recent_auto_bans + newly_added_auto,
+                    settings.circuit_breaker_limit_per_min
+                ));
+                save_circuit_breaker_in_tx(tx, &cb)?;
+                continue;
+            }
+        }
+
+        let affected = upsert.execute(params![
+            &address,
             scope,
             until,
-            source,
-            comment,
+            &source,
+            &comment,
             now,
             page.is_some()
-        ])? > 0;
+        ])?;
+        if affected > 0 {
+            changed = true;
+            if is_auto && !already_exists {
+                newly_added_auto += 1;
+                existing_in_scope.insert(address.clone());
+            }
+        }
+
+        if is_auto
+            && settings.cloud_escalation_min_agents > 0
+            && settings.cloud_escalation_ban_secs > 0
+        {
+            let distinct_agents: i64 =
+                count_agents_stmt.query_row(params![&address, now as i64], |r| r.get(0))?;
+            if distinct_agents >= settings.cloud_escalation_min_agents as i64 {
+                let escalated_until = now.saturating_add(settings.cloud_escalation_ban_secs);
+                let threshold_until = escalated_until.saturating_sub(3600);
+                let esc_note = format!("(эскалация: {distinct_agents} серв.)");
+                let esc_updated = escalate_stmt.execute(params![
+                    escalated_until as i64,
+                    &esc_note,
+                    &address,
+                    now as i64,
+                    threshold_until as i64
+                ])?;
+                changed |= esc_updated > 0;
+            }
+        }
     }
     Ok(changed)
 }
@@ -1558,6 +2306,157 @@ fn load_effective_lists_in_tx(
 }
 
 // --- Validation Helpers ---
+
+pub fn validate_http_url(url: &str) -> Result<String> {
+    let trimmed = url.trim();
+    ensure!(
+        !trimmed.is_empty() && trimmed.len() <= 1024,
+        "URL должен содержать от 1 до 1024 символов"
+    );
+    ensure!(
+        trimmed.starts_with("http://") || trimmed.starts_with("https://"),
+        "URL должен начинаться с http:// или https://"
+    );
+    ensure!(
+        !trimmed.chars().any(|c| c.is_control() || c.is_whitespace()),
+        "URL не должен содержать пробелы или управляющие символы"
+    );
+    let after_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or("");
+    let host = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    ensure!(!host.is_empty(), "URL должен содержать имя хоста");
+    Ok(trimmed.to_string())
+}
+
+fn validate_settings(s: &ServerSettings) -> Result<()> {
+    if !s.webhook_url.trim().is_empty() {
+        validate_http_url(&s.webhook_url)?;
+    }
+    ensure!(
+        s.telegram_bot_token.len() <= 256
+            && !s
+                .telegram_bot_token
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "Некорректный токен Telegram-бота"
+    );
+    ensure!(
+        s.telegram_chat_id.len() <= 128
+            && !s
+                .telegram_chat_id
+                .chars()
+                .any(|c| c.is_control() || c.is_whitespace()),
+        "Некорректный Chat ID Telegram"
+    );
+    ensure!(
+        s.offline_alert_mins <= 10_080,
+        "offline_alert_mins не может превышать 10080 (7 дней)"
+    );
+    ensure!(
+        s.spike_threshold_per_min <= 100_000,
+        "spike_threshold_per_min не может превышать 100000"
+    );
+    ensure!(
+        s.cloud_escalation_min_agents <= 1000,
+        "cloud_escalation_min_agents не может превышать 1000"
+    );
+    ensure!(
+        s.cloud_escalation_ban_secs <= 315_360_000,
+        "cloud_escalation_ban_secs не может превышать 10 лет"
+    );
+    ensure!(
+        s.circuit_breaker_limit_per_min <= 100_000,
+        "circuit_breaker_limit_per_min не может превышать 100000"
+    );
+    Ok(())
+}
+
+fn validate_feed_input(input: &ThreatFeedInput) -> Result<(String, String, u64)> {
+    let name = input.name.trim();
+    ensure!(
+        !name.is_empty() && name.chars().count() <= 80,
+        "Название фида должно содержать от 1 до 80 символов"
+    );
+    let url = validate_http_url(&input.url)?;
+    ensure!(
+        (5..=10_080).contains(&input.refresh_mins),
+        "Интервал обновления фида должен быть от 5 до 10080 минут"
+    );
+    Ok((name.to_string(), url, input.refresh_mins))
+}
+
+pub fn is_private_or_special(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+        }
+        IpAddr::V6(v6) => {
+            let seg0 = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg0 & 0xfe00) == 0xfc00
+                || (seg0 & 0xffc0) == 0xfe80
+        }
+    }
+}
+
+pub fn parse_feed_ips(body: &str, max_ips: usize) -> Vec<String> {
+    let cap = max_ips.min(100_000);
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for line in body.lines() {
+        if out.len() >= cap {
+            break;
+        }
+        let no_comment = line
+            .split(['#', ';'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if no_comment.is_empty() {
+            continue;
+        }
+        let token = no_comment.split_whitespace().next().unwrap_or("");
+        if token.is_empty() {
+            continue;
+        }
+        let candidate = if let Some(v4_str) = token.strip_suffix("/32") {
+            if v4_str.parse::<std::net::Ipv4Addr>().is_ok() {
+                v4_str
+            } else {
+                continue;
+            }
+        } else if let Some(v6_str) = token.strip_suffix("/128") {
+            if v6_str.parse::<std::net::Ipv6Addr>().is_ok() {
+                v6_str
+            } else {
+                continue;
+            }
+        } else {
+            token
+        };
+        let Ok(parsed) = candidate.parse::<IpAddr>() else {
+            continue;
+        };
+        let ip = normalize(parsed);
+        if is_private_or_special(ip) {
+            continue;
+        }
+        let s = ip.to_string();
+        if seen.insert(s.clone()) {
+            out.push(s);
+        }
+    }
+    out
+}
 
 pub fn validate_allow_address(value: &str) -> Result<String> {
     let net = value
@@ -1732,10 +2631,10 @@ fn validate_protocol(p: &PolicyProtocol) -> Result<()> {
     }
     if p.enabled && monitor != "traffic" {
         use Protocol::*;
-        if path_count == 0 && !matches!(proto, Rdp | MsSql | MySql | OpenSsh | MsVpn) {
+        if path_count == 0 && !matches!(proto, Rdp | MsSql | MySql | OpenSsh | MsVpn | Smb) {
             bail!("{proto:?}: log file path is required when enabled");
         }
-        if (proto == WebForms || (matches!(proto, Rdp | MsVpn) && path_count > 0))
+        if (proto == WebForms || (matches!(proto, Rdp | MsVpn | Smb) && path_count > 0))
             && p.pattern.is_none()
         {
             bail!("{proto:?}: regex with (?P<ip>...) is required");
@@ -1780,11 +2679,13 @@ pub fn default_protocols() -> Vec<PolicyProtocol> {
                     None,
                 ),
                 MsVpn => (false, None, None),
+                Smb => (false, None, None),
             };
+            let threshold = if *proto == Smb { 5 } else { 3 };
             PolicyProtocol {
                 index,
                 enabled,
-                threshold: 3,
+                threshold,
                 window: 300,
                 duration: 3600,
                 path,
@@ -1811,8 +2712,10 @@ mod tests {
         assert_eq!(profiles[0].name, "Windows Default");
         assert_eq!(profiles[0].mode, "enforce");
         assert!(profiles[0].share_bans);
-        assert_eq!(profiles[0].protocols.len(), 13);
+        assert_eq!(profiles[0].protocols.len(), 14);
         assert!(profiles[0].protocols[0].enabled);
+        assert!(!profiles[0].protocols[13].enabled);
+        assert_eq!(profiles[0].protocols[13].threshold, 5);
 
         let now = 1_700_000_000;
         let (allow_item, rev1) =
@@ -1989,6 +2892,7 @@ mod tests {
             }],
             ban_page: None,
             ban_status: None,
+            firewall_enabled: None,
             shared_bans: vec![
                 // Should be ignored because covered by allow 203.0.113.0/24
                 AgentSharedBan {
@@ -2059,6 +2963,7 @@ mod tests {
                 recent_events: vec![],
                 ban_page: None,
                 ban_status: None,
+                firewall_enabled: None,
                 shared_bans: vec![],
             },
             now + 5,
@@ -2152,6 +3057,7 @@ mod tests {
                 recent_events: vec![],
                 ban_page: None,
                 ban_status: None,
+                firewall_enabled: None,
                 shared_bans: vec![],
             },
             now + 10,
@@ -2179,6 +3085,7 @@ mod tests {
                 recent_events: vec![],
                 ban_page: None,
                 ban_status: None,
+                firewall_enabled: None,
                 shared_bans: vec![],
             },
             now + 61,
@@ -2282,6 +3189,306 @@ mod tests {
         assert_eq!(updated.revision, default_prof.revision + 1);
         assert_eq!(updated.mode, "enforce");
         assert!(updated.share_bans);
+        Ok(())
+    }
+
+    #[test]
+    fn server_settings_persistence_and_validation() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let def = db.get_settings()?;
+        assert_eq!(def, ServerSettings::default());
+        assert_eq!(def.offline_alert_mins, 10);
+        assert_eq!(def.spike_threshold_per_min, 50);
+        assert_eq!(def.cloud_escalation_min_agents, 2);
+        assert_eq!(def.cloud_escalation_ban_secs, 2_592_000);
+        assert_eq!(def.circuit_breaker_limit_per_min, 100);
+
+        let mut custom = def.clone();
+        custom.telegram_bot_token = "123456:ABC-DEF".into();
+        custom.telegram_chat_id = "-100123456".into();
+        custom.webhook_url = "https://hooks.example.com/alert".into();
+        custom.offline_alert_mins = 15;
+        custom.spike_threshold_per_min = 25;
+        custom.alert_on_firewall_off = false;
+        custom.cloud_escalation_min_agents = 3;
+        custom.circuit_breaker_limit_per_min = 50;
+        db.save_settings(&custom)?;
+
+        let loaded = db.get_settings()?;
+        assert_eq!(loaded, custom);
+        let view = loaded.to_view();
+        assert!(view.telegram_bot_token.is_empty());
+        assert!(view.telegram_bot_token_set);
+
+        // Invalid webhook URL rejected
+        let mut bad = custom.clone();
+        bad.webhook_url = "ftp://example.com/hook".into();
+        assert!(db.save_settings(&bad).is_err());
+
+        // Control chars in token rejected
+        let mut bad_tok = custom;
+        bad_tok.telegram_bot_token = "bad token\n".into();
+        assert!(db.save_settings(&bad_tok).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn analytics_24h_buckets_and_top_breakdowns() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_100_000u64;
+        let (_, tok_a) = db.create_agent("SRV-A", "prod", None, now)?;
+        let (_, tok_b) = db.create_agent("SRV-B", "prod", None, now)?;
+        let auth_a = db.find_agent_by_token(&tok_a)?.unwrap();
+        let auth_b = db.find_agent_by_token(&tok_b)?.unwrap();
+
+        let req_a: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "firewall_enabled": false,
+            "recent_events": [
+                { "seq": 1, "at": now - 100, "ip": "198.51.100.1", "protocol": "rdp", "decision": "block", "username": "Administrator" },
+                { "seq": 2, "at": now - 90, "ip": "198.51.100.2", "protocol": "rdp", "decision": "attempt", "username": "Administrator" },
+                { "seq": 3, "at": now - 3700, "ip": "198.51.100.3", "protocol": "ssh", "decision": "block", "username": "root" },
+                { "seq": 4, "at": now - 90_000, "ip": "198.51.100.4", "protocol": "ftp", "decision": "block", "username": "old" }
+            ]
+        }))?;
+        db.process_agent_sync(&auth_a, &req_a, now)?;
+        assert_eq!(db.get_agent(auth_a.id, now)?.unwrap().firewall_enabled, Some(false));
+
+        let req_b: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "firewall_enabled": true,
+            "recent_events": [
+                { "seq": 1, "at": now - 50, "ip": "198.51.100.1", "protocol": "rdp", "decision": "block", "username": "admin" }
+            ]
+        }))?;
+        db.process_agent_sync(&auth_b, &req_b, now)?;
+        assert_eq!(db.get_agent(auth_b.id, now)?.unwrap().firewall_enabled, Some(true));
+
+        let countries = crate::country::Countries::default();
+        let data = db.analytics(now, &countries)?;
+        assert_eq!(data.hourly_24h.len(), 24);
+        let total_events: i64 = data.hourly_24h.iter().map(|b| b.events).sum();
+        let total_blocks: i64 = data.hourly_24h.iter().map(|b| b.blocks).sum();
+        assert_eq!(total_events, 4);
+        assert_eq!(total_blocks, 3);
+
+        assert_eq!(data.top_protocols[0].protocol, "rdp");
+        assert_eq!(data.top_protocols[0].count, 3);
+        assert_eq!(data.top_protocols[1].protocol, "ssh");
+        assert_eq!(data.top_protocols[1].count, 1);
+
+        assert_eq!(data.top_usernames[0].username, "Administrator");
+        assert_eq!(data.top_usernames[0].count, 2);
+
+        assert_eq!(data.top_agents[0].agent_name, "SRV-A");
+        assert_eq!(data.top_agents[0].events, 3);
+        assert_eq!(data.top_agents[0].blocks, 2);
+        assert_eq!(data.top_agents[1].agent_name, "SRV-B");
+        assert_eq!(data.top_agents[1].events, 1);
+        assert_eq!(data.top_agents[1].blocks, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn threat_feeds_parse_apply_allowlist_and_delete_cleanup() -> Result<()> {
+        let raw = "
+            # Comment line
+            ; Semicolon comment
+            198.51.100.10 # inline comment
+            198.51.100.10/32 ; duplicate host CIDR
+            203.0.113.55
+            2001:db8::1/128
+            10.0.0.1
+            192.168.1.5
+            127.0.0.1
+            224.0.0.1
+            not-an-ip
+            198.51.100.0/24
+        ";
+        let ips = parse_feed_ips(raw, 5000);
+        assert_eq!(
+            ips,
+            vec!["198.51.100.10", "203.0.113.55", "2001:db8::1"]
+        );
+        // Max cap respected
+        assert_eq!(parse_feed_ips(raw, 2).len(), 2);
+
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000u64;
+        // Allow 203.0.113.0/24 so 203.0.113.55 must be skipped
+        db.add_global_list(true, "203.0.113.0/24", None, "global", "manual", "trusted", now)?;
+        let feed = db.create_feed(&ThreatFeedInput {
+            name: "Blocklist.de".into(),
+            url: "https://lists.example.com/all.txt".into(),
+            enabled: true,
+            refresh_mins: 360,
+        })?;
+        let rev_before = db.lists_revision()?;
+        let applied = db.apply_feed_ips(feed.id, &ips, now)?;
+        assert_eq!(applied, 2);
+        let rev_after = db.lists_revision()?;
+        assert!(rev_after > rev_before);
+
+        let (_, items) = db.list_global_lists(now)?;
+        let feed_source = format!("feed:{}", feed.id);
+        let feed_items: Vec<_> = items.iter().filter(|i| i.source == feed_source).collect();
+        assert_eq!(feed_items.len(), 2);
+        assert!(feed_items.iter().all(|i| i.address != "203.0.113.55"));
+        assert!(feed_items.iter().all(|i| i.expires == Some(now + 86_400)));
+
+        let updated_feed = db.get_feed(feed.id)?.unwrap();
+        assert_eq!(updated_feed.last_fetch_at, Some(now));
+        assert_eq!(updated_feed.last_count, 2);
+        assert!(updated_feed.last_error.is_none());
+
+        // Deleting feed removes its global_lists entries and bumps revision
+        assert!(db.delete_feed(feed.id)?);
+        let rev_del = db.lists_revision()?;
+        assert!(rev_del > rev_after);
+        let (_, items_after) = db.list_global_lists(now)?;
+        assert!(!items_after.iter().any(|i| i.source == feed_source));
+        Ok(())
+    }
+
+    #[test]
+    fn cloud_escalation_extends_ban_when_multiple_agents_report_same_ip() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000u64;
+        let (_, tok_a) = db.create_agent("SRV-A", "prod", None, now)?;
+        let (_, tok_b) = db.create_agent("SRV-B", "prod", None, now)?;
+        let (_, tok_c) = db.create_agent("SRV-C", "prod", None, now)?;
+        let auth_a = db.find_agent_by_token(&tok_a)?.unwrap();
+        let auth_b = db.find_agent_by_token(&tok_b)?.unwrap();
+        let auth_c = db.find_agent_by_token(&tok_c)?.unwrap();
+
+        let ban_req: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "shared_bans": [
+                { "ip": "198.51.100.77", "protocol": "rdp", "until": now + 3600 }
+            ]
+        }))?;
+
+        // First agent reports: normal 3600s ban
+        db.process_agent_sync(&auth_a, &ban_req, now)?;
+        let (_, lists1) = db.list_global_lists(now)?;
+        let entry1 = lists1.iter().find(|i| i.address == "198.51.100.77").unwrap();
+        assert_eq!(entry1.expires, Some(now + 3600));
+        assert!(!entry1.comment.contains("эскалация"));
+
+        // Second agent reports same IP -> escalates to 30 days (2_592_000s)
+        db.process_agent_sync(&auth_b, &ban_req, now)?;
+        let (_, lists2) = db.list_global_lists(now)?;
+        let entries: Vec<_> = lists2.iter().filter(|i| i.address == "198.51.100.77").collect();
+        assert_eq!(entries.len(), 2);
+        for e in &entries {
+            assert_eq!(e.expires, Some(now + 2_592_000));
+            assert!(
+                e.comment.contains("(эскалация: 2 серв.)"),
+                "unexpected comment: {}",
+                e.comment
+            );
+        }
+
+        // Third agent receives the escalated ban expiry
+        let empty_req: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce"
+        }))?;
+        let resp_c = db.process_agent_sync(&auth_c, &empty_req, now + 1)?;
+        assert_eq!(
+            resp_c.lists.unwrap().deny.get("198.51.100.77"),
+            Some(&Some(now + 2_592_000))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn circuit_breaker_trips_pauses_auto_bans_and_resets() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let now = 1_700_000_000u64;
+        let mut settings = db.get_settings()?;
+        settings.circuit_breaker_limit_per_min = 3;
+        db.save_settings(&settings)?;
+
+        let (_, tok_a) = db.create_agent("SRV-A", "prod", None, now)?;
+        let auth_a = db.find_agent_by_token(&tok_a)?.unwrap();
+
+        // Submit 5 auto-bans in one batch with limit=3 -> first 3 inserted, 4th trips breaker
+        let req: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "shared_bans": [
+                { "ip": "198.51.100.1", "protocol": "rdp", "until": now + 3600 },
+                { "ip": "198.51.100.2", "protocol": "rdp", "until": now + 3600 },
+                { "ip": "198.51.100.3", "protocol": "rdp", "until": now + 3600 },
+                { "ip": "198.51.100.4", "protocol": "rdp", "until": now + 3600 },
+                { "ip": "198.51.100.5", "protocol": "rdp", "until": now + 3600 }
+            ]
+        }))?;
+        db.process_agent_sync(&auth_a, &req, now)?;
+
+        let cb = db.get_circuit_breaker()?;
+        assert!(cb.tripped);
+        assert_eq!(cb.tripped_at, Some(now));
+        assert!(cb.reason.is_some());
+
+        let (_, items) = db.list_global_lists(now)?;
+        assert_eq!(items.len(), 3);
+
+        let ov = db.overview(now)?;
+        assert!(ov.circuit_breaker_tripped);
+
+        // Reset circuit breaker and sync again after 61s -> new bans allowed
+        db.reset_circuit_breaker()?;
+        assert!(!db.get_circuit_breaker()?.tripped);
+        let req2: AgentSyncRequest = serde_json::from_value(serde_json::json!({
+            "mode": "enforce",
+            "shared_bans": [
+                { "ip": "198.51.100.6", "protocol": "rdp", "until": now + 3600 }
+            ]
+        }))?;
+        db.process_agent_sync(&auth_a, &req2, now + 61)?;
+        let (_, items2) = db.list_global_lists(now + 61)?;
+        assert!(items2.iter().any(|i| i.address == "198.51.100.6"));
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_13_protocol_profile_backfills_smb_and_smb_validates() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let legacy: Vec<PolicyProtocol> = default_protocols().into_iter().take(13).collect();
+        assert_eq!(legacy.len(), 13);
+        let legacy_json = serde_json::to_string(&legacy)?;
+        db.conn.execute(
+            "UPDATE policy_profiles SET protocols_json = ?1 WHERE id = 1",
+            [legacy_json],
+        )?;
+
+        let loaded = db.get_profile(1)?.expect("default profile");
+        assert_eq!(loaded.protocols.len(), 14);
+        assert_eq!(loaded.protocols[13].index, 13);
+        assert!(!loaded.protocols[13].enabled);
+        assert_eq!(loaded.protocols[13].threshold, 5);
+        assert_eq!(loaded.protocols[13].window, 300);
+        assert_eq!(loaded.protocols[13].duration, 3600);
+
+        // Enabling SMB (index 13) with no log path validates cleanly
+        let mut updated_protos = loaded.protocols.clone();
+        updated_protos[13].enabled = true;
+        let saved = db.update_profile(
+            1,
+            &ProfileInput {
+                name: loaded.name.clone(),
+                mode: loaded.mode.clone(),
+                poll_secs: loaded.poll_secs,
+                retention_secs: loaded.retention_secs,
+                share_bans: loaded.share_bans,
+                protocols: updated_protos,
+                protection: loaded.protection.clone(),
+            },
+            now_secs(),
+        )?
+        .expect("updated profile");
+        assert_eq!(saved.protocols.len(), 14);
+        assert!(saved.protocols[13].enabled);
         Ok(())
     }
 }

@@ -396,6 +396,82 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   .setup .modal-head h3 { overflow-wrap:anywhere; }
 }
 
+/* Header version & update badge */
+.topbar-title { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+.server-ver {
+  font-family: var(--mono); font-size: 11px; color: var(--muted);
+  background: var(--card); border: 1px solid var(--border);
+  padding: 2px 7px; border-radius: 999px;
+}
+.update-pill {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+  background: var(--amber-bg); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.45);
+  transition: 0.15s; white-space: nowrap;
+}
+.update-pill:hover { background: rgba(245, 158, 11, 0.25); color: #fde68a; }
+
+/* Circuit Breaker Banner */
+.cb-banner {
+  background: linear-gradient(90deg, rgba(239, 68, 68, 0.2), rgba(245, 158, 11, 0.16));
+  border-bottom: 1px solid rgba(239, 68, 68, 0.5);
+  padding: 12px 24px; display: flex; align-items: center; justify-content: space-between;
+  gap: 14px; flex-wrap: wrap;
+}
+.cb-banner-text { display: flex; flex-direction: column; gap: 2px; }
+.cb-banner-title { font-weight: 700; color: #fca5a5; font-size: 14px; }
+.cb-banner-sub { font-size: 12px; color: #fde68a; }
+
+/* 24h Analytics Chart & Cards */
+.chart-legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--muted); }
+.chart-legend-item { display: inline-flex; align-items: center; gap: 6px; }
+.chart-swatch { width: 10px; height: 10px; border-radius: 2px; display: inline-block; }
+.chart-wrap { padding: 14px 18px 12px; }
+.chart-bars {
+  display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px;
+  align-items: end; height: 150px; padding-top: 8px;
+  border-bottom: 1px solid var(--border);
+}
+.chart-col {
+  display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+  height: 100%; position: relative; cursor: default;
+}
+.chart-col:hover { background: rgba(56, 189, 248, 0.06); border-radius: 4px 4px 0 0; }
+.chart-pair {
+  display: flex; align-items: flex-end; justify-content: center; gap: 2px;
+  width: 100%; height: 100%; padding: 0 1px;
+}
+.chart-bar { width: 46%; min-width: 3px; border-radius: 3px 3px 0 0; transition: height 0.2s; }
+.chart-bar-ev { background: var(--accent); opacity: 0.85; }
+.chart-bar-bl { background: var(--red); opacity: 0.9; }
+.chart-xlabels {
+  display: grid; grid-template-columns: repeat(24, minmax(0, 1fr)); gap: 4px;
+  margin-top: 6px; font-size: 10px; color: var(--muted); text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+.analytics-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px; margin-bottom: 18px;
+}
+.analytics-grid .panel { margin-bottom: 0; }
+.rank-list { display: flex; flex-direction: column; gap: 9px; }
+.rank-row { display: flex; flex-direction: column; gap: 4px; }
+.rank-head { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; font-size: 13px; }
+.rank-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rank-val { font-variant-numeric: tabular-nums; font-weight: 600; white-space: nowrap; }
+.rank-track { height: 5px; background: var(--bg); border-radius: 999px; overflow: hidden; }
+.rank-fill { height: 100%; background: var(--accent); border-radius: 999px; }
+.rank-fill-red { background: var(--red); }
+
+/* Threat Feeds & Settings */
+.preset-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+.settings-stack { display: grid; grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); gap: 16px; }
+@media (max-width: 580px) {
+  .settings-stack { grid-template-columns: minmax(0, 1fr); }
+  .chart-xlabels { font-size: 9px; }
+}
+.form-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+.fw-tag { margin-top: 4px; }
 
 </style>
 </head>
@@ -446,6 +522,8 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       <button class="nav-btn" data-view="lists">Централизованные списки</button>
       <button class="nav-btn" data-view="profiles">Профили настроек</button>
       <button class="nav-btn" data-view="events">Журнал атак</button>
+      <button class="nav-btn" data-view="feeds">Фиды угроз</button>
+      <button class="nav-btn" data-view="settings">Оповещения и защита</button>
     </nav>
     <div class="sidebar-foot">
       <div class="user-badge" id="current-user">admin</div>
@@ -455,7 +533,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 
   <div class="main">
     <header class="topbar">
-      <h2 id="view-title">Обзор</h2>
+      <div class="topbar-title">
+        <h2 id="view-title">Обзор</h2>
+        <span id="server-version" class="server-ver hidden"></span>
+        <a id="server-update-pill" class="update-pill hidden" target="_blank" rel="noopener noreferrer"></a>
+      </div>
       <div class="topbar-actions">
         <label class="checkbox-row small muted">
           <input type="checkbox" id="auto-refresh" checked>
@@ -464,6 +546,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
         <button class="btn btn-sm" id="refresh-btn">Обновить данные</button>
       </div>
     </header>
+    <div id="circuit-breaker-banner" class="cb-banner hidden" role="alert"></div>
     <main class="content" id="main-content"></main>
   </div>
 </div>
@@ -486,13 +569,15 @@ const PROTOCOLS = [
   { index: 9, key: 'openssh', label: 'OpenSSH' },
   { index: 10, key: 'webforms', label: 'Web Forms (regex)' },
   { index: 11, key: 'rdwebaccess', label: 'RD Web Access' },
-  { index: 12, key: 'msvpn', label: 'MS VPN (RRAS)' }
+  { index: 12, key: 'msvpn', label: 'MS VPN (RRAS)' },
+  { index: 13, key: 'smb', label: 'SMB (445/TCP)' }
 ];
 
 const state = {
   user: null,
   view: 'dashboard',
   overview: null,
+  analytics: null,
   agents: [],
   lists: { revision: 1, items: [] },
   listTab: 'deny',
@@ -500,6 +585,8 @@ const state = {
   selectedProfileId: null,
   events: [],
   eventFilters: { q: '', agent_id: '', protocol: '', limit: '100' },
+  feeds: [],
+  settings: null,
   timer: null
 };
 
@@ -535,7 +622,9 @@ async function api(path, opts = {}) {
     throw new Error('Требуется авторизация');
   }
   if (!res.ok) {
-    throw new Error(data.error || ('Ошибка HTTP ' + res.status));
+    const err = new Error(data.error || ('Ошибка HTTP ' + res.status));
+    err.status = res.status;
+    throw err;
   }
   return data;
 }
@@ -600,6 +689,9 @@ function showLogin() {
   Object.assign(fleet,{status:'all',group:'',search:'',expanded:null});
   closeModal();
   stopTimer();
+  document.getElementById('circuit-breaker-banner').classList.add('hidden');
+  document.getElementById('server-update-pill').classList.add('hidden');
+  document.getElementById('server-version').classList.add('hidden');
   document.getElementById('app-view').classList.add('hidden');
   document.getElementById('login-view').classList.remove('hidden');
   document.getElementById('login-pass').value = '';
@@ -640,8 +732,8 @@ document.getElementById('login-form').addEventListener('submit', async (e) => {
     });
     showApp(res.username || username);
   } catch (err) {
-    errEl.textContent = err.message;
-    errEl.classList.remove('hidden');
+    errEl.className = 'alert ' + (err.status === 429 ? 'alert-amber' : 'alert-red');
+    errEl.textContent = err.message || 'Ошибка входа';
   }
 });
 
@@ -657,7 +749,9 @@ const VIEW_TITLES = {
   agents: 'Серверы Windows',
   lists: 'Централизованные списки',
   profiles: 'Профили настроек',
-  events: 'Журнал атак'
+  events: 'Журнал атак',
+  feeds: 'Фиды угроз',
+  settings: 'Оповещения и защита'
 };
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
@@ -681,7 +775,9 @@ function startTimer() {
     // Do not interrupt profile editing or open modals
     if (!document.getElementById('modal-root').classList.contains('hidden')) return;
     if (state.view === 'agents' && document.activeElement?.closest('.fleet-links')) return;
-    if (state.view === 'profiles' || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing]'))) return;
+    if (state.view === 'profiles' || state.view === 'settings'
+      || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing]'))
+      || (state.view === 'feeds' && document.querySelector('#add-feed-form[data-editing]'))) return;
     loadCurrentView(true);
   }, 15000);
 }
@@ -689,12 +785,69 @@ function stopTimer() {
   if (state.timer) { clearInterval(state.timer); state.timer = null; }
 }
 
+function updateServerChrome(overview) {
+  if (!overview) return;
+  const verEl = document.getElementById('server-version');
+  if (verEl && overview.server_version) {
+    verEl.textContent = 'v' + overview.server_version;
+    verEl.classList.remove('hidden');
+  }
+  const pill = document.getElementById('server-update-pill');
+  if (pill) {
+    if (overview.server_update_available === true && overview.latest_server_version) {
+      const rawUrl = String(overview.server_release_url || '');
+      const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : 'https://github.com/onepyad/RustGuard/releases/latest';
+      pill.href = safeUrl;
+      pill.textContent = 'Доступно обновление v' + overview.latest_server_version;
+      pill.classList.remove('hidden');
+    } else {
+      pill.classList.add('hidden');
+    }
+  }
+  const cb = document.getElementById('circuit-breaker-banner');
+  if (cb) {
+    if (overview.circuit_breaker_tripped === true) {
+      const reason = overview.circuit_breaker_reason || 'Превышен лимит глобальных автобанов';
+      const when = overview.circuit_breaker_tripped_at ? ' · ' + fmtTime(overview.circuit_breaker_tripped_at) : '';
+      cb.innerHTML = `
+        <div class="cb-banner-text">
+          <div class="cb-banner-title">Аварийный предохранитель сработал — глобальные автобаны на паузе</div>
+          <div class="cb-banner-sub">${esc(reason)}${esc(when)}</div>
+        </div>
+        <button type="button" class="btn btn-sm btn-primary" onclick="resetCircuitBreaker()">Сбросить паузу</button>
+      `;
+      cb.classList.remove('hidden');
+    } else {
+      cb.classList.add('hidden');
+      cb.innerHTML = '';
+    }
+  }
+}
+
+async function resetCircuitBreaker() {
+  try {
+    await api('/api/v1/admin/circuit-breaker/reset', { method: 'POST', body: '{}' });
+    toast('Аварийный предохранитель сброшен');
+    const overview = await api('/api/v1/admin/overview');
+    state.overview = overview;
+    updateServerChrome(overview);
+    if (state.view === 'dashboard') renderDashboard();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
 async function loadCurrentView(silent = false) {
   try {
     if (state.view === 'dashboard') {
-      const overview = await api('/api/v1/admin/overview');
+      const [overview, analytics] = await Promise.all([
+        api('/api/v1/admin/overview'),
+        api('/api/v1/admin/analytics')
+      ]);
       if (state.view !== 'dashboard') return;
       state.overview = overview;
+      state.analytics = analytics;
+      updateServerChrome(overview);
       renderDashboard();
     } else if (state.view === 'agents') {
       const [ag, pr] = await Promise.all([
@@ -735,6 +888,16 @@ async function loadCurrentView(silent = false) {
       state.eventCountries = ev.countries;
       state.agents = ag.agents || [];
       renderEvents();
+    } else if (state.view === 'feeds') {
+      const res = await api('/api/v1/admin/feeds');
+      if (state.view !== 'feeds') return;
+      state.feeds = res.feeds || [];
+      renderFeeds();
+    } else if (state.view === 'settings') {
+      const s = await api('/api/v1/admin/settings');
+      if (state.view !== 'settings') return;
+      state.settings = s;
+      renderSettings();
     }
   } catch (err) {
     if (!silent) toast('Ошибка: ' + err.message);
@@ -764,6 +927,127 @@ async function quickBanEverywhere(ip, proto) {
 }
 
 // --- 1. Dashboard ---
+
+function countryCodeLabel(code) {
+  if (!code) return '—';
+  try {
+    const name = new Intl.DisplayNames(['ru'], { type: 'region' }).of(code);
+    return name ? `${name} (${code})` : code;
+  } catch {
+    return code;
+  }
+}
+
+function renderAnalyticsSection(a) {
+  if (!a) return '';
+  const hourly = Array.isArray(a.hourly_24h) ? a.hourly_24h : [];
+  const maxVal = Math.max(1, ...hourly.map(b => Math.max(Number(b.events) || 0, Number(b.blocks) || 0)));
+  const totalEv = hourly.reduce((s, b) => s + (Number(b.events) || 0), 0);
+  const totalBl = hourly.reduce((s, b) => s + (Number(b.blocks) || 0), 0);
+
+  const barsHtml = hourly.map(b => {
+    const ev = Number(b.events) || 0;
+    const bl = Number(b.blocks) || 0;
+    const evH = ev > 0 ? Math.max(4, Math.round((ev / maxVal) * 100)) : 0;
+    const blH = bl > 0 ? Math.max(4, Math.round((bl / maxVal) * 100)) : 0;
+    const d = new Date((Number(b.hour_ts) || 0) * 1000);
+    const localHour = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
+    const localDay = d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
+    const tip = `${localDay} ${localHour} — Событий: ${ev}, Блокировок: ${bl}`;
+    return `<div class="chart-col" title="${esc(tip)}">
+      <div class="chart-pair">
+        <div class="chart-bar chart-bar-ev" style="height:${evH}%"></div>
+        <div class="chart-bar chart-bar-bl" style="height:${blH}%"></div>
+      </div>
+    </div>`;
+  }).join('');
+
+  const xLabelsHtml = hourly.map((b, i) => {
+    const show = i % 3 === 0 || i === hourly.length - 1;
+    if (!show) return '<span></span>';
+    const d = new Date((Number(b.hour_ts) || 0) * 1000);
+    const hh = String(d.getHours()).padStart(2, '0');
+    return `<span>${esc(hh)}</span>`;
+  }).join('');
+
+  const countries = a.top_countries || [];
+  const maxCountry = Math.max(1, ...countries.map(x => Number(x.count) || 0));
+  const countriesHtml = countries.length
+    ? `<div class="rank-list">${countries.map(c => {
+        const pct = Math.max(4, Math.round(((Number(c.count) || 0) / maxCountry) * 100));
+        return `<div class="rank-row">
+          <div class="rank-head">
+            <span class="rank-label" title="${esc(countryCodeLabel(c.country))}">${esc(countryCodeLabel(c.country))}</span>
+            <span class="rank-val">${esc(c.count)}</span>
+          </div>
+          <div class="rank-track"><div class="rank-fill" style="width:${pct}%"></div></div>
+        </div>`;
+      }).join('')}</div>`
+    : '<div class="muted small">Нет данных за 24ч</div>';
+
+  const protos = a.top_protocols || [];
+  const maxProto = Math.max(1, ...protos.map(x => Number(x.count) || 0));
+  const protosHtml = protos.length
+    ? `<div class="rank-list">${protos.map(p => {
+        const pct = Math.max(4, Math.round(((Number(p.count) || 0) / maxProto) * 100));
+        return `<div class="rank-row">
+          <div class="rank-head">
+            <span class="rank-label mono">${esc(String(p.protocol || '—').toUpperCase())}</span>
+            <span class="rank-val">${esc(p.count)}</span>
+          </div>
+          <div class="rank-track"><div class="rank-fill rank-fill-red" style="width:${pct}%"></div></div>
+        </div>`;
+      }).join('')}</div>`
+    : '<div class="muted small">Нет данных за 24ч</div>';
+
+  const users = a.top_usernames || [];
+  const usersHtml = users.length
+    ? `<table><thead><tr><th>Логин</th><th style="text-align:right">Попыток</th></tr></thead><tbody>${
+        users.map(u => `<tr><td class="mono">${esc(u.username)}</td><td style="text-align:right"><span class="badge badge-amber">${esc(u.count)}</span></td></tr>`).join('')
+      }</tbody></table>`
+    : '<div class="panel-body muted small">Нет данных за 24ч</div>';
+
+  const agents = a.top_agents || [];
+  const agentsHtml = agents.length
+    ? `<table><thead><tr><th>Сервер</th><th style="text-align:right">Событий</th><th style="text-align:right">Банов</th></tr></thead><tbody>${
+        agents.map(ag => `<tr><td>${esc(ag.agent_name)}</td><td style="text-align:right">${esc(ag.events)}</td><td style="text-align:right"><span class="badge badge-red">${esc(ag.blocks)}</span></td></tr>`).join('')
+      }</tbody></table>`
+    : '<div class="panel-body muted small">Нет данных за 24ч</div>';
+
+  return `
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Активность атак за 24 часа</h3>
+        <div class="chart-legend">
+          <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--accent)"></span>События (${esc(totalEv)})</span>
+          <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--red)"></span>Блокировки (${esc(totalBl)})</span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <div class="chart-bars">${barsHtml || '<div class="muted small">Нет данных</div>'}</div>
+        <div class="chart-xlabels">${xLabelsHtml}</div>
+      </div>
+    </div>
+    <div class="analytics-grid">
+      <div class="panel">
+        <div class="panel-head"><h3>Топ стран (24ч)</h3></div>
+        <div class="panel-body">${countriesHtml}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Топ протоколов (24ч)</h3></div>
+        <div class="panel-body">${protosHtml}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Топ подбираемых логинов (24ч)</h3></div>
+        <div class="table-wrap">${usersHtml}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Атакуемые серверы (24ч)</h3></div>
+        <div class="table-wrap">${agentsHtml}</div>
+      </div>
+    </div>
+  `;
+}
 
 function renderDashboard() {
   const o = state.overview;
@@ -811,6 +1095,7 @@ function renderDashboard() {
         <div class="kpi-sub">Всего в базе: ${esc(o.total_events)}</div>
       </div>
     </div>
+    ${renderAnalyticsSection(state.analytics)}
     <div class="grid-2">
       <div class="panel">
         <div class="panel-head"><h3>Топ атакующих IP (24ч)</h3></div>
@@ -1048,12 +1333,27 @@ function agentGroups() {
 function linkState(a) {
   return !a.last_seen_at ? 'waiting' : a.online ? 'online' : 'offline';
 }
+function firewallBadge(a) {
+  if (a.firewall_enabled === false) {
+    return '<div class="fw-tag"><span class="badge badge-red">Firewall выкл.!</span></div>';
+  }
+  if (a.firewall_enabled === true) {
+    return '<div class="fw-tag"><span class="badge badge-green">FW вкл.</span></div>';
+  }
+  return '';
+}
 function fleetDetails(a,issue) {
   const waiting=!a.last_seen_at;
+  const fwText = a.firewall_enabled === false
+    ? '<span class="badge badge-red">Firewall выкл.!</span>'
+    : a.firewall_enabled === true
+      ? '<span class="badge badge-green">FW вкл.</span>'
+      : '—';
   const parts=[
     ['Компьютер',esc(a.hostname || 'Ещё не подключён')],
     ['Операционная система',esc(a.os_version || '—')],
     ['Последняя связь',esc(fmtTime(a.last_seen_at))],
+    ['Windows Firewall',fwText],
     ['Мониторинг',waiting?'—':monitoring(a)],
     ['Обмен блокировками',issue?esc(issue):'Отправлено на сервер · '+esc(a.published_bans)],
     ['Обновления',a.updater?esc(!a.updater.auto_check?'Расписание выключено':a.updater.auto_install?'Автоустановка включена':'Только проверка')+
@@ -1102,6 +1402,7 @@ function fleetRow(a) {
       <div class="mode-name ${!a.online?'muted':a.mode==='enforce'&&!errors&&modules.length?'good':'warn'}">${mode}</div>
       ${waiting?'':errors?'<div class="small warn">Ошибка модуля</div>':issue?`<div class="small warn">${esc(issue)}</div>`:
         `<div class="small muted">${modules.length===1?esc(String(modules[0].module || 'Модуль').toUpperCase()):'Модулей · '+modules.length}</div>`}
+      ${waiting?'':firewallBadge(a)}
     </td>
     <td class="totals"><span class="compact-label">Мои IP</span>${esc(report?.local_applied??'—')}</td>
     <td class="totals"><span class="compact-label">База ИП</span>${esc(report?.cloud_applied??'—')}</td>
@@ -1582,7 +1883,7 @@ function options(items, selected) {
 function sourceEditor(meta,cfg) {
   const idx=meta.index;
   const canCapture=[0,1,2,3,4,5,8,11].includes(idx);
-  const eventLog=[0,6,7,9,12].includes(idx);
+  const eventLog=[0,6,7,9,12,13].includes(idx);
   const serverTypes={
     1:[['iis','Microsoft IIS'],['filezilla','FileZilla Server'],['vsftpd','vsftpd']],
     2:[['iis','Microsoft IIS'],['apache_nginx','Apache / Nginx']],
@@ -1951,6 +2252,367 @@ function renderEvents() {
     };
     loadCurrentView();
   });
+}
+
+// --- 6. Threat Feeds ---
+
+const FEED_PRESETS = {
+  firehol: {
+    name: 'FireHOL Level 1',
+    url: 'https://raw.githubusercontent.com/firehol/blocklist-ipsets/master/firehol_level1.netset',
+    refresh_mins: 360
+  },
+  et: {
+    name: 'Emerging Threats Compromised',
+    url: 'https://rules.emergingthreats.net/blockrules/compromised-ips.txt',
+    refresh_mins: 360
+  }
+};
+
+function fillFeedPreset(key) {
+  const p = FEED_PRESETS[key];
+  const form = document.getElementById('add-feed-form');
+  if (!p || !form) return;
+  form.elements.name.value = p.name;
+  form.elements.url.value = p.url;
+  form.elements.refresh_mins.value = String(p.refresh_mins);
+  form.dataset.editing = 'true';
+  form.elements.name.focus();
+}
+
+function renderFeeds() {
+  const rows = (state.feeds || []).map(f => `
+    <tr>
+      <td style="font-weight:600">${esc(f.name)}</td>
+      <td class="mono small" style="max-width:340px;overflow-wrap:anywhere">${esc(f.url)}</td>
+      <td>${f.enabled ? '<span class="badge badge-green">Вкл.</span>' : '<span class="badge badge-gray">Выкл.</span>'}</td>
+      <td class="small muted">${esc(f.refresh_mins)} мин</td>
+      <td class="small muted">${f.last_fetch_at ? esc(fmtTime(f.last_fetch_at)) : 'Не загружался'}</td>
+      <td><span class="badge badge-blue">${esc(f.last_count)}</span></td>
+      <td class="small" style="max-width:220px;overflow-wrap:anywhere">${f.last_error ? `<span style="color:var(--red)">${esc(f.last_error)}</span>` : '<span class="muted">—</span>'}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-sm" onclick="toggleFeed(${f.id})">${f.enabled ? 'Выкл' : 'Вкл'}</button>
+        <button class="btn btn-sm" id="feed-ref-${f.id}" onclick="refreshFeed(${f.id})">Обновить</button>
+        <button class="btn btn-sm btn-danger" onclick="deleteFeed(${f.id}, this.dataset.name)" data-name="${esc(f.name)}">Удалить</button>
+      </td>
+    </tr>
+  `).join('') || '<tr><td colspan="8" class="muted">Фиды угроз пока не добавлены</td></tr>';
+
+  document.getElementById('main-content').innerHTML = `
+    <div class="panel">
+      <div class="panel-head"><h3>Добавить фид угроз (IP / CIDR)</h3></div>
+      <div class="panel-body">
+        <div class="preset-row">
+          <span class="small muted">Быстрое заполнение:</span>
+          <button type="button" class="btn btn-sm" onclick="fillFeedPreset('firehol')">FireHOL Level 1</button>
+          <button type="button" class="btn btn-sm" onclick="fillFeedPreset('et')">Emerging Threats Compromised</button>
+        </div>
+        <form id="add-feed-form" class="inline-form">
+          <div class="field" style="flex:1 1 180px">
+            <label for="feed-name">Название</label>
+            <input id="feed-name" name="name" type="text" placeholder="FireHOL Level 1" maxlength="80" required>
+          </div>
+          <div class="field" style="flex:2 1 280px">
+            <label for="feed-url">URL списка</label>
+            <input id="feed-url" name="url" type="text" placeholder="https://..." required>
+          </div>
+          <div class="field" style="flex:0.5 1 120px">
+            <label for="feed-mins">Интервал, мин</label>
+            <input id="feed-mins" name="refresh_mins" type="number" min="15" max="10080" value="360" required>
+          </div>
+          <button type="submit" class="btn btn-primary">+ Добавить фид</button>
+        </form>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="panel-head"><h3>Подключённые фиды (${(state.feeds || []).length})</h3></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Название</th><th>URL</th><th>Статус</th><th>Интервал</th>
+              <th>Последняя загрузка</th><th>IP</th><th>Ошибка</th><th>Действия</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const form = document.getElementById('add-feed-form');
+  form.addEventListener('input', () => { form.dataset.editing = 'true'; });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(form);
+    try {
+      await api('/api/v1/admin/feeds', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: String(fd.get('name') || '').trim(),
+          url: String(fd.get('url') || '').trim(),
+          enabled: true,
+          refresh_mins: Number(fd.get('refresh_mins')) || 360
+        })
+      });
+      toast('Фид угроз добавлен');
+      loadCurrentView();
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+    }
+  });
+}
+
+async function toggleFeed(id) {
+  const f = (state.feeds || []).find(x => x.id === id);
+  if (!f) return;
+  try {
+    await api('/api/v1/admin/feeds/' + id, {
+      method: 'PUT',
+      body: JSON.stringify({
+        name: f.name,
+        url: f.url,
+        enabled: !f.enabled,
+        refresh_mins: f.refresh_mins
+      })
+    });
+    toast(f.enabled ? 'Фид отключён' : 'Фид включён');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+async function refreshFeed(id) {
+  const btn = document.getElementById('feed-ref-' + id);
+  if (btn) { btn.disabled = true; btn.textContent = 'Загрузка…'; }
+  try {
+    const res = await api('/api/v1/admin/feeds/' + id + '/refresh', {
+      method: 'POST',
+      body: '{}'
+    });
+    const count = res.feed?.last_count ?? 0;
+    if (res.feed?.last_error) {
+      toast('Ошибка обновления фида: ' + res.feed.last_error);
+    } else {
+      toast('Фид обновлён · загружено IP: ' + count);
+    }
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+    if (btn) { btn.disabled = false; btn.textContent = 'Обновить'; }
+  }
+}
+
+async function deleteFeed(id, name) {
+  if (!confirm('Удалить фид угроз «' + name + '» и связанные с ним записи?')) return;
+  try {
+    await api('/api/v1/admin/feeds/' + id, { method: 'DELETE' });
+    toast('Фид удалён');
+    loadCurrentView();
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  }
+}
+
+// --- 7. Alerts, Cloud Protection & Password ---
+
+function renderSettings() {
+  const s = state.settings || {};
+  const cloudBanSecs = Number(s.cloud_escalation_ban_secs) > 0 ? Number(s.cloud_escalation_ban_secs) : 2592000;
+
+  document.getElementById('main-content').innerHTML = `
+    <form id="server-settings-form">
+      <div class="settings-stack">
+        <div class="panel">
+          <div class="panel-head">
+            <h3>Telegram и Webhook уведомления</h3>
+            <button type="button" class="btn btn-sm" id="test-alert-btn" onclick="sendTestAlert()">Отправить тест</button>
+          </div>
+          <div class="panel-body">
+            <div class="field">
+              <label for="set-tg-token">
+                Токен Telegram-бота
+                ${s.telegram_bot_token_set ? ' <span class="badge badge-green">Токен сохранён</span>' : ''}
+              </label>
+              <input id="set-tg-token" name="telegram_bot_token" type="password" autocomplete="off"
+                placeholder="${s.telegram_bot_token_set ? 'Оставьте пустым, чтобы сохранить текущий токен' : '123456789:AAH...'}">
+            </div>
+            ${s.telegram_bot_token_set ? `
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="set-tg-clear" type="checkbox">
+                <span>Очистить сохранённый токен Telegram</span>
+              </label>
+            </div>` : ''}
+            <div class="field">
+              <label for="set-tg-chat">Telegram Chat ID</label>
+              <input id="set-tg-chat" name="telegram_chat_id" type="text" value="${esc(s.telegram_chat_id || '')}" placeholder="-1001234567890">
+            </div>
+            <div class="field">
+              <label for="set-webhook">Webhook URL (JSON POST)</label>
+              <input id="set-webhook" name="webhook_url" type="text" value="${esc(s.webhook_url || '')}" placeholder="https://example.com/hook">
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Триггеры мониторинга</h3></div>
+          <div class="panel-body">
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="set-offline-mins">Оповещать при офлайне агента, мин (0 — выкл.)</label>
+                <input id="set-offline-mins" type="number" min="0" max="10080" value="${esc(s.offline_alert_mins ?? 10)}" required>
+              </div>
+              <div class="field">
+                <label for="set-spike">Всплеск атак, событий/мин (0 — выкл.)</label>
+                <input id="set-spike" type="number" min="0" max="1000000" value="${esc(s.spike_threshold_per_min ?? 50)}" required>
+              </div>
+            </div>
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="set-alert-fw" type="checkbox" ${s.alert_on_firewall_off !== false ? 'checked' : ''}>
+                <span>Оповещать при отключении Windows Firewall на сервере</span>
+              </label>
+            </div>
+            <div class="field">
+              <label class="checkbox-row">
+                <input id="set-alert-upd" type="checkbox" ${s.alert_on_update_error !== false ? 'checked' : ''}>
+                <span>Оповещать об ошибках обновления агентов</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><h3>Облачная эскалация и Circuit Breaker</h3></div>
+          <div class="panel-body">
+            <div class="field">
+              <label for="set-cloud-agents">Мин. число серверов для облачной эскалации (0 — выкл.)</label>
+              <input id="set-cloud-agents" type="number" min="0" max="1000" value="${esc(s.cloud_escalation_min_agents ?? 2)}" required>
+            </div>
+            <div class="field">
+              <label for="set-cloud-ban">Срок глобального бана при эскалации</label>
+              ${timeField('set-cloud-ban', cloudBanSecs, 'Срок глобального бана при эскалации')}
+            </div>
+            <div class="field">
+              <label for="set-cb-limit">Лимит Circuit Breaker, глобальных банов/мин (0 — выкл.)</label>
+              <input id="set-cb-limit" type="number" min="0" max="100000" value="${esc(s.circuit_breaker_limit_per_min ?? 100)}" required>
+              <div class="small muted" style="margin-top:4px">При превышении лимита глобальные автобаны приостанавливаются до ручного сброса.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div style="margin: 14px 0 22px; display:flex; justify-content:flex-end;">
+        <button type="submit" class="btn btn-primary" id="save-settings-btn">Сохранить настройки</button>
+      </div>
+    </form>
+
+    <div class="panel" style="max-width:520px">
+      <div class="panel-head"><h3>Смена пароля администратора</h3></div>
+      <div class="panel-body">
+        <form id="change-password-form">
+          <div class="field">
+            <label for="pw-current">Текущий пароль</label>
+            <input id="pw-current" type="password" autocomplete="current-password" required>
+          </div>
+          <div class="field">
+            <label for="pw-new">Новый пароль (от 8 символов)</label>
+            <input id="pw-new" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          </div>
+          <div class="field">
+            <label for="pw-confirm">Подтверждение нового пароля</label>
+            <input id="pw-confirm" type="password" autocomplete="new-password" minlength="8" maxlength="256" required>
+          </div>
+          <div id="pw-error" class="alert alert-red hidden"></div>
+          <button type="submit" class="btn btn-primary">Сменить пароль</button>
+        </form>
+      </div>
+    </div>
+  `;
+
+  const settingsForm = document.getElementById('server-settings-form');
+  bindTimeFields(settingsForm);
+  settingsForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const btn = document.getElementById('save-settings-btn');
+    btn.disabled = true;
+    try {
+      const payload = {
+        telegram_bot_token: document.getElementById('set-tg-token').value.trim(),
+        clear_telegram_bot_token: Boolean(document.getElementById('set-tg-clear')?.checked),
+        telegram_chat_id: document.getElementById('set-tg-chat').value.trim(),
+        webhook_url: document.getElementById('set-webhook').value.trim(),
+        offline_alert_mins: Number(document.getElementById('set-offline-mins').value) || 0,
+        spike_threshold_per_min: Number(document.getElementById('set-spike').value) || 0,
+        alert_on_firewall_off: document.getElementById('set-alert-fw').checked,
+        alert_on_update_error: document.getElementById('set-alert-upd').checked,
+        cloud_escalation_min_agents: Number(document.getElementById('set-cloud-agents').value) || 0,
+        cloud_escalation_ban_secs: timeSeconds('set-cloud-ban') || 2592000,
+        circuit_breaker_limit_per_min: Number(document.getElementById('set-cb-limit').value) || 0
+      };
+      const res = await api('/api/v1/admin/settings', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      state.settings = res.settings || payload;
+      toast('Настройки сохранены');
+      renderSettings();
+    } catch (err) {
+      toast('Ошибка: ' + err.message);
+      btn.disabled = false;
+    }
+  });
+
+  const pwForm = document.getElementById('change-password-form');
+  pwForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const errEl = document.getElementById('pw-error');
+    errEl.classList.add('hidden');
+    const current_password = document.getElementById('pw-current').value;
+    const new_password = document.getElementById('pw-new').value;
+    const confirm_password = document.getElementById('pw-confirm').value;
+    if (new_password.length < 8) {
+      errEl.textContent = 'Новый пароль должен содержать не менее 8 символов';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    if (new_password !== confirm_password) {
+      errEl.textContent = 'Новый пароль и подтверждение не совпадают';
+      errEl.classList.remove('hidden');
+      return;
+    }
+    try {
+      await api('/api/v1/admin/auth/change-password', {
+        method: 'POST',
+        body: JSON.stringify({ current_password, new_password })
+      });
+      pwForm.reset();
+      toast('Пароль успешно изменён');
+    } catch (err) {
+      errEl.textContent = err.message || 'Не удалось сменить пароль';
+      errEl.classList.remove('hidden');
+    }
+  });
+}
+
+async function sendTestAlert() {
+  const btn = document.getElementById('test-alert-btn');
+  if (btn) { btn.disabled = true; btn.textContent = 'Отправка…'; }
+  try {
+    const res = await api('/api/v1/admin/settings/test-alert', {
+      method: 'POST',
+      body: '{}'
+    });
+    const extra = res.errors && res.errors.length ? ' (ошибки: ' + res.errors.join('; ') + ')' : '';
+    toast('Тестовое уведомление отправлено (каналов: ' + (res.sent ?? 1) + ')' + extra);
+  } catch (err) {
+    toast('Ошибка: ' + err.message);
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = 'Отправить тест'; }
+  }
 }
 
 checkAuth();

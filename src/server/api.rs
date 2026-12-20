@@ -1,19 +1,116 @@
+use crate::bg::LatestReleaseInfo;
 use crate::db::{
-    AgentSyncRequest, EventQuery, ProfileInput, SESSION_TTL_SECS, ServerDb, SessionUser, now_secs,
+    AgentSyncRequest, EventQuery, OverviewStats, ProfileInput, SESSION_TTL_SECS, ServerDb,
+    ServerSettings, SessionUser, ThreatFeedInput, is_private_or_special, now_secs,
 };
 use crate::http::{HttpRequest, HttpResponse};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::Mutex;
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Mutex, RwLock};
 
 const SESSION_COOKIE: &str = "rg_session";
 const INSTALL_SCRIPT_URL: &str =
     "https://raw.githubusercontent.com/onepyad/RustGuard/main/scripts/install-online.ps1";
 
+const LOGIN_WINDOW_SECS: u64 = 300;
+const LOGIN_MAX_ATTEMPTS: usize = 5;
+const LOGIN_BLOCK_SECS: u64 = 900;
+const LOGIN_MAX_ENTRIES: usize = 4096;
+
+#[derive(Default)]
+struct LoginAttemptState {
+    failures: Vec<u64>,
+    blocked_until: Option<u64>,
+}
+
+pub struct LoginRateLimiter {
+    inner: Mutex<HashMap<String, LoginAttemptState>>,
+}
+
+impl LoginRateLimiter {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn check_blocked(&self, ip: &str, now: u64) -> Option<u64> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(state) = map.get_mut(ip)
+            && let Some(until) = state.blocked_until
+        {
+            if until > now {
+                return Some(until - now);
+            }
+            state.blocked_until = None;
+            state.failures.clear();
+        }
+        None
+    }
+
+    pub fn record_failure(&self, ip: &str, now: u64) -> Option<u64> {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() >= LOGIN_MAX_ENTRIES && !map.contains_key(ip) {
+            let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+            map.retain(|_, st| {
+                st.blocked_until.is_some_and(|u| u > now)
+                    || st.failures.iter().any(|&ts| ts >= cutoff)
+            });
+            if map.len() >= LOGIN_MAX_ENTRIES
+                && let Some(evict_key) = map.keys().next().cloned()
+            {
+                map.remove(&evict_key);
+            }
+        }
+        let entry = map.entry(ip.to_string()).or_default();
+        let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
+        entry.failures.retain(|&ts| ts >= cutoff);
+        entry.failures.push(now);
+        if entry.failures.len() >= LOGIN_MAX_ATTEMPTS {
+            entry.blocked_until = Some(now.saturating_add(LOGIN_BLOCK_SECS));
+            entry.failures.clear();
+            return Some(LOGIN_BLOCK_SECS);
+        }
+        None
+    }
+
+    pub fn record_success(&self, ip: &str) {
+        let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        map.remove(ip);
+    }
+}
+
+fn extract_client_ip(req: &HttpRequest) -> String {
+    let peer = req.peer_ip.trim();
+    let is_trusted_proxy = peer
+        .parse::<IpAddr>()
+        .ok()
+        .is_some_and(is_private_or_special);
+    if is_trusted_proxy {
+        if let Some(xff) = req.header("x-forwarded-for")
+            && let Some(first) = xff.split(',').next().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return first.chars().take(64).collect();
+        }
+        if let Some(real_ip) = req.header("x-real-ip").map(str::trim).filter(|s| !s.is_empty()) {
+            return real_ip.chars().take(64).collect();
+        }
+    }
+    if peer.is_empty() {
+        "unknown".to_string()
+    } else {
+        peer.to_string()
+    }
+}
+
 pub struct AppState {
     pub db: Mutex<ServerDb>,
     pub public_url: Option<String>,
     countries: crate::country::Countries,
+    pub login_limiter: LoginRateLimiter,
+    pub latest_release: RwLock<LatestReleaseInfo>,
 }
 
 impl AppState {
@@ -27,6 +124,8 @@ impl AppState {
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "/usr/local/share/rustguard".into())),
             public_url: cleaned,
+            login_limiter: LoginRateLimiter::new(),
+            latest_release: RwLock::new(LatestReleaseInfo::default()),
         }
     }
 
@@ -83,14 +182,41 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
         Err(e) => return HttpResponse::error(400, format!("invalid JSON payload: {e}")),
     };
 
-    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    let agent = match db.find_agent_by_token(token) {
-        Ok(Some(a)) => a,
-        Ok(None) => return HttpResponse::error(401, "invalid agent token"),
-        Err(e) => return HttpResponse::error(500, format!("database error: {e}")),
+    let (result, cb_alert) = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        let agent = match db.find_agent_by_token(token) {
+            Ok(Some(a)) => a,
+            Ok(None) => return HttpResponse::error(401, "invalid agent token"),
+            Err(e) => return HttpResponse::error(500, format!("database error: {e}")),
+        };
+        let was_tripped = db.get_circuit_breaker().map(|c| c.tripped).unwrap_or(false);
+        let res = db.process_agent_sync(&agent, &payload, now_secs());
+        let alert = if !was_tripped
+            && let Ok(cb) = db.get_circuit_breaker()
+            && cb.tripped
+            && let Ok(settings) = db.get_settings()
+        {
+            Some((
+                settings,
+                cb.reason
+                    .unwrap_or_else(|| "превышен лимит глобальных автобанов".to_string()),
+            ))
+        } else {
+            None
+        };
+        (res, alert)
     };
 
-    match db.process_agent_sync(&agent, &payload, now_secs()) {
+    if let Some((settings, reason)) = cb_alert {
+        let _ = std::thread::Builder::new()
+            .name("rg-cb-alert".to_string())
+            .spawn(move || {
+                let text = format!("[RustGuard] Аварийный предохранитель сработал: {reason}");
+                let _ = crate::bg::dispatch_alert(&settings, "circuit_breaker", &text);
+            });
+    }
+
+    match result {
         Ok(resp) => HttpResponse::json(200, &resp),
         Err(e) => HttpResponse::error(500, format!("sync failed: {e}")),
     }
@@ -115,13 +241,24 @@ struct LoginRequest {
 }
 
 fn handle_login(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    let client_ip = extract_client_ip(req);
+    let now = now_secs();
+    if let Some(retry_after) = state.login_limiter.check_blocked(&client_ip, now) {
+        return HttpResponse::error(
+            429,
+            format!("Слишком много неудачных попыток входа. Повторите через {retry_after} сек."),
+        )
+        .with_header("Retry-After", retry_after.to_string());
+    }
+
     let body: LoginRequest = match serde_json::from_slice(&req.body) {
         Ok(b) => b,
         Err(_) => return HttpResponse::error(400, "invalid JSON login payload"),
     };
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    match db.login(&body.username, &body.password, now_secs()) {
+    match db.login(&body.username, &body.password, now) {
         Ok(Some(token)) => {
+            state.login_limiter.record_success(&client_ip);
             let secure_flag = if req.is_https() { "; Secure" } else { "" };
             let cookie = format!(
                 "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL_SECS}{secure_flag}"
@@ -135,7 +272,19 @@ fn handle_login(state: &AppState, req: &HttpRequest) -> HttpResponse {
             )
             .with_header("Set-Cookie", cookie)
         }
-        Ok(None) => HttpResponse::error(401, "Неверный логин или пароль"),
+        Ok(None) => {
+            if let Some(retry_after) = state.login_limiter.record_failure(&client_ip, now) {
+                HttpResponse::error(
+                    429,
+                    format!(
+                        "Слишком много неудачных попыток входа. Повторите через {retry_after} сек."
+                    ),
+                )
+                .with_header("Retry-After", retry_after.to_string())
+            } else {
+                HttpResponse::error(401, "Неверный логин или пароль")
+            }
+        }
         Err(e) => HttpResponse::error(500, format!("login error: {e}")),
     }
 }
@@ -185,7 +334,7 @@ fn require_session(state: &AppState, req: &HttpRequest) -> Result<SessionUser, H
 // --- Admin Routes ---
 
 fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -> HttpResponse {
-    let _user = match require_session(state, req) {
+    let user = match require_session(state, req) {
         Ok(u) => u,
         Err(resp) => return resp,
     };
@@ -194,7 +343,22 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
     let segments: Vec<&str> = sub.split('/').collect();
 
     match (method, segments.as_slice()) {
+        ("POST", ["auth", "change-password"]) => admin_change_password(state, req, &user),
+
         ("GET", ["overview"]) => admin_overview(state),
+        ("GET", ["analytics"]) => admin_analytics(state),
+
+        ("GET", ["settings"]) => admin_get_settings(state),
+        ("PUT", ["settings"]) => admin_put_settings(state, req),
+        ("POST", ["settings", "test-alert"]) => admin_test_alert(state),
+
+        ("POST", ["circuit-breaker", "reset"]) => admin_reset_circuit_breaker(state),
+
+        ("GET", ["feeds"]) => admin_list_feeds(state),
+        ("POST", ["feeds"]) => admin_create_feed(state, req),
+        ("PUT", ["feeds", id_str]) => admin_update_feed(state, req, id_str),
+        ("DELETE", ["feeds", id_str]) => admin_delete_feed(state, id_str),
+        ("POST", ["feeds", id_str, "refresh"]) => admin_refresh_feed(state, id_str),
 
         ("POST", ["agents", "update-all"]) => admin_queue_updates(state, req, None),
         ("POST", ["agents", id, "update"]) => match id.parse::<i64>() {
@@ -231,11 +395,263 @@ fn parse_id(raw: &str) -> Result<i64, HttpResponse> {
         .ok_or_else(|| HttpResponse::error(400, "invalid numeric id"))
 }
 
+#[derive(Serialize)]
+struct OverviewResponse {
+    #[serde(flatten)]
+    stats: OverviewStats,
+    server_version: &'static str,
+    latest_server_version: Option<String>,
+    server_update_available: bool,
+    server_release_url: Option<String>,
+}
+
 fn admin_overview(state: &AppState) -> HttpResponse {
+    let stats = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db.overview(now_secs()) {
+            Ok(stats) => stats,
+            Err(e) => return HttpResponse::error(500, format!("overview error: {e}")),
+        }
+    };
+    let current = env!("CARGO_PKG_VERSION");
+    let release = state
+        .latest_release
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let update_available = release
+        .latest_version
+        .as_deref()
+        .is_some_and(|lat| crate::bg::is_newer_version(current, lat));
+    HttpResponse::json(
+        200,
+        &OverviewResponse {
+            stats,
+            server_version: current,
+            latest_server_version: release.latest_version,
+            server_update_available: update_available,
+            server_release_url: release.release_url,
+        },
+    )
+}
+
+#[derive(Deserialize)]
+struct ChangePasswordReq {
+    current_password: String,
+    new_password: String,
+}
+
+fn admin_change_password(
+    state: &AppState,
+    req: &HttpRequest,
+    user: &SessionUser,
+) -> HttpResponse {
+    let body: ChangePasswordReq = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::error(400, format!("invalid JSON: {e}")),
+    };
+    let current_token = req.cookie(SESSION_COOKIE);
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-    match db.overview(now_secs()) {
-        Ok(stats) => HttpResponse::json(200, &stats),
-        Err(e) => HttpResponse::error(500, format!("overview error: {e}")),
+    match db.change_password(
+        &user.username,
+        &body.current_password,
+        &body.new_password,
+        current_token,
+    ) {
+        Ok(true) => HttpResponse::json(200, &json!({ "ok": true })),
+        Ok(false) => HttpResponse::error(400, "Неверный текущий пароль"),
+        Err(e) => HttpResponse::error(400, e.to_string()),
+    }
+}
+
+fn admin_analytics(state: &AppState) -> HttpResponse {
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.analytics(now_secs(), &state.countries) {
+        Ok(data) => HttpResponse::json(200, &data),
+        Err(e) => HttpResponse::error(500, format!("analytics error: {e}")),
+    }
+}
+
+fn admin_get_settings(state: &AppState) -> HttpResponse {
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.get_settings() {
+        Ok(s) => HttpResponse::json(200, &s.to_view()),
+        Err(e) => HttpResponse::error(500, format!("settings error: {e}")),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct SettingsUpdateReq {
+    telegram_bot_token: String,
+    clear_telegram_bot_token: bool,
+    telegram_chat_id: String,
+    webhook_url: String,
+    offline_alert_mins: u64,
+    spike_threshold_per_min: u32,
+    alert_on_firewall_off: bool,
+    alert_on_update_error: bool,
+    cloud_escalation_min_agents: u32,
+    cloud_escalation_ban_secs: u64,
+    circuit_breaker_limit_per_min: u32,
+}
+
+impl Default for SettingsUpdateReq {
+    fn default() -> Self {
+        let d = ServerSettings::default();
+        Self {
+            telegram_bot_token: d.telegram_bot_token,
+            clear_telegram_bot_token: false,
+            telegram_chat_id: d.telegram_chat_id,
+            webhook_url: d.webhook_url,
+            offline_alert_mins: d.offline_alert_mins,
+            spike_threshold_per_min: d.spike_threshold_per_min,
+            alert_on_firewall_off: d.alert_on_firewall_off,
+            alert_on_update_error: d.alert_on_update_error,
+            cloud_escalation_min_agents: d.cloud_escalation_min_agents,
+            cloud_escalation_ban_secs: d.cloud_escalation_ban_secs,
+            circuit_breaker_limit_per_min: d.circuit_breaker_limit_per_min,
+        }
+    }
+}
+
+fn admin_put_settings(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    let body: SettingsUpdateReq = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::error(400, format!("invalid settings JSON: {e}")),
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    let existing = match db.get_settings() {
+        Ok(s) => s,
+        Err(e) => return HttpResponse::error(500, format!("settings load error: {e}")),
+    };
+    let token = if body.clear_telegram_bot_token {
+        String::new()
+    } else if body.telegram_bot_token.trim().is_empty() {
+        existing.telegram_bot_token
+    } else {
+        body.telegram_bot_token.trim().to_string()
+    };
+    let next = ServerSettings {
+        telegram_bot_token: token,
+        telegram_chat_id: body.telegram_chat_id.trim().to_string(),
+        webhook_url: body.webhook_url.trim().to_string(),
+        offline_alert_mins: body.offline_alert_mins,
+        spike_threshold_per_min: body.spike_threshold_per_min,
+        alert_on_firewall_off: body.alert_on_firewall_off,
+        alert_on_update_error: body.alert_on_update_error,
+        cloud_escalation_min_agents: body.cloud_escalation_min_agents,
+        cloud_escalation_ban_secs: body.cloud_escalation_ban_secs,
+        circuit_breaker_limit_per_min: body.circuit_breaker_limit_per_min,
+    };
+    match db.save_settings(&next) {
+        Ok(()) => HttpResponse::json(200, &json!({ "ok": true, "settings": next.to_view() })),
+        Err(e) => HttpResponse::error(400, e.to_string()),
+    }
+}
+
+fn admin_test_alert(state: &AppState) -> HttpResponse {
+    let settings = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        match db.get_settings() {
+            Ok(s) => s,
+            Err(e) => return HttpResponse::error(500, format!("settings error: {e}")),
+        }
+    };
+    let has_tg = !settings.telegram_bot_token.trim().is_empty()
+        && !settings.telegram_chat_id.trim().is_empty();
+    let has_wh = !settings.webhook_url.trim().is_empty();
+    if !has_tg && !has_wh {
+        return HttpResponse::error(
+            400,
+            "Не настроен ни Telegram, ни Webhook для отправки уведомлений",
+        );
+    }
+    let (sent, errors) = crate::bg::dispatch_alert(
+        &settings,
+        "test",
+        "[RustGuard] Тестовое уведомление от сервера управления.",
+    );
+    if sent == 0 && !errors.is_empty() {
+        return HttpResponse::error(500, errors.join("; "));
+    }
+    HttpResponse::json(
+        200,
+        &json!({
+            "ok": true,
+            "sent": sent,
+            "errors": errors,
+        }),
+    )
+}
+
+fn admin_reset_circuit_breaker(state: &AppState) -> HttpResponse {
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.reset_circuit_breaker() {
+        Ok(()) => HttpResponse::json(200, &json!({ "ok": true })),
+        Err(e) => HttpResponse::error(500, format!("reset circuit breaker error: {e}")),
+    }
+}
+
+fn admin_list_feeds(state: &AppState) -> HttpResponse {
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.list_feeds() {
+        Ok(feeds) => HttpResponse::json(200, &json!({ "feeds": feeds })),
+        Err(e) => HttpResponse::error(500, format!("list feeds error: {e}")),
+    }
+}
+
+fn admin_create_feed(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    let input: ThreatFeedInput = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::error(400, format!("invalid feed JSON: {e}")),
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.create_feed(&input) {
+        Ok(feed) => HttpResponse::json(201, &json!({ "ok": true, "feed": feed })),
+        Err(e) => HttpResponse::error(400, e.to_string()),
+    }
+}
+
+fn admin_update_feed(state: &AppState, req: &HttpRequest, id_str: &str) -> HttpResponse {
+    let id = match parse_id(id_str) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let input: ThreatFeedInput = match serde_json::from_slice(&req.body) {
+        Ok(b) => b,
+        Err(e) => return HttpResponse::error(400, format!("invalid feed JSON: {e}")),
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.update_feed(id, &input) {
+        Ok(Some(feed)) => HttpResponse::json(200, &json!({ "ok": true, "feed": feed })),
+        Ok(None) => HttpResponse::error(404, "feed not found"),
+        Err(e) => HttpResponse::error(400, e.to_string()),
+    }
+}
+
+fn admin_delete_feed(state: &AppState, id_str: &str) -> HttpResponse {
+    let id = match parse_id(id_str) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match db.delete_feed(id) {
+        Ok(true) => HttpResponse::json(200, &json!({ "ok": true })),
+        Ok(false) => HttpResponse::error(404, "feed not found"),
+        Err(e) => HttpResponse::error(500, e.to_string()),
+    }
+}
+
+fn admin_refresh_feed(state: &AppState, id_str: &str) -> HttpResponse {
+    let id = match parse_id(id_str) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    match crate::bg::refresh_feed_now(state, id) {
+        Ok(Some(feed)) => HttpResponse::json(200, &json!({ "ok": true, "feed": feed })),
+        Ok(None) => HttpResponse::error(404, "feed not found"),
+        Err(e) => HttpResponse::error(500, e.to_string()),
     }
 }
 

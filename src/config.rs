@@ -378,11 +378,11 @@ impl Settings {
                 MonitorMode::Traffic => {}
                 MonitorMode::Logs | MonitorMode::Both => {
                     if all_paths.is_empty()
-                        && !matches!(p, Rdp | MsSql | MySql | OpenSsh | MsVpn)
+                        && !matches!(p, Rdp | MsSql | MySql | OpenSsh | MsVpn | Smb)
                     {
                         return Err("Log path required".into());
                     }
-                    if (p == WebForms || (matches!(p, Rdp | MsVpn) && !all_paths.is_empty()))
+                    if (p == WebForms || (matches!(p, Rdp | MsVpn | Smb) && !all_paths.is_empty()))
                         && self.pattern.is_none()
                     {
                         return Err("Provide a failure regex with (?P<ip>...)".into());
@@ -827,6 +827,7 @@ mod tests {
             Protocol::OpenSsh,
             Protocol::WebForms,
             Protocol::MsVpn,
+            Protocol::Smb,
         ] {
             let traffic_only = Settings {
                 enabled: true,

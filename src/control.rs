@@ -41,6 +41,7 @@ pub struct Control {
     trusted: Vec<Network>,
     firewall: Option<WindowsFirewall>,
     reconciler: Reconciler,
+    applied_ips: BTreeSet<IpAddr>,
     desired: BTreeSet<IpAddr>,
     errors: Vec<String>,
     last_collector_errors: BTreeMap<Protocol, String>,
@@ -124,6 +125,7 @@ impl Control {
             trusted: cfg.trusted.clone(),
             firewall,
             reconciler: Reconciler::default(),
+            applied_ips: BTreeSet::new(),
             desired: BTreeSet::new(),
             errors: vec![],
             last_collector_errors: BTreeMap::new(),
@@ -452,6 +454,7 @@ impl Control {
         if next_mode == Mode::Observe {
             self.firewall = None;
             self.reconciler = Reconciler::default();
+            self.applied_ips.clear();
             self.errors.clear();
         } else if let Some(fw) = next_fw {
             self.firewall = Some(fw);
@@ -823,6 +826,7 @@ impl Control {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| host.clone());
+        let firewall_enabled = self.query_fw_profiles().map(|(d, p, u)| d && p && u);
         let payload = json!({
             "agent_name": agent_name,
             "hostname": host,
@@ -830,6 +834,7 @@ impl Control {
             "agent_version": env!("CARGO_PKG_VERSION"),
             "updater": self.updater.as_ref().map(|u| u.report()),
             "mode": mode_name(self.mode),
+            "firewall_enabled": firewall_enabled,
             "desired_count": self.desired.len(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "lists_revision": self.central_state.lists_revision,
@@ -1071,7 +1076,9 @@ impl Control {
                 } else {
                     fw.inventory()?
                 };
+                self.applied_ips = applied.clone();
                 self.reconciler = Reconciler::from_applied(applied);
+                fw.invalidate_batch_cache();
             }
             let empty = BTreeSet::new();
             let target = if self.mode == Mode::Cleanup {
@@ -1079,12 +1086,12 @@ impl Control {
             } else {
                 &self.desired
             };
-            self.errors = self
-                .reconciler
-                .sync(target, fw)
+            self.errors = fw
+                .sync_batched(target, &mut self.applied_ips)
                 .into_iter()
                 .map(|(ip, e)| format!("{ip}: {e}"))
                 .collect();
+            self.reconciler = Reconciler::from_applied(self.applied_ips.clone());
             if self.errors != self.last_firewall_errors {
                 if !self.errors.is_empty() {
                     self.audit(&format!(
@@ -1638,8 +1645,10 @@ impl Control {
                 }
                 self.central = next.clone();
                 self.sources.config.central = next;
-                if identity_changed || !enabled {
-                    if let Some(updater) = &mut self.updater { updater.receive(None); }
+                if (identity_changed || !enabled)
+                    && let Some(updater) = &mut self.updater
+                {
+                    updater.receive(None);
                 }
                 if identity_changed {
                     // A snapshot from the previous tenant must not be used by the new one.
@@ -3029,7 +3038,7 @@ mod integration {
         )?;
         let mut c = Control::new(&cfg)?;
         let t = std::thread::spawn(move || -> Result<()> {
-            for i in 0..13 {
+            for i in 0..14 {
                 let q = Request::Configure {
                     index: i,
                     enabled: true,
@@ -3052,7 +3061,7 @@ mod integration {
                 }
             }
             let status = pipe::call(&name, &Request::Status)?;
-            for i in 0..13 {
+            for i in 0..14 {
                 assert_eq!(status["protocols"][i]["threshold"], 4);
                 assert_eq!(status["protocols"][i]["revision"], 1);
             }
