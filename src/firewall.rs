@@ -22,6 +22,10 @@ use windows_sys::{
                 CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
                 CoUninitialize,
             },
+            Registry::{
+                HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_VALUE_TYPE, RegCloseKey,
+                RegOpenKeyExW, RegQueryValueExW,
+            },
             Variant::{VARIANT, VT_DISPATCH, VT_UNKNOWN, VariantClear, VariantInit},
         },
     },
@@ -629,6 +633,48 @@ pub struct WindowsFirewall {
     _apartment: Apartment,
 }
 
+/// Checks whether Group Policy explicitly disables Windows Firewall for
+/// `subkey` (`DomainProfile`, `StandardProfile`, or `PublicProfile`) via
+/// `HKLM\SOFTWARE\Policies\Microsoft\WindowsFirewall\<subkey>\EnableFirewall == 0`.
+fn gpo_profile_disabled(subkey: &str) -> bool {
+    let path: Vec<u16> = format!("SOFTWARE\\Policies\\Microsoft\\WindowsFirewall\\{subkey}")
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let value_name: Vec<u16> = "EnableFirewall"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let mut hkey: HKEY = ptr::null_mut();
+    // SAFETY: `path` is null-terminated UTF-16; `hkey` receives the opened handle.
+    let rc = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, path.as_ptr(), 0, KEY_READ, &mut hkey) };
+    if rc != 0 || hkey.is_null() {
+        return false;
+    }
+
+    let mut reg_type: REG_VALUE_TYPE = 0;
+    let mut dword: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `hkey` is live; `dword` is valid for `size` bytes.
+    let qrc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            value_name.as_ptr(),
+            ptr::null(),
+            &mut reg_type,
+            (&mut dword as *mut u32).cast::<u8>(),
+            &mut size,
+        )
+    };
+    // SAFETY: `hkey` was opened by `RegOpenKeyExW` above.
+    unsafe {
+        RegCloseKey(hkey);
+    }
+
+    qrc == 0 && reg_type == REG_DWORD && size == 4 && dword == 0
+}
+
 impl WindowsFirewall {
     pub fn new() -> Result<Self> {
         // SAFETY: MTA initialization on the worker thread, no reserved argument.
@@ -689,15 +735,15 @@ impl WindowsFirewall {
         let domain = query(
             NET_FW_PROFILE2_DOMAIN,
             "INetFwPolicy2::get_FirewallEnabled(Domain)",
-        )?;
+        )? && !gpo_profile_disabled("DomainProfile");
         let private = query(
             NET_FW_PROFILE2_PRIVATE,
             "INetFwPolicy2::get_FirewallEnabled(Private)",
-        )?;
+        )? && !gpo_profile_disabled("StandardProfile");
         let public = query(
             NET_FW_PROFILE2_PUBLIC,
             "INetFwPolicy2::get_FirewallEnabled(Public)",
-        )?;
+        )? && !gpo_profile_disabled("PublicProfile");
         Ok((domain, private, public))
     }
 

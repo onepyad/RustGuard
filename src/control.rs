@@ -40,6 +40,9 @@ pub struct Control {
     pub sources: crate::collectors::Sources,
     trusted: Vec<Network>,
     firewall: Option<WindowsFirewall>,
+    wfp: Option<crate::wfp::WfpBlocker>,
+    wfp_error: Option<String>,
+    wfp_logged: bool,
     reconciler: Reconciler,
     applied_ips: BTreeSet<IpAddr>,
     applied_networks: BTreeSet<Network>,
@@ -112,6 +115,14 @@ impl Control {
         } else {
             Some(WindowsFirewall::new()?)
         };
+        let (wfp, wfp_error) = if cfg.firewall == Mode::Enforce && !cfg!(test) {
+            match crate::wfp::WfpBlocker::new() {
+                Ok(blocker) => (Some(blocker), None),
+                Err(e) => (None, Some(format!("{e:#}"))),
+            }
+        } else {
+            (None, None)
+        };
         Ok(Self {
             mode: cfg.firewall,
             mode_overridden: false,
@@ -126,6 +137,9 @@ impl Control {
             sources: crate::collectors::Sources::new(cfg)?,
             trusted: cfg.trusted.clone(),
             firewall,
+            wfp,
+            wfp_error,
+            wfp_logged: false,
             reconciler: Reconciler::default(),
             applied_ips: BTreeSet::new(),
             applied_networks: BTreeSet::new(),
@@ -458,12 +472,39 @@ impl Control {
         m.db.set_mode_override(Some(mode_name(next_mode)))?;
         if next_mode == Mode::Observe {
             self.firewall = None;
+            self.wfp = None;
+            self.wfp_error = None;
+            self.wfp_logged = false;
             self.reconciler = Reconciler::default();
             self.applied_ips.clear();
             self.applied_networks.clear();
             self.errors.clear();
-        } else if let Some(fw) = next_fw {
-            self.firewall = Some(fw);
+        } else {
+            if let Some(fw) = next_fw {
+                self.firewall = Some(fw);
+            }
+            if next_mode == Mode::Enforce {
+                if self.wfp.is_none() && !cfg!(test) {
+                    match crate::wfp::WfpBlocker::new() {
+                        Ok(blocker) => {
+                            self.wfp = Some(blocker);
+                            self.wfp_error = None;
+                            self.wfp_logged = true;
+                            self.audit("wfp_active");
+                        }
+                        Err(e) => {
+                            let msg = format!("{e:#}");
+                            self.wfp_error = Some(msg.clone());
+                            self.wfp_logged = true;
+                            self.audit(&format!("wfp_init_error err={msg}"));
+                        }
+                    }
+                }
+            } else {
+                self.wfp = None;
+                self.wfp_error = None;
+                self.wfp_logged = false;
+            }
         }
         if let Some(sync) = &mut self.pending_sync {
             sync.obsolete = true;
@@ -1154,6 +1195,50 @@ impl Control {
                 self.last_firewall_errors = self.errors.clone();
             }
         }
+        if self.mode == Mode::Enforce {
+            if self.wfp.is_none() && self.wfp_error.is_none() && !cfg!(test) {
+                match crate::wfp::WfpBlocker::new() {
+                    Ok(blocker) => {
+                        self.wfp = Some(blocker);
+                        self.wfp_error = None;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        self.wfp_error = Some(msg);
+                    }
+                }
+            }
+            if !self.wfp_logged {
+                if self.wfp.is_some() {
+                    self.wfp_logged = true;
+                    self.audit("wfp_active");
+                } else if let Some(err) = self.wfp_error.clone() {
+                    self.wfp_logged = true;
+                    self.audit(&format!("wfp_init_error err={err}"));
+                }
+            }
+            if let Some(wfp) = &mut self.wfp {
+                match wfp.sync(&self.desired, &self.desired_networks) {
+                    Ok(()) => {
+                        if self.wfp_error.is_some() {
+                            self.wfp_error = None;
+                            self.audit("wfp_sync_error_cleared");
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if self.wfp_error.as_deref() != Some(msg.as_str()) {
+                            self.audit(&format!("wfp_sync_error err={msg}"));
+                            self.wfp_error = Some(msg);
+                        }
+                    }
+                }
+            }
+        } else if self.wfp.is_some() || self.wfp_error.is_some() {
+            self.wfp = None;
+            self.wfp_error = None;
+            self.wfp_logged = false;
+        }
         self.flush_diagnostics();
         if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(300) {
             self.last_heartbeat = Instant::now();
@@ -1206,6 +1291,9 @@ impl Control {
             "desired_count": self.desired.len() + self.desired_networks.len(),
             "firewall_errors": self.errors,
             "firewall_profiles": fw_profiles,
+            "wfp_active": self.wfp.is_some(),
+            "wfp_entries": self.wfp.as_ref().map_or(0, |w| w.rule_count()),
+            "wfp_error": self.wfp_error,
             "geoip_db_ranges": self.geoip.len(),
             "central": {
                 "enabled": self.central.enabled,

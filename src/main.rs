@@ -19,6 +19,8 @@ mod service;
 mod service_update;
 mod storage;
 mod traffic;
+#[cfg(windows)]
+mod wfp;
 use config::Config;
 use storage::Store;
 
