@@ -450,8 +450,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
   font-variant-numeric: tabular-nums;
 }
 .analytics-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 14px; margin-bottom: 18px;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px; margin-bottom: 18px; align-items: start;
+}
+@media (max-width: 960px) {
+  .analytics-grid { grid-template-columns: 1fr; }
 }
 .analytics-grid .panel { margin-bottom: 0; }
 .rank-list { display: flex; flex-direction: column; gap: 9px; }
@@ -1014,6 +1017,21 @@ function renderAnalyticsSection(a) {
       }</tbody></table>`
     : '<div class="panel-body muted small">Нет данных за 24ч</div>';
 
+  const blockedList = a.recent_blocked || [];
+  const blockedHtml = blockedList.length
+    ? `<table><thead><tr><th>Время</th><th>IP-адрес</th><th>Страна</th><th>Сервер</th><th>Протокол</th><th>Логин</th><th>Блокировка до</th></tr></thead><tbody>${
+        blockedList.map(b => `<tr>
+          <td class="small muted">${esc(fmtTime(b.at))}</td>
+          <td class="mono">${esc(b.ip)}</td>
+          <td class="small">${b.country ? esc(countryCodeLabel(b.country)) : '<span class="muted">—</span>'}</td>
+          <td>${esc(b.agent_name)}</td>
+          <td><span class="badge badge-blue">${esc(String(b.protocol || '—').toUpperCase())}</span></td>
+          <td class="mono small">${b.username ? esc(b.username) : '<span class="muted">—</span>'}</td>
+          <td class="small muted">${b.until_at ? esc(fmtTime(b.until_at)) : 'Бессрочно'}</td>
+        </tr>`).join('')
+      }</tbody></table>`
+    : '<div class="panel-body muted small">Заблокированных IP пока нет</div>';
+
   return `
     <div class="panel">
       <div class="panel-head">
@@ -1028,14 +1046,17 @@ function renderAnalyticsSection(a) {
         <div class="chart-xlabels">${xLabelsHtml}</div>
       </div>
     </div>
+    <div class="panel">
+      <div class="panel-head">
+        <h3>Последние заблокированные IP</h3>
+        <button class="btn btn-sm" type="button" onclick="document.querySelector('.nav-btn[data-view=&quot;lists&quot;]')?.click()">Все списки →</button>
+      </div>
+      <div class="table-wrap">${blockedHtml}</div>
+    </div>
     <div class="analytics-grid">
       <div class="panel">
         <div class="panel-head"><h3>Топ стран (24ч)</h3></div>
         <div class="panel-body">${countriesHtml}</div>
-      </div>
-      <div class="panel">
-        <div class="panel-head"><h3>Топ протоколов (24ч)</h3></div>
-        <div class="panel-body">${protosHtml}</div>
       </div>
       <div class="panel">
         <div class="panel-head"><h3>Топ подбираемых логинов (24ч)</h3></div>
@@ -1044,6 +1065,10 @@ function renderAnalyticsSection(a) {
       <div class="panel">
         <div class="panel-head"><h3>Атакуемые серверы (24ч)</h3></div>
         <div class="table-wrap">${agentsHtml}</div>
+      </div>
+      <div class="panel">
+        <div class="panel-head"><h3>Топ протоколов (24ч)</h3></div>
+        <div class="panel-body">${protosHtml}</div>
       </div>
     </div>
   `;
@@ -1080,9 +1105,9 @@ function renderDashboard() {
         <div class="kpi-sub">Онлайн / Всего (офлайн: ${esc(o.offline_agents)})</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Активные блокировки</div>
-        <div class="kpi-val" style="color:var(--red)">${esc(o.active_bans_fleet)}</div>
-        <div class="kpi-sub">На активных серверах сейчас</div>
+        <div class="kpi-label">Блокировок за 24 часа</div>
+        <div class="kpi-val" style="color:var(--red)">${esc(o.blocks_24h ?? 0)}</div>
+        <div class="kpi-sub">Правил применено по парку: ${esc(o.active_bans_fleet)}</div>
       </div>
       <div class="kpi">
         <div class="kpi-label">Централизованные списки</div>

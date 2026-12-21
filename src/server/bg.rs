@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 const ALERT_COOLDOWN_SECS: u64 = 1800;
-const RELEASE_CHECK_INTERVAL_SECS: u64 = 6 * 3600;
+const RELEASE_CHECK_INTERVAL_SECS: u64 = 3600;
 const TICK_INTERVAL: Duration = Duration::from_secs(30);
 const GITHUB_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/onepyad/RustGuard/releases/latest";

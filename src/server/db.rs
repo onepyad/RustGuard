@@ -174,6 +174,7 @@ pub struct OverviewStats {
     pub active_bans_fleet: i64,
     pub global_allow_count: i64,
     pub global_deny_count: i64,
+    pub blocks_24h: i64,
     pub events_24h: i64,
     pub total_events: i64,
     pub lists_revision: u64,
@@ -293,12 +294,24 @@ pub struct AgentActivityStat {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RecentBlockedIp {
+    pub ip: String,
+    pub country: Option<String>,
+    pub agent_name: String,
+    pub protocol: String,
+    pub username: Option<String>,
+    pub at: u64,
+    pub until_at: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct AnalyticsData {
     pub hourly_24h: Vec<HourlyBucket>,
     pub top_countries: Vec<CountryCount>,
     pub top_protocols: Vec<ProtocolCount>,
     pub top_usernames: Vec<UsernameCount>,
     pub top_agents: Vec<AgentActivityStat>,
+    pub recent_blocked: Vec<RecentBlockedIp>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1504,6 +1517,11 @@ impl ServerDb {
             [day_cutoff],
             |r| r.get(0),
         )?;
+        let blocks_24h: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE LOWER(decision) IN ('block', 'would_block') AND at >= ?1",
+            [day_cutoff],
+            |r| r.get(0),
+        )?;
         let total_events: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
@@ -1543,6 +1561,7 @@ impl ServerDb {
             active_bans_fleet,
             global_allow_count,
             global_deny_count,
+            blocks_24h,
             events_24h,
             total_events,
             lists_revision,
@@ -1582,7 +1601,7 @@ impl ServerDb {
     pub fn count_blocks_since(&self, since: u64) -> Result<i64> {
         self.conn
             .query_row(
-                "SELECT COUNT(*) FROM events WHERE LOWER(decision) = 'block' AND at >= ?1",
+                "SELECT COUNT(*) FROM events WHERE LOWER(decision) IN ('block', 'would_block') AND at >= ?1",
                 [since as i64],
                 |r| r.get(0),
             )
@@ -1613,7 +1632,7 @@ impl ServerDb {
             let mut stmt = self.conn.prepare(
                 "SELECT (at / 3600) * 3600 AS h,
                         COUNT(*) AS ev,
-                        SUM(CASE WHEN LOWER(decision) = 'block' THEN 1 ELSE 0 END) AS blk
+                        SUM(CASE WHEN LOWER(decision) IN ('block', 'would_block') THEN 1 ELSE 0 END) AS blk
                  FROM events
                  WHERE at >= ?1 AND at <= ?2
                  GROUP BY h",
@@ -1707,7 +1726,7 @@ impl ServerDb {
         let top_agents = {
             let mut stmt = self.conn.prepare(
                 "SELECT agent_id, MAX(agent_name), COUNT(*) AS cnt,
-                        SUM(CASE WHEN LOWER(decision) = 'block' THEN 1 ELSE 0 END) AS blk
+                        SUM(CASE WHEN LOWER(decision) IN ('block', 'would_block') THEN 1 ELSE 0 END) AS blk
                  FROM events
                  WHERE at >= ?1
                  GROUP BY agent_id
@@ -1729,12 +1748,40 @@ impl ServerDb {
             out
         };
 
+        let recent_blocked = {
+            let mut stmt = self.conn.prepare(
+                "SELECT ip, agent_name, protocol, username, at, until_at
+                 FROM events
+                 WHERE LOWER(decision) IN ('block', 'would_block')
+                 ORDER BY at DESC, id DESC
+                 LIMIT 15",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let ip: String = r.get(0)?;
+                Ok(RecentBlockedIp {
+                    country: countries.lookup(&ip).map(str::to_string),
+                    ip,
+                    agent_name: r.get(1)?,
+                    protocol: r.get(2)?,
+                    username: r.get(3)?,
+                    at: r.get::<_, i64>(4)? as u64,
+                    until_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+
         Ok(AnalyticsData {
             hourly_24h,
             top_countries,
             top_protocols,
             top_usernames,
             top_agents,
+            recent_blocked,
         })
     }
 
