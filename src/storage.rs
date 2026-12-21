@@ -51,7 +51,8 @@ impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let db = Connection::open(path)?;
         db.execute_batch(
-            "PRAGMA journal_mode=WAL;
+            "PRAGMA busy_timeout=5000;
+             PRAGMA journal_mode=WAL;
              PRAGMA synchronous=FULL;
              BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS failures (

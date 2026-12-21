@@ -92,9 +92,35 @@ function Start-Guard {
     $service.WaitForStatus('Running', [TimeSpan]::FromSeconds(90))
 }
 
+function Move-FileWithRetry([string]$Src, [string]$Dst, [int]$Retries = 30, [int]$DelayMs = 250) {
+    for ($attempt = 1; $attempt -le $Retries; $attempt++) {
+        try {
+            [IO.File]::Move($Src, $Dst)
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge $Retries) { throw }
+            Start-Sleep -Milliseconds $DelayMs
+        }
+    }
+}
+
+function Wait-GuardExit([int]$PidHint = 0) {
+    if ($PidHint -gt 0) {
+        Wait-Process -Id $PidHint -Timeout 20 -ErrorAction SilentlyContinue
+    }
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.Elapsed.TotalSeconds -lt 20) {
+        $alive = @(Get-Process -Name 'guard-core' -ErrorAction SilentlyContinue | Where-Object {
+            try { $_.Path -ieq (Join-Path $install 'guard-core.exe') } catch { $false }
+        })
+        if ($alive.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 function Test-GuardVersion {
     $core = Join-Path $install 'guard-core.exe'
-    for ($i=0; $i -lt 10; $i++) {
+    for ($i=0; $i -lt 45; $i++) {
         Start-Sleep -Seconds 1
         if ((Get-Service -Name $serviceName).Status -ne 'Running') { break }
         try {
@@ -113,33 +139,54 @@ function Install-Release([string[]]$Files) {
     try {
         Stop-Guard
         # The SCM may report Stopped while the old process is still unwinding.
-        Wait-Process -Id $ServicePid -Timeout 15 -ErrorAction SilentlyContinue
+        Wait-GuardExit $ServicePid
         foreach ($file in $Files) {
             $dst = Join-Path $install $file
             if ([IO.File]::Exists($dst)) {
-                [IO.File]::Move($dst, (Join-Path $work ($file + '.old')))
+                Move-FileWithRetry $dst (Join-Path $work ($file + '.old'))
                 $moved += $file
             }
-            [IO.File]::Move((Join-Path $work $file), $dst)
+            Move-FileWithRetry (Join-Path $work $file) $dst
             $placed += $file
         }
         Start-Guard
         if (!(Test-GuardVersion)) { throw 'health' }
     } catch {
         $script:step = 'rollback'
-        if ($moved.Count -or $placed.Count) {
-            Stop-Guard
-            foreach ($file in $placed) {
-                [IO.File]::Move((Join-Path $install $file), (Join-Path $work $file))
+        try {
+            if ($moved.Count -or $placed.Count) {
+                try { Stop-Guard } catch {}
+                Wait-GuardExit 0
+                foreach ($file in $placed) {
+                    $dst = Join-Path $install $file
+                    if ([IO.File]::Exists($dst)) {
+                        try { Move-FileWithRetry $dst (Join-Path $work $file) } catch {}
+                    }
+                }
+                foreach ($file in $moved) {
+                    $bak = Join-Path $work ($file + '.old')
+                    if ([IO.File]::Exists($bak)) {
+                        try { Move-FileWithRetry $bak (Join-Path $install $file) } catch {}
+                    }
+                }
             }
-            foreach ($file in $moved) {
-                [IO.File]::Move((Join-Path $work ($file + '.old')), (Join-Path $install $file))
+        } finally {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                    $previous = Get-Service -Name $serviceName
+                    if ($previous.Status -eq 'StopPending') {
+                        $previous.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+                    }
+                    if ($previous.Status -ne 'Running') {
+                        Start-Guard
+                    }
+                    $script:step = 'restored'
+                    break
+                } catch {
+                    if ($attempt -lt 3) { Start-Sleep -Seconds 2 }
+                }
             }
         }
-        $previous = Get-Service -Name $serviceName
-        if ($previous.Status -eq 'StopPending') { $previous.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60)) }
-        Start-Guard
-        $script:step = 'restored'
         throw
     }
     $key = 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustGuard'

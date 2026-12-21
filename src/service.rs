@@ -856,8 +856,30 @@ fn run(
     );
     control.flush_diagnostics();
     let mut maintenance = clock()?.saturating_add(60);
+    let mut last_loop_err: Option<(String, Instant)> = None;
+    let mut log_transient = |context: &str, err: &anyhow::Error| {
+        let msg = format!("{context}: {err:#}");
+        let should_log = !matches!(
+            &last_loop_err,
+            Some((prev, at)) if prev == &msg && at.elapsed() < Duration::from_secs(60)
+        );
+        if should_log {
+            append_audit_log(&log_path, &format!("service_loop_error {msg}"));
+            last_loop_err = Some((msg, Instant::now()));
+        }
+    };
     loop {
-        let now = clock()?;
+        let now = match clock() {
+            Ok(t) => t,
+            Err(e) => {
+                log_transient("clock", &e);
+                if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    append_audit_log(&log_path, "service_stop reason=shutdown");
+                    return Ok(());
+                }
+                continue;
+            }
+        };
 
         control.tick_updates(&m.db, now);
         let rescan = now >= maintenance;
@@ -865,12 +887,26 @@ fn run(
             let keep = m
                 .retention
                 .saturating_add(control.sources.config.max_window_secs());
-            m.db.prune(now.saturating_sub(keep), now)?;
+            if let Err(e) = m.db.prune(now.saturating_sub(keep), now) {
+                log_transient("prune", &e.into());
+            }
             maintenance = now.saturating_add(60);
         }
-        let full = !control.is_cleanup() && control.sources.poll(&mut m, now, rescan)?;
-        if !full {
-            m.idle(now)?;
+        let full = if control.is_cleanup() {
+            false
+        } else {
+            match control.sources.poll(&mut m, now, rescan) {
+                Ok(v) => v,
+                Err(e) => {
+                    log_transient("poll", &e);
+                    false
+                }
+            }
+        };
+        if !full
+            && let Err(e) = m.idle(now)
+        {
+            log_transient("idle", &e);
         }
         if full {
             control.flush_diagnostics();
@@ -880,7 +916,7 @@ fn run(
             }
             first |= rescan;
             for _ in 0..16 {
-                let active = server.pump_activity(|q| match q {
+                match server.pump_activity(|q| match q {
                     cli::Request::Status
                     | cli::Request::CentralSyncResult { .. }
                     | cli::Request::Snapshot { .. }
@@ -890,14 +926,20 @@ fn run(
                     | cli::Request::TrafficInfo
                     | cli::Request::ServiceLog { .. } => control.handle(&mut m, now, q),
                     _ => anyhow::bail!("processing backlog, try again shortly"),
-                })?;
-                if !active {
-                    break;
+                }) {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        log_transient("ipc_backlog", &e);
+                        break;
+                    }
                 }
             }
             continue;
         }
-        control.update(&mut m, now, first || rescan)?;
+        if let Err(e) = control.update(&mut m, now, first || rescan) {
+            log_transient("update", &e);
+        }
         first = false;
         control.maybe_sync_central(&mut m, now);
         let start = Instant::now();
@@ -905,7 +947,7 @@ fn run(
             let mut wake = false;
             for _ in 0..16 {
                 let mut handled_wake = false;
-                let active = server.pump_activity(|q| {
+                let res = server.pump_activity(|q| {
                     handled_wake = matches!(
                         q,
                         cli::Request::Configure { .. }
@@ -920,10 +962,15 @@ fn run(
                             | cli::Request::CentralSyncNow
                     );
                     control.handle(&mut m, clock()?, q)
-                })?;
+                });
                 wake |= handled_wake;
-                if !active {
-                    break;
+                match res {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(e) => {
+                        log_transient("ipc", &e);
+                        break;
+                    }
                 }
             }
             if wake || control.central_sync_due() {
