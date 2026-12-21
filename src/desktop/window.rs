@@ -941,7 +941,8 @@ impl App {
             && snap.status["firewall_errors"]
                 .as_array()
                 .is_none_or(Vec::is_empty)
-            && snap.status["firewall_profiles"]["any_disabled"] != true
+            && (snap.status["wfp_active"] == true
+                || snap.status["firewall_profiles"]["any_disabled"] != true)
         {
             let body = format_block_notification(&new_ips, snap);
             self.show_tray_balloon("RustGuard — Новая блокировка", &body);
@@ -1148,11 +1149,16 @@ impl App {
                 &format!("{}   ▾", service_dlg::mode_label(mode)),
             );
         }
-        let fw_disabled = self
+        let wfp_active = self
             .snap
             .as_ref()
-            .and_then(|s| s.status["firewall_profiles"]["any_disabled"].as_bool())
-            .unwrap_or(false);
+            .is_some_and(|s| s.status["wfp_active"] == true);
+        let fw_disabled = !wfp_active
+            && self
+                .snap
+                .as_ref()
+                .and_then(|s| s.status["firewall_profiles"]["any_disabled"].as_bool())
+                .unwrap_or(false);
         unsafe {
             ShowWindow(self.child(55), if fw_disabled { SW_SHOW } else { SW_HIDE });
         }
@@ -1291,10 +1297,15 @@ impl App {
                 .unwrap_or((0, 0))
         });
         let mode = self.snap.as_ref().and_then(|s| s.status["mode"].as_str());
-        let fw_disabled = self
+        let wfp_active = self
             .snap
             .as_ref()
-            .is_some_and(|s| s.status["firewall_profiles"]["any_disabled"] == true);
+            .is_some_and(|s| s.status["wfp_active"] == true);
+        let fw_disabled = !wfp_active
+            && self
+                .snap
+                .as_ref()
+                .is_some_and(|s| s.status["firewall_profiles"]["any_disabled"] == true);
         let errors_fw = self.snap.as_ref().is_some_and(|s| {
             s.status["firewall_errors"]
                 .as_array()
@@ -1304,6 +1315,7 @@ impl App {
             _ if self.snap.is_none() => "Нет связи со службой",
             _ if fw_disabled => "Работает · Часть профилей Firewall отключена",
             _ if errors_fw => "Работает · Ошибка применения правил",
+            Some("enforce") if wfp_active => "Работает · Блокировка WFP (ядро)",
             Some("observe") => "Работает · Новые блокировки не применяются",
             Some("cleanup") => "Работает · Очистка правил RustGuard",
             Some("enforce") => "Работает · Блокировка IP включена",

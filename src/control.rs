@@ -43,6 +43,7 @@ pub struct Control {
     wfp: Option<crate::wfp::WfpBlocker>,
     wfp_error: Option<String>,
     wfp_logged: bool,
+    fw_cleaned_for_wfp: bool,
     reconciler: Reconciler,
     applied_ips: BTreeSet<IpAddr>,
     applied_networks: BTreeSet<Network>,
@@ -140,6 +141,7 @@ impl Control {
             wfp,
             wfp_error,
             wfp_logged: false,
+            fw_cleaned_for_wfp: false,
             reconciler: Reconciler::default(),
             applied_ips: BTreeSet::new(),
             applied_networks: BTreeSet::new(),
@@ -895,7 +897,11 @@ impl Control {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| host.clone());
-        let firewall_enabled = self.query_fw_profiles().map(|(d, p, u)| d && p && u);
+        let firewall_enabled = if self.wfp.is_some() {
+            Some(true)
+        } else {
+            self.query_fw_profiles().map(|(d, p, u)| d && p && u)
+        };
         let payload = json!({
             "agent_name": agent_name,
             "hostname": host,
@@ -1148,7 +1154,86 @@ impl Control {
         self.sources.set_blocked_ips(&self.desired);
         m.engine.set_trusted(trusted);
         self.sources.sync_exclusions(&mut m.engine)?;
-        if let Some(fw) = &mut self.firewall {
+        // 1. Primary kernel-level blocking via WFP (enforces independently of Windows Firewall & GPO).
+        let mut wfp_enforcing = false;
+        if self.mode == Mode::Enforce {
+            if self.wfp.is_none() && self.wfp_error.is_none() && !cfg!(test) {
+                match crate::wfp::WfpBlocker::new() {
+                    Ok(blocker) => {
+                        self.wfp = Some(blocker);
+                        self.wfp_error = None;
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        self.wfp_error = Some(msg);
+                    }
+                }
+            }
+            if !self.wfp_logged {
+                if self.wfp.is_some() {
+                    self.wfp_logged = true;
+                    self.audit("wfp_active");
+                } else if let Some(err) = self.wfp_error.clone() {
+                    self.wfp_logged = true;
+                    self.audit(&format!("wfp_init_error err={err}"));
+                }
+            }
+            if let Some(wfp) = &mut self.wfp {
+                match wfp.sync(&self.desired, &self.desired_networks) {
+                    Ok(()) => {
+                        wfp_enforcing = true;
+                        for &ip in self.desired.difference(&self.applied_ips) {
+                            let _ = crate::firewall::drop_active_tcp_connections(ip);
+                        }
+                        self.applied_ips = self.desired.clone();
+                        self.applied_networks = self.desired_networks.clone();
+                        self.reconciler = Reconciler::from_applied(self.applied_ips.clone());
+                        self.errors.clear();
+                        if !self.last_firewall_errors.is_empty() {
+                            self.last_firewall_errors.clear();
+                        }
+                        if self.wfp_error.is_some() {
+                            self.wfp_error = None;
+                            self.audit("wfp_sync_error_cleared");
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("{e:#}");
+                        if self.wfp_error.as_deref() != Some(msg.as_str()) {
+                            self.audit(&format!("wfp_sync_error err={msg}"));
+                            self.wfp_error = Some(msg);
+                        }
+                    }
+                }
+            }
+        } else if self.wfp.is_some() || self.wfp_error.is_some() {
+            self.wfp = None;
+            self.wfp_error = None;
+            self.wfp_logged = false;
+        }
+
+        // 2. When WFP is actively enforcing, remove any leftover RustGuard Windows Firewall rules once
+        //    so wf.msc stays clean and mpssvc COM overhead is eliminated. Otherwise (fallback or Cleanup),
+        //    reconcile via Windows Firewall batch rules.
+        if wfp_enforcing {
+            if !self.fw_cleaned_for_wfp {
+                if let Some(fw) = &mut self.firewall {
+                    let empty = BTreeSet::new();
+                    let empty_nets = BTreeSet::new();
+                    let mut tmp_ips = BTreeSet::new();
+                    let mut tmp_nets = BTreeSet::new();
+                    fw.invalidate_batch_cache();
+                    let errs = fw.sync_batched(&empty, &empty_nets, &mut tmp_ips, &mut tmp_nets);
+                    if errs.is_empty() {
+                        self.fw_cleaned_for_wfp = true;
+                        self.audit("firewall_rules_cleaned_wfp_primary");
+                    }
+                } else {
+                    self.fw_cleaned_for_wfp = true;
+                }
+            }
+        } else if let Some(fw) = &mut self.firewall {
+            self.fw_cleaned_for_wfp = false;
             if rescan {
                 let (applied, applied_nets) = if self.mode == Mode::Cleanup {
                     (fw.all_managed_ips()?, fw.all_managed_networks()?)
@@ -1194,50 +1279,6 @@ impl Control {
                 }
                 self.last_firewall_errors = self.errors.clone();
             }
-        }
-        if self.mode == Mode::Enforce {
-            if self.wfp.is_none() && self.wfp_error.is_none() && !cfg!(test) {
-                match crate::wfp::WfpBlocker::new() {
-                    Ok(blocker) => {
-                        self.wfp = Some(blocker);
-                        self.wfp_error = None;
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        self.wfp_error = Some(msg);
-                    }
-                }
-            }
-            if !self.wfp_logged {
-                if self.wfp.is_some() {
-                    self.wfp_logged = true;
-                    self.audit("wfp_active");
-                } else if let Some(err) = self.wfp_error.clone() {
-                    self.wfp_logged = true;
-                    self.audit(&format!("wfp_init_error err={err}"));
-                }
-            }
-            if let Some(wfp) = &mut self.wfp {
-                match wfp.sync(&self.desired, &self.desired_networks) {
-                    Ok(()) => {
-                        if self.wfp_error.is_some() {
-                            self.wfp_error = None;
-                            self.audit("wfp_sync_error_cleared");
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        if self.wfp_error.as_deref() != Some(msg.as_str()) {
-                            self.audit(&format!("wfp_sync_error err={msg}"));
-                            self.wfp_error = Some(msg);
-                        }
-                    }
-                }
-            }
-        } else if self.wfp.is_some() || self.wfp_error.is_some() {
-            self.wfp = None;
-            self.wfp_error = None;
-            self.wfp_logged = false;
         }
         self.flush_diagnostics();
         if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(300) {
