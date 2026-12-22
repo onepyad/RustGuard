@@ -284,7 +284,7 @@ fn parse_inner(p: Protocol, xml: &str, strict: bool) -> Result<Event, String> {
 pub use win::{poll, poll_module, poll_rdp_nla};
 #[cfg(windows)]
 #[allow(unused_imports)]
-pub use win::probe_all_channels;
+pub use win::{probe_all_channels, sample_channels};
 
 #[cfg(windows)]
 mod win {
@@ -341,7 +341,7 @@ mod win {
         }
     }
 
-    /// None selects only the most recent failed logon for initial cursor setup.
+    /// None reads newest first. Startup uses a limit of one.
     /// Some selects subsequent failed logons in ascending record order.
     pub fn poll(after: Option<u64>, limit: usize) -> Result<Vec<Event>, String> {
         poll_module(Protocol::Rdp, after, limit)
@@ -368,44 +368,47 @@ mod win {
         )
     }
 
-    /// Probes all supported Windows Event Log channels for readability.
-    #[allow(dead_code)]
+    type Reader = fn(Option<u64>, usize) -> Result<Vec<Event>, String>;
+    const CHANNELS: [(&str, Reader); 7] = [
+        ("RDP (Security 4625)", poll),
+        ("RDP NLA (RdpCoreTS/Operational 140)", poll_rdp_nla),
+        ("OpenSSH (OpenSSH/Operational 4)", |a, n| {
+            poll_module(Protocol::OpenSsh, a, n)
+        }),
+        ("MS-SQL (Application 18456)", |a, n| {
+            poll_module(Protocol::MsSql, a, n)
+        }),
+        ("MySQL (Application)", |a, n| {
+            poll_module(Protocol::MySql, a, n)
+        }),
+        ("MS VPN (System 20271)", |a, n| {
+            poll_module(Protocol::MsVpn, a, n)
+        }),
+        ("SMB (Security 4625 / LogonType 3)", |a, n| {
+            poll_module(Protocol::Smb, a, n)
+        }),
+    ];
+
     pub fn probe_all_channels() -> Vec<(String, Result<(), String>)> {
-        let probe_module = |p: Protocol| {
-            poll_module(p, None, 1).and_then(|v| {
-                let pos = v.first().map_or(0, |e| e.record);
-                poll_module(p, Some(pos), 1).map(|_| ())
+        CHANNELS
+            .iter()
+            .map(|(name, read)| {
+                let result = read(None, 1).and_then(|v| {
+                    let pos = v.first().map_or(0, |e| e.record);
+                    read(Some(pos), 1).map(|_| ())
+                });
+                (name.to_string(), result)
             })
-        };
-        let probe_nla = || {
-            poll_rdp_nla(None, 1).and_then(|v| {
-                let pos = v.first().map_or(0, |e| e.record);
-                poll_rdp_nla(Some(pos), 1).map(|_| ())
-            })
-        };
-        vec![
-            ("RDP (Security 4625)".into(), probe_module(Protocol::Rdp)),
-            ("RDP NLA (RdpCoreTS/Operational 140)".into(), probe_nla()),
-            (
-                "OpenSSH (OpenSSH/Operational 4)".into(),
-                probe_module(Protocol::OpenSsh),
-            ),
-            (
-                "MS-SQL (Application 18456)".into(),
-                probe_module(Protocol::MsSql),
-            ),
-            ("MySQL (Application)".into(), probe_module(Protocol::MySql)),
-            (
-                "MS VPN (System 20271)".into(),
-                probe_module(Protocol::MsVpn),
-            ),
-            (
-                "SMB (Security 4625 / LogonType 3)".into(),
-                probe_module(Protocol::Smb),
-            ),
-        ]
+            .collect()
     }
 
+    pub fn sample_channels(all: bool, limit: u32) -> Vec<serde_json::Value> {
+        CHANNELS
+            .iter()
+            .take(if all { CHANNELS.len() } else { 2 })
+            .map(|(name, read)| super::summary(name, read(None, limit as usize)))
+            .collect()
+    }
     fn poll_channel<F>(
         channel: &str,
         selector: &str,
@@ -424,7 +427,7 @@ mod win {
             None => (
                 format!("*[System[{selector}]]"),
                 EvtQueryReverseDirection,
-                1,
+                limit,
             ),
             Some(id) => (
                 format!("*[System[({selector}) and EventRecordID > {id}]]"),
@@ -475,6 +478,38 @@ mod win {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sample_counts_without_exposing_records() {
+        let event = |ip| Event {
+            record: 17,
+            at: 1,
+            ip,
+            username: Some("private-user".into()),
+        };
+        let row = summary(
+            "sample",
+            Ok(vec![event(None), event(Some("192.0.2.1".parse().unwrap()))]),
+        );
+        assert_eq!(
+            row,
+            serde_json::json!({"state":"matched","channel":"sample","scanned":2,"matched":1})
+        );
+        assert_eq!(
+            summary("sample", Ok(vec![event(None)]))["state"],
+            "no_match"
+        );
+        assert_eq!(summary("sample", Ok(vec![]))["state"], "empty");
+        for (error, state) in [
+            ("private-user (os error 5)", "access_denied"),
+            ("os error 15007", "channel_missing"),
+            ("private-user", "read_error"),
+        ] {
+            let row = summary("sample", Err(error.to_owned()));
+            assert_eq!(row["state"], state);
+            assert!(row["scanned"].is_null() && row["matched"].is_null());
+            assert!(!row.to_string().contains("private-user"));
+        }
+    }
     use super::*;
     fn xml(kind: &str, ip: &str) -> String {
         format!(
@@ -575,6 +610,34 @@ mod tests {
         assert!(!is_channel_not_found(
             "Security EvtQuery: Access is denied. (os error 5)"
         ));
+    }
+}
+
+#[cfg(any(windows, test))]
+fn summary(name: &str, result: Result<Vec<Event>, String>) -> serde_json::Value {
+    use serde_json::json;
+    match result {
+        Ok(items) => {
+            let matched = items.iter().filter(|e| e.ip.is_some()).count();
+            let state = if items.is_empty() {
+                "empty"
+            } else if matched == 0 {
+                "no_match"
+            } else {
+                "matched"
+            };
+            json!({"channel":name,"state":state,"scanned":items.len(),"matched":matched})
+        }
+        Err(e) => {
+            let kind = if e.contains("os error 5)") {
+                "access_denied"
+            } else if is_channel_not_found(&e) {
+                "channel_missing"
+            } else {
+                "read_error"
+            };
+            json!({"channel":name,"state":kind,"scanned":null,"matched":null})
+        }
     }
 }
 

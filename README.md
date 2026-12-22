@@ -5,9 +5,13 @@ RustGuard — система защиты серверов от перебора
 Ключевые свойства Windows-агента:
 
 - **Совместимость от Windows 7 / Server 2008 R2 до Windows 11 / Server 2025** без внешних DLL-зависимостей (статическая сборка, классический COM `ole32.dll` для Windows Firewall, динамический DPI Win7–Win11, нативный WinHTTP для HTTPS-синхронизации).
-- **13 модулей мониторинга** в стиле RdpGuard, включая двухканальный RDP (`Security 4625` + `RdpCoreTS/Operational 140` для NLA) и встроенную поддержку Windows-почтовых серверов (hMailServer, MailEnable, Exchange, IIS SMTP).
+- **14 модулей мониторинга** в стиле RdpGuard, включая двухканальный RDP (`Security 4625` + `RdpCoreTS/Operational 140` для NLA) и встроенную поддержку Windows-почтовых серверов (hMailServer, MailEnable, Exchange, IIS SMTP).
 - **Автопоиск сервисов Windows** при первом запуске и по запросу из CLI/GUI.
 - **Централизованное управление парком** через `rustguard-server` на Linux (профили, списки Allow/Deny, сводный журнал атак, обмен блокировками `share_bans`).
+
+## Проверка распознавания событий Windows
+
+Команда `guard-core.exe probe --all --sample 100` показывает, сколько последних записей содержат распознанный адрес клиента. Подробности и формат JSON приведены в [руководстве по мониторингу](docs/monitoring.md#диагностика-по-выборке).
 
 ## Обновление установленного клиента
 
@@ -252,7 +256,7 @@ cargo build --locked --release
 .\target\release\guard-core.exe discover
 ```
 
-Команда `init` создаёт стартовый TOML (`--force` для перезаписи), `check` проверяет конфигурацию, `replay` проигрывает XML-события в памяти, `probe --all` проверяет доступ ко всем 6 поддерживаемым каналам Windows Event Log (`--json`), `discover` выводит обнаруженные сервисы Windows (`--json`, `--apply`).
+Команда `init` создаёт стартовый TOML (`--force` для перезаписи), `check` проверяет конфигурацию, `replay` проигрывает XML-события в памяти, `probe --all` проверяет доступ к семи источникам событий Windows (`--json`), `discover` выводит обнаруженные сервисы Windows (`--json`, `--apply`).
 
 ### Установка и управление службой Windows
 

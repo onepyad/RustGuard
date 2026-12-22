@@ -53,6 +53,9 @@ enum Command {
         /// Probe all supported Windows Event Log channels.
         #[arg(long)]
         all: bool,
+        /// Count parsed IPs in the latest N candidate events per channel without displaying records.
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..=1000))]
+        sample: Option<u32>,
     },
     /// Discover installed Windows services and optionally activate matching monitoring modules.
     Discover {
@@ -671,7 +674,39 @@ pub fn run() -> Result<()> {
             };
         }
         Replay { config, files } => return crate::local("replay", config, files),
-        Probe { all } => {
+        Probe { all, sample } => {
+            if let Some(n) = sample {
+                #[cfg(windows)]
+                {
+                    let rows = crate::events::sample_channels(all, n);
+                    if cli.json {
+                        println!("{}", Value::Array(rows));
+                    } else {
+                        println!(
+                            "{:<42} {:<18} {:>8} {:>8}",
+                            "Channel", "State", "Scanned", "Matched"
+                        );
+                        for row in rows {
+                            let number = |key: &str| {
+                                row[key]
+                                    .as_u64()
+                                    .map(|v| v.to_string())
+                                    .unwrap_or_else(|| "-".into())
+                            };
+                            println!(
+                                "{:<42} {:<18} {:>8} {:>8}",
+                                row["channel"].as_str().unwrap_or_default(),
+                                row["state"].as_str().unwrap_or_default(),
+                                number("scanned"),
+                                number("matched")
+                            );
+                        }
+                    }
+                    return Ok(());
+                }
+                #[cfg(not(windows))]
+                anyhow::bail!("Windows Event Log required for {n} samples");
+            }
             let cmd = match (all, cli.json) {
                 (false, false) => "probe",
                 (false, true) => "probe-json",
@@ -758,6 +793,26 @@ mod tests {
         Cli::try_parse_from(std::iter::once("guard").chain(args.split_whitespace())).unwrap()
     }
     #[test]
+    fn probe_bounds() {
+        assert!(matches!(
+            parse("probe --sample 1").command,
+            Command::Probe {
+                all: false,
+                sample: Some(1)
+            }
+        ));
+        assert!(matches!(
+            parse("probe --all --sample 1000 --json").command,
+            Command::Probe {
+                all: true,
+                sample: Some(1000)
+            }
+        ));
+        for n in ["0", "1001", "bad"] {
+            assert!(Cli::try_parse_from(["guard", "probe", "--sample", n]).is_err());
+        }
+    }
+    #[test]
     fn clap_contract() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
@@ -790,11 +845,17 @@ mod tests {
         ));
         assert!(matches!(
             parse("probe").command,
-            Command::Probe { all: false }
+            Command::Probe {
+                all: false,
+                sample: None
+            }
         ));
         assert!(matches!(
             parse("probe --all").command,
-            Command::Probe { all: true }
+            Command::Probe {
+                all: true,
+                sample: None
+            }
         ));
         assert_eq!(
             dispatch(parse("mode enforce").command).unwrap(),
