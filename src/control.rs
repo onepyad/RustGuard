@@ -952,9 +952,9 @@ impl Control {
                     && from < to && to - from <= 168 * 3600 && now.abs_diff(to) <= 3600
                 {
                     let report = crate::diagnostics::collect(log.as_deref(), debug, from, to);
-                    payload["diagnostic_report"] = json!({"id": id, "report": report});
-                    if serde_json::to_vec(&payload)?.len() > 2 * 1024 * 1024 {
-                        payload["diagnostic_report"] = Value::Null;
+                    let room = (2 * 1024 * 1024_usize).saturating_sub(serde_json::to_vec(&payload)?.len() + 256);
+                    if let Some(data) = guard_core::diagnostic_wire::encode(report, room, job["zlib"] == true) {
+                        payload["diagnostic_report"] = json!({"id": id, "report": data});
                     }
                 }
                 crate::central::post_sync(&cfg, &payload)

@@ -3,7 +3,7 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
-const MAX_REPORT: usize = 192 * 1024;
+const MAX_REPORT: usize = guard_core::diagnostic_wire::RAW_LIMIT;
 // The service rotates at 2 MiB. Bound reads even if rotation fails.
 const MAX_FILE: u64 = 3 * 1024 * 1024;
 
@@ -333,7 +333,7 @@ mod tests {
         );
         fs::write(
             &path,
-            "1970-01-01T00:00:02Z heartbeat packets=2\n".repeat(9000)
+            "1970-01-01T00:00:02Z heartbeat packets=2\n".repeat(90000)
                 + "1970-01-01T00:00:03Z service_stop\n",
         )
         .unwrap();

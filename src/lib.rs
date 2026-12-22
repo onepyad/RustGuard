@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![doc = include_str!("../README.md")]
 mod adapter;
+pub mod diagnostic_wire;
 mod network;
 mod policy;
 pub use adapter::{Firewall, Reconciler};

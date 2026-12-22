@@ -111,6 +111,7 @@ impl Batch {
             diagnostic_report: Some(Upload { id, report }),
         }) = serde_json::from_slice(body)
             && id == self.id
+            && let Some(report) = guard_core::diagnostic_wire::decode(report)
             && report["from"] == from
             && report["to"] == self.at
             && report["debug_enabled"].is_boolean()
@@ -123,12 +124,12 @@ impl Batch {
             && report["lines"]
                 .as_array()
                 .is_some_and(|a| a.iter().all(Value::is_string))
-            && report.to_string().len() <= 192 * 1024
+            && report.to_string().len() <= guard_core::diagnostic_wire::RAW_LIMIT
         {
             *slot = Some(report);
             return None;
         }
-        Some(json!({"id":self.id,"from":from,"to":self.at}))
+        Some(json!({"id":self.id,"from":from,"to":self.at,"zlib":true}))
     }
 }
 
@@ -151,6 +152,13 @@ mod tests {
         );
         assert!(b.sync(1, body.as_bytes(), 7201).is_none());
         assert!(b.reports[&1].is_some() && b.reports[&3].is_none());
+        assert_eq!(b.sync(3, b"{}", 7201).unwrap()["zlib"], true);
+        let packed = guard_core::diagnostic_wire::encode(
+            b.reports[&1].clone().unwrap(), guard_core::diagnostic_wire::WIRE_LIMIT, true
+        ).unwrap();
+        let upload = json!({"diagnostic_report":{"id":"abc","report":packed}});
+        assert!(b.sync(3, upload.to_string().as_bytes(), 7202).is_none());
+        assert_eq!(b.reports[&1], b.reports[&3]);
         assert!(!b.view(false).to_string().contains("test"));
         assert!(b.sync(3, b"{}", 10800).is_none());
         assert!(b.reports.is_empty());
