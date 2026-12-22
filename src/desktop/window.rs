@@ -2038,9 +2038,10 @@ impl App {
                 return;
             }
             25 => {
-                info(
+                super::about::show(
                     self.hwnd,
-                    "RustGuard Desktop · Windows\nЛокальное управление GuardObserver через IPC.\n\nГорячие клавиши: F5 — обновить, Ctrl+F — поиск в таблице, Ctrl+C — копировать строку, Ctrl+Shift+C — копировать всю таблицу.\nДля срока блокировки введите число и выберите единицу измерения; пустое поле означает бессрочный запрет.",
+                    self.snap.as_ref().map(|s| &s.status["central"]),
+                    self.prefs.local_time,
                 );
                 return;
             }

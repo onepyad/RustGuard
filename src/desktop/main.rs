@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod about;
 mod advanced_dlg;
 mod central_dlg;
 mod client;
