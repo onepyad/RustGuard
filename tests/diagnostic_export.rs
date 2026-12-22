@@ -13,6 +13,13 @@ fn roundtrip_export() {
         }
         let encoded = encode(report.clone(), WIRE_LIMIT, true).unwrap();
         let rows = report["lines"].as_array().unwrap().len();
+        let mut sync =
+            serde_json::json!({"diagnostic_report":{"id":"a".repeat(32),"report":report}});
+        let packed = guard_core::diagnostic_wire::gzip_sync(&mut sync).unwrap();
+        let raw = guard_core::diagnostic_wire::gunzip_sync(&packed).unwrap();
+        let decoded: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        assert!(&decoded["diagnostic_report"]["report"] == report);
+        println!("gzip with envelope: {} bytes", packed.len());
         println!(
             "{} lines, {} bytes -> {} bytes",
             rows,

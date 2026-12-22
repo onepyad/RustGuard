@@ -158,11 +158,15 @@ impl Drop for WinHttpHandle {
 }
 
 pub fn post_sync(cfg: &CentralConfig, payload: &Value) -> Result<Value> {
+    let body = serde_json::to_vec(payload).context("serialize central sync payload")?;
+    send_sync(cfg, body, false)
+}
+
+pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<Value> {
     ensure!(cfg.enabled, "central synchronization is disabled");
     cfg.validate().map_err(anyhow::Error::msg)?;
     let parsed = parse_sync_url(&cfg.url)?;
 
-    let body = serde_json::to_vec(payload).context("serialize central sync payload")?;
     ensure!(
         body.len() <= MAX_RESPONSE_BYTES,
         "central sync request payload exceeds 2 MiB limit"
@@ -178,8 +182,9 @@ pub fn post_sync(cfg: &CentralConfig, payload: &Value) -> Result<Value> {
     let verb = wide("POST");
     let object_name = wide(&parsed.path);
     let headers = wide(&format!(
-        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n",
-        cfg.token.trim()
+        "Authorization: Bearer {}\r\nContent-Type: application/json\r\n{}",
+        cfg.token.trim(),
+        if gzip { "Content-Encoding: gzip\r\n" } else { "" }
     ));
 
     // SAFETY: user_agent is NUL-terminated for the duration of WinHttpOpen; handle is closed by Drop.
@@ -548,6 +553,28 @@ mod tests {
             buf.extend_from_slice(&tmp[..n]);
         }
         (headers_str, buf[header_end..header_end + content_len].to_vec())
+    }
+
+    #[test]
+    fn sends_binary_gzip_over_winhttp() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (headers, body) = read_http_request(&mut stream);
+            assert!(headers.lines().any(|l| l.eq_ignore_ascii_case("content-encoding: gzip")));
+            let decoded = guard_core::diagnostic_wire::gunzip_sync(&body).unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&decoded).unwrap()["diagnostic_report"]["id"],"sample");
+            stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}").unwrap();
+        });
+        let cfg = CentralConfig {
+            enabled: true, url: format!("http://{addr}"), token: "test-secret-123".into(),
+            ..CentralConfig::default()
+        };
+        let body = guard_core::diagnostic_wire::gzip_sync(&mut json!({"diagnostic_report":{"id":"sample"}}))?;
+        assert_eq!(send_sync(&cfg,body,true)?["ok"],true);
+        server.join().unwrap();
+        Ok(())
     }
 
     #[test]

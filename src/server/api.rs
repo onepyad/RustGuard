@@ -179,7 +179,24 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
     let Some(token) = extract_bearer_token(req) else {
         return HttpResponse::error(401, "missing or invalid Authorization Bearer token");
     };
-    let payload: AgentSyncRequest = match serde_json::from_slice(&req.body) {
+    let decoded;
+    let (body, gzip) = match req.header("content-encoding") {
+        None => (req.body.as_slice(), false),
+        Some(enc) if enc.eq_ignore_ascii_case("identity") => (req.body.as_slice(), false),
+        Some(enc) if enc.eq_ignore_ascii_case("gzip") => {
+            // Authenticate before inflation. Re-check the token in the normal sync transaction.
+            if !matches!(state.db.lock().unwrap_or_else(|e| e.into_inner()).find_agent_by_token(token), Ok(Some(_))) {
+                return HttpResponse::error(401, "invalid agent token");
+            }
+            let Some(data) = guard_core::diagnostic_wire::gunzip_sync(&req.body) else {
+                return HttpResponse::error(400, "invalid or oversized gzip");
+            };
+            decoded = data;
+            (decoded.as_slice(), true)
+        }
+        _ => return HttpResponse::error(415, "unsupported content encoding"),
+    };
+    let payload: AgentSyncRequest = match serde_json::from_slice(body) {
         Ok(p) => p,
         Err(e) => return HttpResponse::error(400, format!("invalid JSON payload: {e}")),
     };
@@ -221,7 +238,7 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
     match result {
         Ok(resp) => {
             let job = state.diagnostics.lock().unwrap_or_else(|e| e.into_inner())
-                .sync(resp.agent_id, &req.body, now_secs());
+                .receive(resp.agent_id, body, now_secs(), gzip.then_some(req.body.len()));
             if let Some(job) = job {
                 let mut value = json!(resp);
                 value["diagnostic_job"] = job;

@@ -173,9 +173,16 @@ mod tests {
         extra_headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> RawResp {
+        send_binary(addr, method, path, extra_headers, body.map(str::as_bytes))
+    }
+
+    fn send_binary(
+        addr: SocketAddr, method: &str, path: &str,
+        extra_headers: &[(&str, &str)], body: Option<&[u8]>,
+    ) -> RawResp {
         let mut stream = TcpStream::connect(addr).expect("connect to test server");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
-        let body_bytes = body.unwrap_or("").as_bytes();
+        let body_bytes = body.unwrap_or_default();
         let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n");
         for (k, v) in extra_headers {
             req.push_str(&format!("{k}: {v}\r\n"));
@@ -402,8 +409,13 @@ mod tests {
             "from":job["from"],"to":job["to"],"version":"0.5.6","debug_enabled":true,
             "status":"ok","truncated":false,"lines":["sample"]
         }});
-        let uploaded = send_http(addr,"POST","/api/v1/agent/sync",&[("Authorization",&bearer_a)],Some(&upload.to_string()));
+        assert_eq!(job["gzip"],true);
+        let compressed = guard_core::diagnostic_wire::gzip_sync(&mut upload)?;
+        let headers = [("Authorization",bearer_a.as_str()),("Content-Encoding","gzip")];
+        assert_eq!(send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(b"bad")).status,400);
+        let uploaded = send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(&compressed));
         assert_eq!(uploaded.status,200);
+        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["gzip_bytes"], compressed.len());
         assert!(uploaded.json().get("diagnostic_job").is_none());
         assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["lines"][0],"sample");
         assert_eq!(send_http(addr,"DELETE",&report_path,&action,None).status,200);

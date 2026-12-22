@@ -100,7 +100,11 @@ impl Batch {
         HttpResponse::json(200, &self.view(id.is_some()))
     }
     // Called only after a successful authenticated sync. Never trust a client-supplied agent id.
+    #[cfg(test)]
     pub fn sync(&mut self, agent: i64, body: &[u8], now: u64) -> Option<Value> {
+        self.receive(agent, body, now, None)
+    }
+    pub fn receive(&mut self, agent: i64, body: &[u8], now: u64, gzip_size: Option<usize>) -> Option<Value> {
         self.expire(now);
         let slot = self.reports.get_mut(&agent)?;
         if slot.is_some() {
@@ -111,7 +115,7 @@ impl Batch {
             diagnostic_report: Some(Upload { id, report }),
         }) = serde_json::from_slice(body)
             && id == self.id
-            && let Some(report) = guard_core::diagnostic_wire::decode(report)
+            && let Some(mut report) = (if gzip_size.is_some() { Some(report) } else { guard_core::diagnostic_wire::decode(report) })
             && report["from"] == from
             && report["to"] == self.at
             && report["debug_enabled"].is_boolean()
@@ -126,10 +130,11 @@ impl Batch {
                 .is_some_and(|a| a.iter().all(Value::is_string))
             && report.to_string().len() <= guard_core::diagnostic_wire::RAW_LIMIT
         {
+            report["gzip_bytes"] = json!(gzip_size);
             *slot = Some(report);
             return None;
         }
-        Some(json!({"id":self.id,"from":from,"to":self.at,"zlib":true}))
+        Some(json!({"id":self.id,"from":from,"to":self.at,"zlib":true,"gzip":true}))
     }
 }
 

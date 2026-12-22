@@ -1566,7 +1566,7 @@ function openDiagnostics() {
           <input type="number" id="diag-hours" min="1" max="168" step="1" required value="24"></div>
         <button class="btn btn-primary" id="diag-start" disabled>Запросить журналы</button>
       </form>
-      <p class="small muted">Агенты отправят отфильтрованные записи при синхронизации. Версия 0.5.7 поддерживает сжатие и до 6 МиБ после распаковки на сервер, версия 0.5.6 — до 192 КиБ. Уровень отладки не меняется. Если отладка была выключена, восстановить такие записи задним числом нельзя.</p>
+      <p class="small muted">С версии 0.5.8 клиенты сжимают запрос с журналами в gzip. Рядом с числом строк указан размер переданного тела запроса. Лимит журнала после распаковки составляет 6 МиБ на сервер. Уровень отладки не меняется. Если отладка была выключена, восстановить такие записи задним числом нельзя.</p>
       <p class="small muted">В памяти центра хранится один общий пакет для всех администраторов в течение часа. В JSON имена серверов заменены номерами. Перед передачей файла в ИИ проверьте содержимое. Автоматической отправки в ИИ нет.</p>
       <div id="diag-error" role="alert" class="alert alert-red" hidden></div>
       <p id="diag-status" role="status">Проверяем текущий запрос…</p>
@@ -1607,6 +1607,7 @@ function openDiagnostics() {
         const {version, lines, debug_enabled, truncated} = report;
         const summary = document.createElement('summary');
         summary.textContent = `${title} · v${version} · строк: ${lines.length}${truncated?' · усечено':''}`;
+        if (report.gzip_bytes) summary.textContent += ' · gzip ' + (report.gzip_bytes / 1024).toFixed(1) + ' КиБ';
         const meta = document.createElement('p');
         meta.className = 'small muted';
         const label = {ok:'Готово', partial:'Частичные данные', unavailable:'Журнал недоступен'}[report.status] || report.status;
