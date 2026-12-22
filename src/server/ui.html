@@ -1734,6 +1734,11 @@ function openDiagnostics() {
         const {version, lines, debug_enabled, truncated} = report;
         const summary = document.createElement('summary');
         summary.textContent = `${title} · v${version} · строк: ${lines.length}${truncated?' · усечено':''}`;
+        const folded = lines.reduce((n, line) => {
+          const match = line.match(/ count=(\d+) first=\S+ max_gap_secs=/);
+          return match ? n + Math.max(0, Number(match[1])-1) : n;
+        }, 0);
+        if (folded) summary.textContent += ' · свёрнуто повторов ' + folded;
         if (report.gzip_bytes) summary.textContent += ' · gzip ' + (report.gzip_bytes / 1024).toFixed(1) + ' КиБ';
         const meta = document.createElement('p');
         meta.className = 'small muted';

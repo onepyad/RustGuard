@@ -156,7 +156,11 @@ impl Window {
             );
         }
         if self.last.is_none() {
-            reasons.push("Нет данных диагностики за сутки".into());
+            reasons.push(if crate::bg::is_newer_version(&a.agent_version, "0.5.9") {
+                "Для замеров часов и задержки обновите агент до 0.5.9 или новее".into()
+            } else {
+                "Нет данных диагностики за сутки".into()
+            });
         } else {
             if stale(self.measured) {
                 reasons.push(

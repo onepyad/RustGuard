@@ -194,6 +194,90 @@ fn sanitize(ts: &str, message: &str) -> Option<String> {
     Some(line)
 }
 
+// Files are scanned newest first. Keep each summary at the time of its last
+// occurrence so trimming the oldest entries still preserves current state.
+struct Run {
+    index: usize,
+    base: usize,
+    earliest: u64,
+    count: usize,
+    max_gap: u64,
+    revision: Option<u64>,
+    key: String,
+}
+
+#[derive(Default)]
+struct Routine {
+    sync: Option<Run>,
+    heartbeat: Option<Run>,
+}
+
+impl Routine {
+    fn push(&mut self, lines: &mut Vec<String>, line: String, at: u64, message: &str) {
+        let (ts, body) = line.split_once(' ').unwrap();
+        let sync = || {
+            let mut fields = body.strip_prefix("central_sync ")?.split_ascii_whitespace();
+            let rev = fields
+                .next()?
+                .strip_prefix("lists_rev=")?
+                .parse::<u64>()
+                .ok()?;
+            let policy = fields.next()?.strip_prefix("policy_rev=")?;
+            (fields.next()? == "events=0" && fields.next().is_none()).then_some((rev, policy))
+        };
+        let (slot, key, revision) = if let Some((rev, policy)) = sync() {
+            (&mut self.sync, policy, Some(rev))
+        } else if body.starts_with("heartbeat ") && message.len() <= 2048 {
+            // Compare the full local message, but never export unfiltered text.
+            (&mut self.heartbeat, message, None)
+        } else {
+            match body.split_ascii_whitespace().next() {
+                Some("central_sync" | "central_sync_error") => self.sync = None,
+                Some("service_start" | "service_stop" | "configure_central" | "mode_change") => {
+                    *self = Self::default()
+                }
+                Some("heartbeat") => self.heartbeat = None,
+                _ => {}
+            }
+            lines.push(line);
+            return;
+        };
+        if let Some(run) = slot
+            && run.key == key
+            && at <= run.earliest
+            && revision <= run.revision
+        {
+            use std::fmt::Write;
+            run.count += 1;
+            run.max_gap = run.max_gap.max(run.earliest - at);
+            run.earliest = at;
+            run.revision = revision;
+            let summary = &mut lines[run.index];
+            summary.truncate(run.base);
+            write!(
+                summary,
+                " count={} first={ts} max_gap_secs={}",
+                run.count, run.max_gap
+            )
+            .unwrap();
+            if let Some(rev) = revision {
+                write!(summary, " first_lists_rev={rev}").unwrap();
+            }
+            return;
+        }
+        *slot = Some(Run {
+            index: lines.len(),
+            base: line.len(),
+            earliest: at,
+            count: 1,
+            max_gap: 0,
+            revision,
+            key: key.to_owned(),
+        });
+        lines.push(line);
+    }
+}
+
 /// Inclusive UTC epoch seconds. Read existing logs only; never change debug mode.
 pub fn collect(path: Option<&Path>, debug_enabled: bool, from: u64, to: u64) -> Value {
     let mut report = json!({
@@ -211,7 +295,8 @@ pub fn collect(path: Option<&Path>, debug_enabled: bool, from: u64, to: u64) -> 
     let mut truncated = false;
     // "unavailable" is the longest status. Output alphabet never needs JSON escaping.
     let mut budget = MAX_REPORT - serde_json::to_vec(&report).unwrap().len();
-    'files: for (source, optional) in [(path, false), (Path::new(&rotated), true)] {
+    let mut routine = Routine::default();
+    for (source, optional) in [(path, false), (Path::new(&rotated), true)] {
         let (data, cut) = match tail(source) {
             Ok(data) => data,
             Err(e) if optional && e.kind() == io::ErrorKind::NotFound => continue,
@@ -244,15 +329,22 @@ pub fn collect(path: Option<&Path>, debug_enabled: bool, from: u64, to: u64) -> 
             let Some(line) = sanitize(ts, message) else {
                 continue;
             };
-            let cost = line.len() + 3;
-            if cost > budget {
-                truncated = true;
-                break 'files;
-            }
-            budget -= cost;
-            lines.push(line);
+            routine.push(&mut lines, line, at, message);
         }
     }
+    let keep = lines
+        .iter()
+        .take_while(|line| {
+            let cost = line.len() + 3;
+            if cost > budget {
+                return false;
+            }
+            budget -= cost;
+            true
+        })
+        .count();
+    truncated |= keep < lines.len();
+    lines.truncate(keep);
     lines.reverse();
     report["truncated"] = truncated.into();
     report["lines"] = lines.into();
@@ -271,6 +363,101 @@ pub fn collect(path: Option<&Path>, debug_enabled: bool, from: u64, to: u64) -> 
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn routine_keeps_boundaries_and_security_events() {
+        let mut r = Routine::default();
+        let mut lines = Vec::new();
+        let mut add = |t, msg: &str| {
+            let ts = format!("1970-01-01T00:00:{t:02}Z");
+            r.push(&mut lines, sanitize(&ts, msg).unwrap(), t, msg);
+        };
+        let ok = "central_sync ok lists_rev=12 policy_rev=3 events=0";
+        add(59, ok);
+        add(58, "heartbeat packets=1 protocols_running=[secret]");
+        add(57, "failure protocol=rdp");
+        add(56, "failure protocol=rdp");
+        add(55, "heartbeat packets=1 protocols_running=[secret]");
+        add(50, "central_sync ok lists_rev=10 policy_rev=3 events=0");
+        add(48, "central_sync_error error=secret");
+        add(47, ok);
+        add(46, "central_sync ok lists_rev=12 policy_rev=2 events=0");
+        add(45, "central_sync ok lists_rev=12 policy_rev=2 events=1");
+        add(44, "central_sync ok lists_rev=12 policy_rev=2 events=1");
+        assert_eq!(lines.len(), 9);
+        assert!(
+            lines[0]
+                .ends_with("count=2 first=1970-01-01T00:00:50Z max_gap_secs=9 first_lists_rev=10")
+        );
+        assert!(lines[1].contains("count=2"));
+        assert!(!lines.join(" ").contains("secret"));
+        assert_eq!(lines.iter().filter(|l| l.contains("failure")).count(), 2);
+    }
+
+    #[test]
+    fn five_hundred_repeats_across_rotation() {
+        let dir = std::env::temp_dir().join(format!("rg-repeat-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("guard.log");
+        let batch =
+            "1970-01-01T00:00:01Z central_sync ok lists_rev=9 policy_rev=2 events=0\n".repeat(250);
+        fs::write(&path, &batch).unwrap();
+        fs::write(dir.join("guard.log.1"), &batch).unwrap();
+        let report = collect(Some(&path), false, 0, 10);
+        assert_eq!(report["status"], "ok");
+        assert_eq!(report["lines"].as_array().unwrap().len(), 1);
+        assert!(report["lines"][0].as_str().unwrap().contains("count=500 "));
+        fs::remove_file(path).unwrap();
+        fs::remove_file(dir.join("guard.log.1")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    #[ignore = "Requires a local sanitized export via RUSTGUARD_TEST_EXPORT"]
+    fn measure_routine_export() {
+        let file: Value = serde_json::from_slice(
+            &fs::read(std::env::var_os("RUSTGUARD_TEST_EXPORT").unwrap()).unwrap(),
+        )
+        .unwrap();
+        let mut totals = [0usize; 4];
+        for a in file["agents"].as_array().unwrap() {
+            let Some(input) = a["report"]["lines"].as_array() else {
+                continue;
+            };
+            let mut r = Routine::default();
+            let mut lines = Vec::new();
+            for l in input.iter().rev() {
+                let (ts, msg) = l.as_str().unwrap().split_once(' ').unwrap();
+                let at = OffsetDateTime::parse(ts, &Rfc3339)
+                    .unwrap()
+                    .unix_timestamp() as u64;
+                r.push(&mut lines, sanitize(ts, msg).unwrap(), at, msg);
+            }
+            lines.reverse();
+            let represented: usize = lines
+                .iter()
+                .map(|l| {
+                    l.split_once(" count=").map_or(1, |(_, n)| {
+                        n.split_whitespace()
+                            .next()
+                            .unwrap()
+                            .parse::<usize>()
+                            .unwrap()
+                    })
+                })
+                .sum();
+            assert_eq!(represented, input.len());
+            totals[0] += input.len();
+            totals[1] += lines.len();
+            for (i, rows) in [json!(input), json!(lines)].into_iter().enumerate() {
+                let mut payload = json!({"diagnostic_report":{"report":{"lines":rows}}});
+                totals[2 + i] += guard_core::diagnostic_wire::gzip_sync(&mut payload)
+                    .unwrap()
+                    .len();
+            }
+        }
+        println!("rows and gzip before/after {totals:?}");
+    }
 
     #[test]
     fn only_structured_data_crosses_the_boundary() {
