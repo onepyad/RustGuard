@@ -442,6 +442,17 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
         ("POST", ["agents", id_str, "reissue"]) => admin_rotate_token(state, req, id_str, true),
         ("DELETE", ["agents", id_str]) => admin_delete_agent(state, id_str),
 
+        ("GET", ["lists", "page"]) => admin_list_page(state, req),
+        ("GET", ["lists", "sources"]) => {
+            let Some(ip) = req.query_param("ip") else {
+                return HttpResponse::error(400, "missing ip");
+            };
+            let rows = state.db.lock().unwrap_or_else(|e| e.into_inner()).list_sources(ip, now_secs());
+            match rows {
+                Ok(items) => HttpResponse::json(200, &json!({"items":items})),
+                Err(_) => HttpResponse::error(500, "list sources unavailable"),
+            }
+        }
         ("GET", ["lists"]) => admin_list_lists(state),
         ("POST", ["lists"]) => admin_add_list(state, req),
         ("DELETE", ["lists", id_str]) => admin_delete_list(state, id_str),
@@ -869,6 +880,28 @@ fn admin_delete_agent(state: &AppState, id_str: &str) -> HttpResponse {
         Ok(false) => HttpResponse::error(404, "agent not found"),
         Err(e) => HttpResponse::error(500, e.to_string()),
     }
+}
+
+fn admin_list_page(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    let allow = match req.query_param("kind") {
+        Some("allow") => true,
+        Some("deny") => false,
+        _ => return HttpResponse::error(400, "invalid list kind"),
+    };
+    let number = |name| req.query_param(name).and_then(|v| v.parse::<u64>().ok());
+    let q = req.query_param("q").unwrap_or("").trim();
+    if q.chars().count() > 128 {
+        return HttpResponse::error(400, "search too long");
+    }
+    let result = state.db.lock().unwrap_or_else(|e| e.into_inner())
+        .list_page(now_secs(), allow, q, number("page").unwrap_or(1), number("size").unwrap_or(50));
+    let Ok(page) = result else {
+        return HttpResponse::error(500, "list page unavailable");
+    };
+    let countries: std::collections::BTreeMap<_, _> = page.items.iter()
+        .filter_map(|i| state.countries.lookup(&i.address).map(|cc| (&i.address, cc)))
+        .collect();
+    HttpResponse::json(200, &json!({"list":page,"countries":countries}))
 }
 
 fn admin_list_lists(state: &AppState) -> HttpResponse {

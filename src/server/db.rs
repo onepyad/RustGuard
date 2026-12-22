@@ -124,6 +124,30 @@ pub struct AgentAuthRow {
     pub profile_id: Option<i64>,
 }
 
+#[derive(Serialize)]
+pub struct ListPage {
+    pub revision: u64,
+    pub allow_count: u64,
+    pub deny_count: u64,
+    pub total: u64,
+    pub page: u64,
+    pub size: u64,
+    pub items: Vec<GlobalListItem>,
+}
+
+fn map_list_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<GlobalListItem> {
+    Ok(GlobalListItem {
+        id: r.get(0)?,
+        allow: r.get::<_, i64>(1)? != 0,
+        address: r.get(2)?,
+        scope: r.get(3)?,
+        expires: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+        source: r.get(5)?,
+        comment: r.get(6)?,
+        created_at: r.get::<_, i64>(7)? as u64,
+    })
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct GlobalListItem {
     pub id: i64,
@@ -570,6 +594,8 @@ impl ServerDb {
                 created_at INTEGER NOT NULL,
                 UNIQUE(allow, address, scope)
             ) STRICT;
+            CREATE INDEX IF NOT EXISTS idx_global_lists_page
+                ON global_lists(allow, created_at DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_global_lists_scope ON global_lists(scope);
             CREATE INDEX IF NOT EXISTS idx_global_lists_expires
                 ON global_lists(expires) WHERE expires IS NOT NULL;
@@ -1235,6 +1261,46 @@ impl ServerDb {
 
     // --- Centralized Lists ---
 
+    pub fn list_sources(&self, ip: &str, now: u64) -> Result<Vec<GlobalListItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, allow, address, scope, expires, source, comment, created_at
+             FROM global_lists WHERE allow=0 AND address=?1 AND (expires IS NULL OR expires>?2)
+             ORDER BY created_at DESC, id DESC",
+        )?;
+        Ok(stmt.query_map(params![ip, now], map_list_row)?.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn list_page(&self, now: u64, allow: bool, q: &str, page: u64, size: u64) -> Result<ListPage> {
+        let revision = self.purge_expired_lists(now)?;
+        let count = |kind: bool| self.conn.query_row(
+            "SELECT count(*) FROM global_lists WHERE allow=?1", [kind], |r| r.get::<_, u64>(0),
+        );
+        let allow_count = count(true)?;
+        let deny_count = count(false)?;
+        let size = size.clamp(1, 200);
+        let mut filter = " FROM global_lists WHERE allow=?1".to_owned();
+        let mut args = vec![rusqlite::types::Value::Integer(allow as i64)];
+        let total = if q.is_empty() {
+            if allow { allow_count } else { deny_count }
+        } else {
+            filter.push_str(" AND (instr(lower(address),lower(?2)) OR instr(lower(scope),lower(?2))
+                OR instr(lower(source),lower(?2)) OR instr(lower(comment),lower(?2)))");
+            args.push(q.to_owned().into());
+            self.conn.query_row(&format!("SELECT count(*){filter}"),
+                rusqlite::params_from_iter(&args), |r| r.get::<_, u64>(0))?
+        };
+        let page = page.clamp(1, total.div_ceil(size).max(1));
+        args.push((size as i64).into());
+        args.push((((page - 1) * size) as i64).into());
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, allow, address, scope, expires, source, comment, created_at{filter}
+             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+        ))?;
+        let items = stmt.query_map(rusqlite::params_from_iter(&args), map_list_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ListPage { revision, allow_count, deny_count, total, page, size, items })
+    }
+
     pub fn list_global_lists(&self, now: u64) -> Result<(u64, Vec<GlobalListItem>)> {
         let rev = self.purge_expired_lists(now)?;
         let mut stmt = self.conn.prepare(
@@ -1242,18 +1308,7 @@ impl ServerDb {
              FROM global_lists
              ORDER BY allow ASC, created_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(GlobalListItem {
-                id: r.get(0)?,
-                allow: r.get::<_, i64>(1)? != 0,
-                address: r.get(2)?,
-                scope: r.get(3)?,
-                expires: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                source: r.get(5)?,
-                comment: r.get(6)?,
-                created_at: r.get::<_, i64>(7)? as u64,
-            })
-        })?;
+        let rows = stmt.query_map([], map_list_row)?;
         let mut items = Vec::new();
         for item in rows {
             items.push(item?);
@@ -1315,18 +1370,7 @@ impl ServerDb {
              FROM global_lists
              WHERE allow = ?1 AND address = ?2 AND scope = ?3",
             params![if allow { 1i64 } else { 0i64 }, &canonical, &clean_scope],
-            |r| {
-                Ok(GlobalListItem {
-                    id: r.get(0)?,
-                    allow: r.get::<_, i64>(1)? != 0,
-                    address: r.get(2)?,
-                    scope: r.get(3)?,
-                    expires: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
-                    source: r.get(5)?,
-                    comment: r.get(6)?,
-                    created_at: r.get::<_, i64>(7)? as u64,
-                })
-            },
+            map_list_row,
         )?;
         Ok((item, rev))
     }
@@ -2804,6 +2848,28 @@ mod tests {
         let lists = load_effective_lists_in_tx(&db.conn, "default", "@agent:1")?;
         assert!(lists.deny.is_empty());
         assert_eq!(lists.allow, ["192.168.90.0/24"]);
+        Ok(())
+    }
+
+    #[test]
+    fn pages_large_lists_and_clamps_after_deletion() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        db.conn.execute_batch("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<10001)
+            INSERT INTO global_lists(allow,address,scope,created_at)
+            SELECT 0,'10.0.'||(i/256)||'.'||(i%256),'global',1 FROM n;
+            INSERT INTO global_lists(allow,address,scope,created_at) VALUES(0,'10.0.0.1','office',2);")?;
+        let first = db.list_page(10, false, "", 1, 50)?;
+        assert_eq!(first.total, 10002);
+        assert_eq!(first.items.len(), 50);
+        assert_eq!(first.items[0].id, 10002);
+        assert_eq!(db.list_page(10, false, "", 2, 50)?.items[0].id, 9952);
+        assert_eq!(db.list_sources("10.0.0.1", 10)?.len(), 2);
+        let last = db.list_page(10, false, "", u64::MAX, 50)?;
+        assert_eq!(last.items.len(), 2);
+        for item in last.items { db.delete_global_list(item.id)?; }
+        assert_eq!(db.list_page(10, false, "", 201, 50)?.page, 200);
+        assert_eq!(db.list_page(10, false, "OFFICE", 1, 50)?.total, 1);
+        assert_eq!(db.list_page(10, false, "%", 1, 50)?.total, 0);
         Ok(())
     }
 

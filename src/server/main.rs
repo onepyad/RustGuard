@@ -337,6 +337,17 @@ mod tests {
         );
         assert_eq!(add_deny.status, 201);
 
+        let url = "/api/v1/admin/lists/page?kind=deny&q=manUAL&size=500&page=9";
+        assert_eq!(send_http(addr, "GET", url, &[], None).status, 401);
+        let page = send_http(addr, "GET", url, &auth_hdr, None).json();
+        assert_eq!(page["list"]["page"], 1);
+        assert_eq!(page["list"]["size"], 200);
+        assert_eq!(page["list"]["allow_count"], 1);
+        assert_eq!(page["list"]["deny_count"], 1);
+        assert_eq!(page["list"]["items"][0]["address"], "198.51.100.7");
+        let sources = send_http(addr, "GET", "/api/v1/admin/lists/sources?ip=198.51.100.7", &auth_hdr, None);
+        assert_eq!(sources.json()["items"][0]["comment"], "Manual");
+
         // 6. Create Agent A and Agent B
         let create_a = send_http(
             addr,

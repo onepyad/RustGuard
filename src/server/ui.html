@@ -602,7 +602,7 @@ const state = {
   analytics: null,
   agents: [],
   lists: { revision: 1, items: [] },
-  listTab: 'deny',
+  listTab: 'deny', listPage: 1, listSize: 50, listQuery: '',
   profiles: [],
   selectedProfileId: null,
   events: [],
@@ -780,6 +780,7 @@ const VIEW_TITLES = {
 
 document.querySelectorAll('.nav-btn').forEach(btn => {
   btn.addEventListener('click', () => {
+    ++listRequest;
     state.view = btn.dataset.view;
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
     document.getElementById('view-title').textContent = VIEW_TITLES[state.view] || '';
@@ -800,7 +801,7 @@ function startTimer() {
     if (!document.getElementById('modal-root').classList.contains('hidden')) return;
     if (state.view === 'agents' && document.activeElement?.closest('.fleet-links')) return;
     if (state.view === 'profiles' || state.view === 'settings'
-      || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing]'))
+      || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing], #list-filter:focus-within, #list-filter[data-editing]'))
       || (state.view === 'feeds' && document.querySelector('#add-feed-form[data-editing]'))) return;
     loadCurrentView(true);
   }, 15000);
@@ -885,9 +886,23 @@ async function loadCurrentView(silent = false) {
       state.profiles = pr.profiles || [];
       renderAgents();
     } else if (state.view === 'lists') {
-      const [lists, ag] = await Promise.all([api('/api/v1/admin/lists'),api('/api/v1/admin/agents')]);
-      if (state.view !== 'lists') return;
-      state.lists = lists;
+      const request = ++listRequest;
+      const params = new URLSearchParams({kind:state.listTab, page:state.listPage, size:state.listSize, q:state.listQuery});
+      const [data, ag] = await Promise.all([
+        api('/api/v1/admin/lists/page?' + params),
+        api('/api/v1/admin/agents')
+      ]);
+      if (state.view !== 'lists' || request !== listRequest) return;
+      if (silent && document.querySelector('#list-filter[data-editing], #list-filter:focus-within')) return;
+      const next = {...data.list, countries:data.countries};
+      if (silent && document.getElementById('list-filter')
+          && JSON.stringify(next) === JSON.stringify(state.lists)
+          && (ag.agents || []).map(agentName).join('\n') === state.agents.map(agentName).join('\n')) {
+        state.agents = ag.agents || [];
+        return;
+      }
+      state.lists = next;
+      state.listPage = data.list.page;
       state.agents = ag.agents || [];
       renderLists();
     } else if (state.view === 'profiles') {
@@ -1920,6 +1935,7 @@ async function deleteAgent(id, name) {
 
 // --- 3. Centralized Lists ---
 
+let listRequest = 0;
 function countryOf(ip, data = state.lists?.countries) {
   const code=data?.[ip];
   if (!code) return '—';
@@ -1942,7 +1958,17 @@ async function ipInfo(id) {
   const row=state.lists.items.find(item=>item.id===id);
   if (!row) return;
   const ip=row.address;
-  const sources = state.lists.items.filter(item=>item.address===ip && !item.allow);
+  const country = countryOf(ip);
+  openModal('<div class="modal"><div id="ip-loading" class="modal-body">Загрузка…</div></div>');
+  const loading = document.getElementById('ip-loading');
+  let sources;
+  try {
+    sources = (await api('/api/v1/admin/lists/sources?ip='+encodeURIComponent(ip))).items;
+  } catch (e) {
+    if (loading.isConnected) { closeModal(); toast(e.message); }
+    return;
+  }
+  if (!loading.isConnected) return;
   const blocks=sources.map(item=>{
     const a=sender(item);
     const attrs = [
@@ -1954,9 +1980,9 @@ async function ipInfo(id) {
     ];
     return `<dl class="facts">${attrs.map(([l,v])=>`<dt>${l}</dt><dd>${esc(v || '—')}</dd>`).join('')}</dl>`;
   }).join('');
-  openModal(`<div class="modal"><div class="modal-head"><h3>${esc(ip)} · ${esc(countryOf(ip))}</h3>
+  openModal(`<div class="modal"><div class="modal-head"><h3>${esc(ip)} · ${esc(country)}</h3>
       <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
-      <div class="modal-body">${blocks}
+      <div class="modal-body">${blocks || 'Активных блокировок больше нет.'}
         <h4>Последние события по IP</h4>
         <div class="table-wrap" id="ip-events">Загрузка…</div>
       </div></div>`);
@@ -1971,11 +1997,19 @@ async function ipInfo(id) {
 
 function renderLists() {
   const isAllow = state.listTab === 'allow';
-  const filtered = (state.lists.items || []).filter(i => i.allow === isAllow);
-  const denyCount = (state.lists.items || []).filter(i => !i.allow).length;
-  const allowCount = (state.lists.items || []).filter(i => i.allow).length;
-
-  const rows = filtered.map(item => `
+  const {items, deny_count:denyCount, allow_count:allowCount, total, page, size} = state.lists;
+  const pages = Math.max(1, Math.ceil(total / size));
+  const first = total ? (page-1)*size+1 : 0;
+  const pager = `<div class="panel-head" style="flex-wrap:wrap;gap:8px">
+    <span class="small muted">${first}–${Math.min(page*size,total)} из ${total}</span>
+    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+      <button class="btn btn-sm" onclick="listGo(1)" ${page===1?'disabled':''}>В начало</button>
+      <button class="btn btn-sm" onclick="listGo(${page-1})" ${page===1?'disabled':''}>Назад</button>
+      <span class="small">Страница ${page} из ${pages}</span>
+      <button class="btn btn-sm" onclick="listGo(${page+1})" ${page===pages?'disabled':''}>Далее</button>
+      <button class="btn btn-sm" onclick="listGo(${pages})" ${page===pages?'disabled':''}>В конец</button>
+    </div></div>`;
+  const rows = items.map(item => `
     <tr>
       <td class="mono" style="font-weight:600">${item.allow ? esc(item.address) : `<button class="link-ip" onclick="ipInfo(${item.id})">${esc(item.address)}</button>`}</td>
       <td>${esc(countryOf(item.address))}</td>
@@ -1988,8 +2022,9 @@ function renderLists() {
         ? '<span class="small muted">Снять на клиенте</span>'
         : '<button class="btn btn-sm btn-danger" onclick="deleteListItem(' + item.id + ')">Удалить</button>'}</td>
     </tr>
-  `).join('') || '<tr><td colspan="8" class="muted">Список пуст</td></tr>';
+  `).join('') || `<tr><td colspan="8" class="muted">${state.listQuery ? 'Ничего не найдено' : 'Список пуст'}</td></tr>`;
 
+  const draft = document.querySelector('#add-list-form[data-editing][data-kind="'+state.listTab+'"]');
   document.getElementById('main-content').innerHTML = `
     <div class="tabs">
       <button class="tab-btn ${!isAllow ? 'active' : ''}" onclick="setListTab('deny')">Чёрный список (Deny) — ${denyCount}</button>
@@ -2002,7 +2037,7 @@ function renderLists() {
         <span class="small muted">Ревизия списков: #${esc(state.lists.revision)}</span>
       </div>
       <div class="panel-body">
-        <form id="add-list-form" class="inline-form">
+        <form id="add-list-form" data-kind="${state.listTab}" class="inline-form">
           <div class="field" style="flex:1.4 1 200px">
             <label>${isAllow ? 'IP или CIDR (например 192.168.10.0/24)' : 'IP-адрес (IPv4 или IPv6)'}</label>
             <input name="address" type="text" placeholder="${isAllow ? '10.0.0.0/8' : '203.0.113.50'}" required>
@@ -2028,6 +2063,20 @@ function renderLists() {
     </div>
 
     <div class="panel">
+      <form class="inline-form panel-body" id="list-filter">
+        <div class="field" style="flex:1 1 240px">
+          <label for="list-q">Поиск по всему списку</label>
+          <input type="search" maxlength="128" id="list-q" placeholder="IP, CIDR, область, источник или комментарий">
+        </div>
+        <button type="submit" class="btn btn-primary">Найти</button>
+        <button type="button" class="btn" onclick="state.listQuery='';listGo(1)">Сбросить</button>
+        <div class="field"><label for="list-size">Строк на странице</label>
+          <select id="list-size" onchange="state.listSize=Number(this.value);this.form.requestSubmit()">
+            ${[25,50,100,200].map(n=>`<option ${size===n?'selected':''}>${n}</option>`).join('')}
+          </select>
+        </div>
+      </form>
+      ${pager}
       <div class="table-wrap">
         <table>
           <thead>
@@ -2036,10 +2085,21 @@ function renderLists() {
           <tbody>${rows}</tbody>
         </table>
       </div>
+      ${pages>1 ? pager : ''}
     </div>
   `;
 
+  const filter = document.getElementById('list-filter');
+  const query = document.getElementById('list-q');
+  query.value = state.listQuery;
+  filter.oninput = () => { filter.dataset.editing = 'true'; };
+  filter.onsubmit = e => {
+    e.preventDefault();
+    state.listQuery = query.value.trim();
+    listGo(1);
+  };
   const listForm = document.getElementById('add-list-form');
+  if (draft) { listForm.replaceWith(draft); return; }
   bindTimeFields(listForm);
   listForm.addEventListener('input', () => { listForm.dataset.editing = 'true'; });
   listForm.addEventListener('submit', async (e) => {
@@ -2057,16 +2117,30 @@ function renderLists() {
         })
       });
       toast('Запись добавлена');
-      loadCurrentView();
+      delete listForm.dataset.editing;
+      if (state.view==='lists' && listForm.isConnected) {
+        state.listQuery = '';
+        listGo(1);
+      }
     } catch (err) {
       toast('Ошибка: ' + err.message);
     }
   });
 }
 
+async function listGo(page) {
+  state.listPage = page;
+  await loadCurrentView();
+  const filter = document.getElementById('list-filter');
+  if (state.view==='lists' && filter && filter.getBoundingClientRect().top < 0) {
+    filter.scrollIntoView({block:'start'});
+  }
+}
+
 function setListTab(tab) {
   state.listTab = tab;
-  renderLists();
+  state.listQuery = '';
+  listGo(1);
 }
 
 async function deleteListItem(id) {
