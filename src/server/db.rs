@@ -383,6 +383,8 @@ pub struct BanPage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncRequest {
+    #[serde(default)]
+    pub health: serde_json::Value,
     pub updater: Option<guard_core::UpdateReport>,
     #[serde(default)]
     pub agent_name: String,
@@ -450,7 +452,7 @@ pub struct AgentSyncResponse {
 }
 
 pub struct ServerDb {
-    conn: Connection,
+    pub(super) conn: Connection,
 }
 
 impl ServerDb {
@@ -620,6 +622,7 @@ impl ServerDb {
         if !conn.prepare("SELECT * FROM agents")?.column_names().contains(&"firewall_enabled") {
             conn.execute("ALTER TABLE agents ADD COLUMN firewall_enabled INTEGER", [])?;
         }
+        crate::health::migrate(&conn)?;
         let db = Self { conn };
         // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
         let tx = db.conn.unchecked_transaction()?;
@@ -2970,6 +2973,7 @@ mod tests {
         let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
 
         let mut request = AgentSyncRequest {
+            health: serde_json::Value::Null,
             updater: None,
             agent_name: agent_a.name,
             hostname: "SRV-A".into(),
@@ -3049,6 +3053,7 @@ mod tests {
         let resp_b = db.process_agent_sync(
             &auth_b,
             &AgentSyncRequest {
+                health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "SRV-B".into(),
                 hostname: "SRV-B".into(),
@@ -3143,6 +3148,7 @@ mod tests {
         let sync_dmz = db.process_agent_sync(
             &auth_dmz,
             &AgentSyncRequest {
+                health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "DMZ-1".into(),
                 hostname: String::new(),
@@ -3171,6 +3177,7 @@ mod tests {
         let sync_corp = db.process_agent_sync(
             &auth_corp,
             &AgentSyncRequest {
+                health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "CORP-1".into(),
                 hostname: String::new(),

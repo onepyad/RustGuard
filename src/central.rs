@@ -157,12 +157,12 @@ impl Drop for WinHttpHandle {
     }
 }
 
-pub fn post_sync(cfg: &CentralConfig, payload: &Value) -> Result<Value> {
+pub fn post_sync(cfg: &CentralConfig, payload: &Value) -> Result<(Value, crate::sync_health::Sample)> {
     let body = serde_json::to_vec(payload).context("serialize central sync payload")?;
     send_sync(cfg, body, false)
 }
 
-pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<Value> {
+pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<(Value, crate::sync_health::Sample)> {
     ensure!(cfg.enabled, "central synchronization is disabled");
     cfg.validate().map_err(anyhow::Error::msg)?;
     let parsed = parse_sync_url(&cfg.url)?;
@@ -246,6 +246,9 @@ pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<Value
     };
     let headers_len = (headers.len().saturating_sub(1)) as u32;
 
+    // Measure only the actual HTTP exchange, excluding diagnostics compression and service polling.
+    let start_ms = crate::sync_health::wall_ms();
+    let start = std::time::Instant::now();
     // SAFETY: request is valid; headers and body buffers remain alive through the synchronous call.
     if unsafe {
         WinHttpSendRequest(
@@ -321,6 +324,8 @@ pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<Value
         );
     }
 
+    let elapsed = start.elapsed();
+    let end_ms = crate::sync_health::wall_ms();
     if !(200..300).contains(&status_code) {
         let snippet = String::from_utf8_lossy(&resp_bytes[..resp_bytes.len().min(256)]);
         let snippet = snippet.trim();
@@ -330,7 +335,9 @@ pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<Value
         bail!("central server returned HTTP {status_code}: {snippet}");
     }
 
-    serde_json::from_slice(&resp_bytes).context("parse central server JSON response")
+    let resp = serde_json::from_slice(&resp_bytes).context("parse central server JSON response")?;
+    let sample = crate::sync_health::Sample::measure(start_ms, end_ms, elapsed, &resp);
+    Ok((resp, sample))
 }
 
 pub fn hostname() -> String {
@@ -572,7 +579,7 @@ mod tests {
             ..CentralConfig::default()
         };
         let body = guard_core::diagnostic_wire::gzip_sync(&mut json!({"diagnostic_report":{"id":"sample"}}))?;
-        assert_eq!(send_sync(&cfg,body,true)?["ok"],true);
+        assert_eq!(send_sync(&cfg,body,true)?.0["ok"],true);
         server.join().unwrap();
         Ok(())
     }
@@ -638,7 +645,7 @@ mod tests {
             "agent_name": "win-agent-01",
             "desired_count": 2,
         });
-        let resp = post_sync(&cfg, &payload)?;
+        let (resp, _) = post_sync(&cfg, &payload)?;
         server.join().unwrap();
 
         assert_eq!(resp["ok"], true);

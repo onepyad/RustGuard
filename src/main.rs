@@ -3,6 +3,7 @@ use guard_core::{Decision, Engine, Network, Policy, Protocol, Rule};
 use std::path::Path;
 mod actions;
 mod central;
+mod sync_health;
 mod cli;
 mod collectors;
 mod config;

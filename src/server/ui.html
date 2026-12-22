@@ -109,6 +109,19 @@ a { color: var(--accent); text-decoration: none; }
 .kpi-label { font-size: 12px; color: var(--muted); margin-bottom: 6px; }
 .kpi-val { font-size: 26px; font-weight: 700; letter-spacing: -0.02em; }
 .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.health { font-variant-numeric: tabular-nums; }
+.health td { min-width:115px; padding-block:15px; }
+.health td:nth-child(2) { min-width:185px; max-width:295px; }
+.health .small { margin-top:4px; }
+.health td, .health .kpi-sub { overflow-wrap:anywhere; }
+.health .panel-body { border-top:1px solid var(--border); line-height:1.55; }
+@media (max-width: 760px) {
+  .health thead { display:none; }
+  .health tr { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); padding:8px; border-bottom:1px solid var(--border); }
+  .health td, .health td:nth-child(2) { display:block; min-width:0; max-width:none; border:none; padding:8px; }
+  .health td:nth-child(2) { grid-column:1/-1; grid-row:1; }
+  .health td::before { content:attr(data-label); display:block; color:var(--muted); font-size:11px; margin-bottom:4px; }
+}
 .grid-2 { display: grid; grid-template-columns: 1fr 1.35fr; gap: 16px; }
 @media (max-width: 1024px) {
   .grid-2 { grid-template-columns: 1fr; }
@@ -527,6 +540,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
     <nav class="nav">
       <button class="nav-btn active" data-view="dashboard">Обзор</button>
       <button class="nav-btn" data-view="agents">Серверы Windows</button>
+      <button class="nav-btn" data-view="health">Здоровье агентов</button>
       <button class="nav-btn" data-view="lists">Централизованные списки</button>
       <button class="nav-btn" data-view="profiles">Профили настроек</button>
       <button class="nav-btn" data-view="events">Журнал атак</button>
@@ -756,6 +770,7 @@ document.getElementById('logout-btn').addEventListener('click', async () => {
 const VIEW_TITLES = {
   dashboard: 'Обзор',
   agents: 'Серверы Windows',
+  health: 'Здоровье агентов',
   lists: 'Централизованные списки',
   profiles: 'Профили настроек',
   events: 'Журнал атак',
@@ -858,6 +873,8 @@ async function loadCurrentView(silent = false) {
       state.analytics = analytics;
       updateServerChrome(overview);
       renderDashboard();
+    } else if (state.view === 'health') {
+      await loadHealth(silent);
     } else if (state.view === 'agents') {
       const [ag, pr] = await Promise.all([
         api('/api/v1/admin/agents'),
@@ -912,6 +929,101 @@ async function loadCurrentView(silent = false) {
   } catch (err) {
     if (!silent) toast('Ошибка: ' + err.message);
   }
+}
+
+// --- Agent health ---
+let healthRequest = 0;
+async function loadHealth(silent) {
+  const request = ++healthRequest;
+  const content = document.getElementById('main-content');
+  if (!silent) content.innerHTML = '<div class="muted">Получаем данные агентов…</div>';
+  try {
+    const data = await api('/api/v1/admin/health', {cache:'no-store'});
+    if (state.view !== 'health' || request !== healthRequest) return;
+    content.innerHTML = healthHtml(data);
+  } catch (e) {
+    if (state.view !== 'health' || request !== healthRequest) return;
+    content.innerHTML = '<div class="alert alert-red" role="alert">Не удалось обновить состояние агентов. ' + esc(e.message) + '</div>';
+  }
+}
+
+function healthDuration(ms, signed = false) {
+  if (!Number.isFinite(ms)) return '—';
+  const sign = signed && ms ? (ms > 0 ? '+' : '−') : '';
+  const n = Math.abs(ms);
+  if (n < 1000) return sign + n + ' мс';
+  if (n < 60000) return sign + (n/1000).toLocaleString('ru-RU') + ' с';
+  const s = Math.floor(n / 1000);
+  if (s >= 86400) return sign + Math.floor(s/86400) + ' дн ' + Math.floor(s/3600)%24 + ' ч';
+  if (s >= 3600) return sign + Math.floor(s/3600) + ' ч ' + Math.floor(s/60)%60 + ' мин';
+  return sign + Math.floor(s/60) + ' мин ' + s%60 + ' с';
+}
+
+function healthHtml({agents = [], now}) {
+  const levels = {
+    offline: [0,'red','Нет связи'], critical: [1,'red','Критично'],
+    warning: [2,'amber','Внимание'], unknown: [3,'gray','Нет оценки'], ok: [4,'green','Норма']
+  };
+  const level = a => Object.hasOwn(levels,a.status) ? levels[a.status] : levels.unknown;
+  const name = a => a.name || a.hostname || ('№' + a.id);
+  const rows = [...agents].sort((a,b) => level(a)[0]-level(b)[0]
+    || Math.abs(b.clock_offset_ms ?? 0)-Math.abs(a.clock_offset_ms ?? 0)
+    || name(a).localeCompare(name(b),'ru',{numeric:true}));
+  const age = at => {
+    if (!at || !now) return '—';
+    const seconds = Math.max(0,now-at);
+    return seconds ? healthDuration(seconds*1000)+' назад' : 'только что';
+  };
+  const seconds = n => Number.isFinite(n) ? (n === 0 ? '0 с' : healthDuration(n*1000)) : '—';
+  const count = key => rows.filter(a=>a.status===key).length;
+  const critical = count('critical'), warning = count('warning');
+  const card = (label,val,sub,color='var(--text)') =>
+    `<div class="kpi"><div class="kpi-label">${label}</div><div class="kpi-val" style="color:${color}">${val}</div><div class="kpi-sub">${sub}</div></div>`;
+  const peak = (label,key,threshold,criticalThreshold) => {
+    const top = rows.filter(a=>a.online && Number.isFinite(a[key]) &&
+      (key !== 'clock_offset_ms' || (a.clock_measured_at && now-a.clock_measured_at <= Math.max(120,3*(a.sync_secs ?? 0)))))
+      .sort((a,b)=>Math.abs(b[key])-Math.abs(a[key]))[0];
+    if (!top) return card(label,'—','Нет измерений');
+    const value = top[key], n = Math.abs(value);
+    return card(label,healthDuration(value,key==='clock_offset_ms'),esc(name(top)),
+      n>=criticalThreshold?'var(--red)':n>=threshold?'var(--amber)':'var(--text)');
+  };
+  const columns = ['Сервер','Состояние','Последняя связь','Сдвиг часов','Время обмена','P95 за 24 ч','Ошибки с запуска'];
+  const body = rows.map(a => {
+    const [,color,label] = level(a);
+    const reasons = (a.reasons || []).map(esc).join('<br>');
+    const measured = a.measured_at ? fmtTime(a.measured_at) : 'Нет измерений';
+    const hint = text => `<div class="small muted">${text}</div>`;
+    const cells = [
+      `<b>${esc(name(a))}</b>` + hint([a.group_name,a.agent_version && 'v'+a.agent_version].filter(Boolean).map(esc).join(' · ')),
+      `<span class="badge badge-${color}">${label}</span>` + (reasons ? hint(reasons) : ''),
+      `<span title="${esc(fmtTime(a.last_seen_at))}">${a.last_seen_at?age(a.last_seen_at):'Ещё не подключался'}</span>`
+        + hint('Интервал ' + seconds(a.sync_secs)) + hint('Макс. пауза за 24 ч ' + seconds(a.max_gap_secs)),
+      `<b title="${esc(fmtTime(a.clock_measured_at))}">${healthDuration(a.clock_offset_ms,true)}</b>`
+        + hint(a.clock_measured_at ? age(a.clock_measured_at) : 'Нет замера'),
+      `<span title="${esc(measured)}">${healthDuration(a.rtt_ms)}</span>` + hint('Сеть ' + healthDuration(a.network_ms))
+        + hint(age(a.measured_at)),
+      healthDuration(a.p95_rtt_ms) + hint('Замеров ' + esc(a.samples_24h ?? 0)),
+      esc(a.failures ?? '—') + hint('Успешно ' + esc(a.successes ?? '—')) + hint('Подряд ошибок ' + esc(a.consecutive_failures ?? '—'))
+    ];
+    return '<tr>'+cells.map((cell,i)=>`<td data-label="${columns[i]}">${cell}</td>`).join('')+'</tr>';
+  }).join('');
+  return `<section class="health">
+    <div class="kpi-grid">
+      ${card('На связи',rows.filter(a=>a.online).length+' / '+rows.length,'Без оценки '+count('unknown')+' · Нет связи '+count('offline'))}
+      ${card('Требуют внимания',critical+warning+count('offline'),'Критично '+critical+' · Предупреждений '+warning+' · Нет связи '+count('offline'),critical||count('offline')?'var(--red)':warning?'var(--amber)':'var(--green)')}
+      ${peak('Наибольший сдвиг онлайн','clock_offset_ms',30000,300000)}
+      ${peak('Максимальный P95 онлайн за 24 ч','p95_rtt_ms',2000,10000)}
+    </div>
+    <div class="panel">
+      <div class="panel-head"><h3>Состояние по степени риска</h3><span class="small muted">Обновлено ${esc(fmtTime(now))}</span></div>
+      ${body ? `<div class="table-wrap"><table><thead><tr>${columns.map(c=>'<th scope="col">'+c+'</th>').join('')}</tr></thead><tbody>${body}</tbody></table></div>` : '<div class="panel-body muted">Добавьте первый сервер в разделе «Серверы Windows».</div>'}
+      <div class="panel-body small muted">
+        <b>Часы.</b> Знак «+» означает, что клиент спешит относительно центра, «−» — отстаёт. Предупреждение от 30 с, критический сдвиг от 5 мин. Проверьте синхронизацию времени на обеих машинах.<br>
+        <b>Обмен.</b> Агент передаёт длительность предыдущего запроса при следующей синхронизации. Под значением указано, когда центр получил замер. Оценка сети исключает время обработки центром. P95 — время, в которое укладывается 95% измерений за сутки. Предупреждение от 2 с, критическая задержка от 10 с.<br>
+        <b>Данные.</b> Пауза между обращениями включает плановый интервал. Счётчики клиента обнуляются при перезапуске службы. Прочерк означает отсутствие данных.
+      </div>
+    </div></section>`;
 }
 
 // --- Quick global ban action ---

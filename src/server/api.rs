@@ -175,7 +175,25 @@ pub fn handle_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
 
 // --- Agent Sync ---
 
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Serialize)]
+struct TimedSync {
+    #[serde(flatten)]
+    response: crate::db::AgentSyncResponse,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    diagnostic_job: Option<serde_json::Value>,
+    received_ms: u64,
+    sent_ms: u64,
+}
+
 fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
+    let received_ms = unix_millis();
     let Some(token) = extract_bearer_token(req) else {
         return HttpResponse::error(401, "missing or invalid Authorization Bearer token");
     };
@@ -210,6 +228,12 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
         };
         let was_tripped = db.get_circuit_breaker().map(|c| c.tripped).unwrap_or(false);
         let res = db.process_agent_sync(&agent, &payload, now_secs());
+        // A telemetry failure must not invalidate a committed policy or update receipt.
+        if res.is_ok() && !payload.health.is_null()
+            && let Err(err) = crate::health::record(&db, agent.id, received_ms, &payload.health)
+        {
+            eprintln!("health sample rejected for agent {}: {err}", agent.id);
+        }
         let alert = if !was_tripped
             && let Ok(cb) = db.get_circuit_breaker()
             && cb.tripped
@@ -239,13 +263,12 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
         Ok(resp) => {
             let job = state.diagnostics.lock().unwrap_or_else(|e| e.into_inner())
                 .receive(resp.agent_id, body, now_secs(), gzip.then_some(req.body.len()));
-            if let Some(job) = job {
-                let mut value = json!(resp);
-                value["diagnostic_job"] = job;
-                HttpResponse::json(200, &value)
-            } else {
-                HttpResponse::json(200, &resp)
-            }
+            HttpResponse::json(200, &TimedSync {
+                response: resp,
+                diagnostic_job: job,
+                received_ms,
+                sent_ms: unix_millis(),
+            })
         }
         Err(e) => HttpResponse::error(500, format!("sync failed: {e}")),
     }
@@ -376,6 +399,13 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
 
         ("GET", ["overview"]) => admin_overview(state),
         ("GET", ["analytics"]) => admin_analytics(state),
+        ("GET", ["health"]) => {
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            match crate::health::snapshot(&db, now_secs()) {
+                Ok(snapshot) => HttpResponse::json(200, &snapshot),
+                Err(_) => HttpResponse::error(500, "Не удалось получить состояние агентов"),
+            }
+        }
         (_, ["diagnostics"] | ["diagnostics", _]) => {
             let now = now_secs();
             let ids = if method == "POST" {

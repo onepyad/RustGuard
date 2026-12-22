@@ -6,6 +6,7 @@ mod country;
 mod crypto;
 mod db;
 mod diagnostics;
+mod health;
 mod http;
 
 use anyhow::Result;
@@ -31,6 +32,10 @@ struct Cli {
     /// Ask all capable agents to check the latest stable GitHub release and exit.
     #[arg(long, conflicts_with = "apply_profile")]
     queue_updates: bool,
+
+    /// Print the same agent health snapshot as the authenticated dashboard and exit.
+    #[arg(long, conflicts_with_all = ["apply_profile", "queue_updates"])]
+    health_report: bool,
 
     /// Queue the saved profile for all assigned devices and exit.
     #[arg(long, requires = "revision")]
@@ -81,6 +86,13 @@ fn main() -> Result<()> {
     let public_url = cli
         .public_url
         .or_else(|| env_non_empty("RUSTGUARD_PUBLIC_URL"));
+
+    if cli.health_report {
+        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        let db = db::ServerDb::open(&db_path)?;
+        println!("{}", crate::health::snapshot(&db, db::now_secs())?);
+        return Ok(());
+    }
 
     if cli.queue_updates {
         anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
@@ -363,6 +375,12 @@ mod tests {
         // 7. Agent A syncs: pushes event + shared_bans (one allowed IP, one attacker IP)
         let now = db::now_secs();
         let bearer_a = format!("Bearer {token_a}");
+        let health_url = "/api/v1/admin/health";
+        assert_eq!(send_http(addr, "GET", health_url, &[], None).status, 401);
+        let initial = send_http(addr, "GET", health_url, &auth_hdr, None);
+        assert_eq!(initial.status, 200);
+        assert_eq!(initial.json()["agents"].as_array().unwrap().len(), 2);
+        assert!(!initial.body.contains(&token_a));
         let diag = "/api/v1/admin/diagnostics";
         assert_eq!(send_http(addr, "GET", diag, &[], None).status, 401);
         let action = [auth_hdr[0], ("X-RustGuard-Action", "diagnostics"), ("X-RustGuard-Previous", "none")];
@@ -402,9 +420,17 @@ mod tests {
         );
         assert_eq!(sync_a.status, 200, "sync A: {}", sync_a.body);
         let sa_json = sync_a.json();
+        let received_ms = sa_json["received_ms"].as_u64().unwrap();
+        assert!(received_ms >= now * 1000);
+        assert!(sa_json["sent_ms"].as_u64().unwrap() >= received_ms);
         let job = &sa_json["diagnostic_job"];
         assert_eq!(job["id"], batch["id"]);
         let mut upload: Value = serde_json::from_str(&sync_a_body)?;
+        upload["health"] = json!({
+            "sent_ms": received_ms - 610_000,
+            "clock_offset_ms": -610_000, "rtt_ms": 83, "network_ms": 75,
+            "successes": 1, "failures": 0, "consecutive_failures": 0, "sync_secs": 30
+        });
         upload["diagnostic_report"] = json!({"id":job["id"],"report":{
             "from":job["from"],"to":job["to"],"version":"0.5.6","debug_enabled":true,
             "status":"ok","truncated":false,"lines":["sample"]
@@ -415,6 +441,15 @@ mod tests {
         assert_eq!(send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(b"bad")).status,400);
         let uploaded = send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(&compressed));
         assert_eq!(uploaded.status,200);
+        let snapshot = send_http(addr, "GET", health_url, &auth_hdr, None).json();
+        let rows = snapshot["agents"].as_array().unwrap();
+        let measured = rows.iter().find(|row| row["id"] == agent_a_id).unwrap();
+        assert_eq!(measured["clock_offset_ms"], -610_000);
+        assert_eq!(measured["status"], "critical");
+        assert_eq!(measured["rtt_ms"], 83);
+        assert_eq!(measured["network_ms"], 75);
+        assert_eq!(measured["p95_rtt_ms"], 83);
+        assert!(rows.iter().any(|row| row["id"] != agent_a_id && row["rtt_ms"].is_null()));
         assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["gzip_bytes"], compressed.len());
         assert!(uploaded.json().get("diagnostic_job").is_none());
         assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["lines"][0],"sample");

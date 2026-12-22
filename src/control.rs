@@ -17,7 +17,7 @@ use std::{
 };
 
 struct PendingSync {
-    worker: std::thread::JoinHandle<Result<Value>>,
+    worker: std::thread::JoinHandle<Result<(Value, crate::sync_health::Sample)>>,
     max_seq: Option<u64>,
     pushed_count: usize,
     next_ban: Option<IpAddr>,
@@ -60,6 +60,7 @@ pub struct Control {
     published_bans: Option<u64>,
     last_sync_attempt: Option<Instant>,
     pending_sync: Option<PendingSync>,
+    sync_health: crate::sync_health::Health,
     diagnostic_job: Option<Value>,
     sync_id: u64,
     sync_result: Option<(u64, Value)>,
@@ -162,6 +163,7 @@ impl Control {
             published_bans: None,
             last_sync_attempt: None,
             pending_sync: None,
+            sync_health: Default::default(),
             diagnostic_job: None,
             sync_id: 0,
             sync_result: None,
@@ -464,6 +466,7 @@ impl Control {
     }
 
     fn sync_failure(&mut self, m: &mut Monitor, error: anyhow::Error) -> Value {
+        self.sync_health.failure();
         let message = format!("{error:#}");
         self.central_state.last_error = Some(message.clone());
         let _ = m.db.set_central_sync_state(&self.central_state);
@@ -937,6 +940,7 @@ impl Control {
         });
 
         let cfg = self.central.clone();
+        let health = self.sync_health;
         let job = self.diagnostic_job.clone();
         let log = self.audit_log.clone();
         let debug = self.is_debug();
@@ -953,18 +957,21 @@ impl Control {
                 {
                     let report = crate::diagnostics::collect(log.as_deref(), debug, from, to);
                     if job["gzip"] == true {
+                        payload["health"] = health.report(cfg.sync_secs);
                         payload["diagnostic_report"] = json!({"id": id, "report": report});
                         if let Ok(bytes) = guard_core::diagnostic_wire::gzip_sync(&mut payload) {
                             return crate::central::send_sync(&cfg, bytes, true);
                         }
                         payload.as_object_mut().unwrap().remove("diagnostic_report");
+                        payload["health"] = health.report(cfg.sync_secs);
                         return crate::central::post_sync(&cfg, &payload);
                     }
-                    let room = (2 * 1024 * 1024_usize).saturating_sub(serde_json::to_vec(&payload)?.len() + 256);
+                    let room = (2 * 1024 * 1024_usize).saturating_sub(serde_json::to_vec(&payload)?.len() + 768);
                     if let Some(data) = guard_core::diagnostic_wire::encode(report, room, job["zlib"] == true) {
                         payload["diagnostic_report"] = json!({"id": id, "report": data});
                     }
                 }
+                payload["health"] = health.report(cfg.sync_secs);
                 crate::central::post_sync(&cfg, &payload)
             })?;
         self.sync_id += 1;
@@ -980,7 +987,7 @@ impl Control {
     }
 
     fn finish_sync(&mut self, m: &mut Monitor, now: u64, sync: PendingSync) -> Result<Value> {
-        let response = sync
+        let (response, sample) = sync
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("central worker failed"))??;
@@ -1014,6 +1021,7 @@ impl Control {
                 self.last_sync_attempt = None;
             }
         }
+        self.sync_health.success(sample);
         self.audit(&format!(
             "central_sync ok lists_rev={} policy_rev={} events={}",
             self.central_state.lists_revision,
@@ -1886,6 +1894,7 @@ impl Control {
                     updater.receive(None);
                 }
                 if identity_changed {
+                    self.sync_health = Default::default();
                     // A snapshot from the previous tenant must not be used by the new one.
                     m.db.replace_central_lists(&[], &BTreeMap::new(), &BTreeMap::new())?;
                     self.server_sharing = None;
@@ -2595,6 +2604,7 @@ mod tests {
         c.central.enabled = true;
         c.central.url = "https://old.example.com".into();
         c.central.token = "old-test-token".into();
+        c.sync_health.failure();
         let change_server = |token| Request::ConfigureCentral {
             enabled: true,
             url: "https://new.example.com".into(),
@@ -2612,7 +2622,7 @@ mod tests {
         c.pending_sync = Some(PendingSync {
             worker: std::thread::spawn(move || {
                 rx.recv()?;
-                Ok(json!({"ok":true, "policy_revision":75, "lists_revision":90}))
+                Ok((json!({"ok":true, "policy_revision":75, "lists_revision":90}), Default::default()))
             }),
             max_seq: Some(12),
             pushed_count: 1,
@@ -2623,6 +2633,7 @@ mod tests {
         c.maybe_sync_central(&mut m, 10);
         assert!(c.handle(&mut m, 10, Request::Status)?.is_object());
         c.handle(&mut m, 10, change_server(Some("new-test-token".into())))?;
+        assert_eq!(c.sync_health.report(15)["failures"], 0);
         tx.send(())?;
         let start = Instant::now();
         while !c.central_sync_due() {
@@ -3001,6 +3012,10 @@ mod tests {
         assert_eq!(sync_res["lists_revision"], 5);
         assert_eq!(sync_res["policy_revision"], 3);
         assert_eq!(req_payload["agent_name"], "win-edge-01");
+        assert_eq!(req_payload["health"]["sync_secs"], 20);
+        assert!(req_payload["health"]["sent_ms"].as_u64().unwrap() > 0);
+        assert_eq!(c.sync_health.report(20)["successes"], 1);
+        assert!(c.sync_health.report(20)["rtt_ms"].is_u64());
         assert_eq!(req_payload["recent_events"].as_array().unwrap().len(), 3);
         assert_eq!(req_payload["mode"], "observe");
         assert_eq!(req_payload["shared_bans"], json!([]));
@@ -3049,6 +3064,8 @@ mod tests {
         let offline = c.handle(&mut m, 1_050, Request::CentralSyncNow)?;
         let offline = wait_for_sync(&mut c, &mut m, 1_050, offline)?;
         assert_eq!(offline["synced"], false);
+        assert_eq!(c.sync_health.report(20)["failures"], 1);
+        assert_eq!(c.sync_health.report(20)["consecutive_failures"], 1);
         assert!(offline["last_error"].as_str().is_some());
         assert_eq!(offline["last_sync_at"], 1_010);
         c.update(&mut m, 1_050, false)?;
