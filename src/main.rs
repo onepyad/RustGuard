@@ -7,6 +7,7 @@ mod cli;
 mod collectors;
 mod config;
 mod control;
+mod diagnostics;
 mod discover;
 mod events;
 mod firewall;

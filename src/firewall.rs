@@ -3,6 +3,8 @@
 //! Windows 7 / Windows Server 2008 R2 through Windows 11 / Server 2025).
 use anyhow::{Result, anyhow, bail, ensure};
 use guard_core::{Firewall, Network};
+#[path = "protected_hosts.rs"]
+pub(crate) mod protected_hosts;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::c_void,

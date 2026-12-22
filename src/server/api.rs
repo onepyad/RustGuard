@@ -106,6 +106,7 @@ fn extract_client_ip(req: &HttpRequest) -> String {
 }
 
 pub struct AppState {
+    pub diagnostics: Mutex<crate::diagnostics::Batch>,
     pub db: Mutex<ServerDb>,
     pub public_url: Option<String>,
     countries: crate::country::Countries,
@@ -120,6 +121,7 @@ impl AppState {
             .filter(|u| !u.is_empty());
         Self {
             db: Mutex::new(db),
+            diagnostics: Mutex::default(),
             countries: crate::country::Countries::load(&std::env::var_os("RUSTGUARD_GEO_DIR")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| "/usr/local/share/rustguard".into())),
@@ -217,7 +219,17 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
     }
 
     match result {
-        Ok(resp) => HttpResponse::json(200, &resp),
+        Ok(resp) => {
+            let job = state.diagnostics.lock().unwrap_or_else(|e| e.into_inner())
+                .sync(resp.agent_id, &req.body, now_secs());
+            if let Some(job) = job {
+                let mut value = json!(resp);
+                value["diagnostic_job"] = job;
+                HttpResponse::json(200, &value)
+            } else {
+                HttpResponse::json(200, &resp)
+            }
+        }
         Err(e) => HttpResponse::error(500, format!("sync failed: {e}")),
     }
 }
@@ -347,6 +359,17 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
 
         ("GET", ["overview"]) => admin_overview(state),
         ("GET", ["analytics"]) => admin_analytics(state),
+        (_, ["diagnostics"] | ["diagnostics", _]) => {
+            let now = now_secs();
+            let ids = if method == "POST" {
+                match state.db.lock().unwrap_or_else(|e| e.into_inner()).list_agents(now) {
+                    Ok(agents) => agents.into_iter().map(|a| a.id).collect::<Vec<_>>(),
+                    Err(_) => return HttpResponse::error(500, "agents unavailable"),
+                }
+            } else { Vec::new() };
+            state.diagnostics.lock().unwrap_or_else(|e| e.into_inner())
+                .admin(req, segments.get(1).copied(), &ids, now)
+        }
 
         ("GET", ["settings"]) => admin_get_settings(state),
         ("PUT", ["settings"]) => admin_put_settings(state, req),
@@ -950,6 +973,7 @@ fn admin_events(state: &AppState, req: &HttpRequest) -> HttpResponse {
 
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     match db.query_events(&EventQuery {
+        category: req.query_param("category").map(str::to_string),
         ip: req.query_param("ip").map(str::to_string),
         limit,
         q,

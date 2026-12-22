@@ -5,6 +5,7 @@ mod bg;
 mod country;
 mod crypto;
 mod db;
+mod diagnostics;
 mod http;
 
 use anyhow::Result;
@@ -26,6 +27,10 @@ struct Cli {
     /// Path to SQLite database file (env: RUSTGUARD_DB)
     #[arg(long)]
     db: Option<PathBuf>,
+
+    /// Ask all capable agents to check the latest stable GitHub release and exit.
+    #[arg(long, conflicts_with = "apply_profile")]
+    queue_updates: bool,
 
     /// Queue the saved profile for all assigned devices and exit.
     #[arg(long, requires = "revision")]
@@ -76,6 +81,14 @@ fn main() -> Result<()> {
     let public_url = cli
         .public_url
         .or_else(|| env_non_empty("RUSTGUARD_PUBLIC_URL"));
+
+    if cli.queue_updates {
+        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        let db = db::ServerDb::open(&db_path)?;
+        let (queued, pending, legacy) = db.queue_updates(None, db::now_secs())?;
+        println!("queued={queued} pending={pending} unsupported={legacy}");
+        return Ok(());
+    }
 
     if let (Some(id), Some(revision)) = (cli.apply_profile, cli.revision) {
         anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
@@ -343,6 +356,16 @@ mod tests {
         // 7. Agent A syncs: pushes event + shared_bans (one allowed IP, one attacker IP)
         let now = db::now_secs();
         let bearer_a = format!("Bearer {token_a}");
+        let diag = "/api/v1/admin/diagnostics";
+        assert_eq!(send_http(addr, "GET", diag, &[], None).status, 401);
+        let action = [auth_hdr[0], ("X-RustGuard-Action", "diagnostics"), ("X-RustGuard-Previous", "none")];
+        let start = |hours| send_http(addr, "POST", diag, &action,
+            Some(&json!({"hours":hours,"agent_id":agent_a_id}).to_string()));
+        assert_eq!(start(169).status, 400);
+        let batch = start(24).json();
+        assert_eq!(batch["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(start(1).status, 409);
+        let report_path = format!("{diag}/{}", batch["id"].as_str().unwrap());
         let sync_a_body = json!({
             "agent_name": "WIN-SRV-01",
             "hostname": "WIN-SRV-01",
@@ -372,6 +395,19 @@ mod tests {
         );
         assert_eq!(sync_a.status, 200, "sync A: {}", sync_a.body);
         let sa_json = sync_a.json();
+        let job = &sa_json["diagnostic_job"];
+        assert_eq!(job["id"], batch["id"]);
+        let mut upload: Value = serde_json::from_str(&sync_a_body)?;
+        upload["diagnostic_report"] = json!({"id":job["id"],"report":{
+            "from":job["from"],"to":job["to"],"version":"0.5.6","debug_enabled":true,
+            "status":"ok","truncated":false,"lines":["sample"]
+        }});
+        let uploaded = send_http(addr,"POST","/api/v1/agent/sync",&[("Authorization",&bearer_a)],Some(&upload.to_string()));
+        assert_eq!(uploaded.status,200);
+        assert!(uploaded.json().get("diagnostic_job").is_none());
+        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["lines"][0],"sample");
+        assert_eq!(send_http(addr,"DELETE",&report_path,&action,None).status,200);
+        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).status,404);
         assert_eq!(sa_json["ok"], true);
         assert_eq!(sa_json["agent_id"], agent_a_id);
         assert!(sa_json["lists"].is_object());

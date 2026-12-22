@@ -60,6 +60,7 @@ pub struct Control {
     published_bans: Option<u64>,
     last_sync_attempt: Option<Instant>,
     pending_sync: Option<PendingSync>,
+    diagnostic_job: Option<Value>,
     sync_id: u64,
     sync_result: Option<(u64, Value)>,
     ban_cursor: Option<IpAddr>,
@@ -69,6 +70,8 @@ pub struct Control {
     actions_cfg: crate::actions::ActionsConfig,
     fw_profiles_cache: Option<(Instant, (bool, bool, bool))>,
     external_ip_rx: Option<std::sync::mpsc::Receiver<IpAddr>>,
+    protected_hosts: BTreeSet<Network>,
+    hosts_checked: Option<Instant>,
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -159,6 +162,7 @@ impl Control {
             published_bans: None,
             last_sync_attempt: None,
             pending_sync: None,
+            diagnostic_job: None,
             sync_id: 0,
             sync_result: None,
             ban_cursor: None,
@@ -168,6 +172,8 @@ impl Control {
             actions_cfg: cfg.actions.clone(),
             fw_profiles_cache: None,
             external_ip_rx: None,
+            protected_hosts: BTreeSet::new(),
+            hosts_checked: None,
         })
     }
 
@@ -817,6 +823,9 @@ impl Control {
             if auto.is_none() && deny.is_none() {
                 continue;
             }
+            if Network::from_ip(*ip).unsafe_for_global_deny() {
+                continue;
+            }
             if automatic.len() + local.len() == guard_core::MAX_SYNC_BATCH {
                 return (automatic, local, last);
             }
@@ -928,9 +937,28 @@ impl Control {
         });
 
         let cfg = self.central.clone();
+        let job = self.diagnostic_job.clone();
+        let log = self.audit_log.clone();
+        let debug = self.is_debug();
         let worker = std::thread::Builder::new()
             .name("rustguard-central".into())
-            .spawn(move || crate::central::post_sync(&cfg, &payload))?;
+            .spawn(move || {
+                let mut payload = payload;
+                if let Some(job) = job
+                    && let (Some(id), Some(from), Some(to)) = (
+                        job["id"].as_str(), job["from"].as_u64(), job["to"].as_u64()
+                    )
+                    && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
+                    && from < to && to - from <= 168 * 3600 && now.abs_diff(to) <= 3600
+                {
+                    let report = crate::diagnostics::collect(log.as_deref(), debug, from, to);
+                    payload["diagnostic_report"] = json!({"id": id, "report": report});
+                    if serde_json::to_vec(&payload)?.len() > 2 * 1024 * 1024 {
+                        payload["diagnostic_report"] = Value::Null;
+                    }
+                }
+                crate::central::post_sync(&cfg, &payload)
+            })?;
         self.sync_id += 1;
         self.pending_sync = Some(PendingSync {
             worker,
@@ -948,6 +976,9 @@ impl Control {
             .worker
             .join()
             .map_err(|_| anyhow::anyhow!("central worker failed"))??;
+        if response["ok"] == true {
+            self.diagnostic_job = response.get("diagnostic_job").cloned();
+        }
         if response["ok"] == true && let Some(updater) = &mut self.updater {
             updater.receive(response["update_job"].as_str());
         }
@@ -1124,6 +1155,17 @@ impl Control {
         self.central_deny_count = central_lists.deny.len() + central_lists.deny_networks.len();
         let mut trusted = self.trusted.clone();
         trusted.extend(lists.allow);
+        // Retain the last good snapshot during transient IP Helper errors.
+        if !cfg!(test)
+            && (rescan || self.hosts_checked.is_none_or(|t| t.elapsed() >= Duration::from_secs(30)))
+        {
+            self.hosts_checked = Some(Instant::now());
+            match crate::firewall::protected_hosts::discover() {
+                Ok(hosts) => self.protected_hosts = hosts,
+                Err(e) => self.audit(&format!("protected_hosts_error error={e}")),
+            }
+        }
+        trusted.extend(self.protected_hosts.iter().copied());
         if self.central.enabled && self.central.pull_lists {
             trusted.extend(central_lists.allow);
         }
@@ -1828,6 +1870,7 @@ impl Control {
                     self.ban_cursor = None;
                 }
                 self.central = next.clone();
+                self.diagnostic_job = None;
                 self.sources.config.central = next;
                 if (identity_changed || !enabled)
                     && let Some(updater) = &mut self.updater
@@ -2626,6 +2669,42 @@ mod tests {
         assert!(c.shared_ban_page(&bans, &manual, 200).0.is_empty());
         c.central.share_bans = false;
         assert!(c.shared_ban_page(&bans, &manual, 100).0.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn global_denies_preserve_gateways_and_allow_local_only_enforcement() -> Result<()> {
+        let mut cfg = observer_config()?;
+        cfg.trusted.clear();
+        let mut c = Control::new(&cfg)?;
+        let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg, 100)?;
+        c.central.enabled = true;
+        c.central.pull_lists = true;
+        c.central.share_bans = true;
+        c.protected_hosts = BTreeSet::from([
+            Network::from_ip("198.51.100.1".parse()?),
+            Network::from_ip("2001:db8::1".parse()?),
+        ]);
+        m.db.replace_central_lists(
+            &[],
+            &BTreeMap::from([
+                ("198.51.100.1".into(), None),
+                ("192.168.90.1".into(), None),
+                ("203.0.113.7".into(), None),
+            ]),
+            &BTreeMap::from([
+                ("2001:db8::/64".into(), None),
+                ("192.168.0.0/16".into(), None),
+            ]),
+        )?;
+        m.db.change(false, true, "192.168.90.194", None)?;
+        c.update(&mut m, 101, false)?;
+        assert_eq!(c.desired, BTreeSet::from(["192.168.90.194".parse()?, "203.0.113.7".parse()?]));
+        assert!(c.desired_networks.is_empty());
+        c.mode = Mode::Enforce;
+        c.reconciler = Reconciler::from_applied(c.desired.clone());
+        let manual = m.db.lists(101)?.deny;
+        assert!(c.shared_ban_page(&BTreeMap::new(), &manual, 101).1.is_empty());
         Ok(())
     }
 

@@ -17,6 +17,38 @@ pub struct Network {
 }
 
 impl Network {
+    /// Fleet-wide denies must never cover local, special, or excessively broad ranges.
+    pub fn unsafe_for_global_deny(self) -> bool {
+        static BLOCKED_RANGES: std::sync::LazyLock<Vec<Network>> = std::sync::LazyLock::new(|| {
+            [
+                "0.0.0.0/8",
+                "10.0.0.0/8",
+                "100.64.0.0/10",
+                "127.0.0.0/8",
+                "169.254.0.0/16",
+                "172.16.0.0/12",
+                "192.168.0.0/16",
+                "224.0.0.0/3",
+                "::/128",
+                "::1/128",
+                "fc00::/7",
+                "fe80::/10",
+                "ff00::/8",
+            ]
+            .into_iter()
+            .map(|s| s.parse::<Network>().expect("valid static CIDR"))
+            .collect()
+        });
+        if self.is_ipv4() {
+            if self.prefix() < 8 {
+                return true;
+            }
+        } else if self.prefix() < 16 {
+            return true;
+        }
+        BLOCKED_RANGES.iter().any(|blocked| self.overlaps(blocked))
+    }
+
     pub fn from_ip(ip: IpAddr) -> Self {
         let base = normalize(ip);
         let prefix = if base.is_ipv4() { 32 } else { 128 };

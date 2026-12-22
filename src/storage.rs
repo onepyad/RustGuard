@@ -355,7 +355,7 @@ impl Store {
         let mut stmt = self.0.prepare(
             "SELECT protocol, COUNT(*), SUM(CASE WHEN decision='would_block' THEN 1 ELSE 0 END), MAX(at)
              FROM failures
-             WHERE decision NOT IN ('unblocked','expired')
+             WHERE decision NOT IN ('unblocked','expired','exempt')
              GROUP BY protocol",
         )?;
         let mut out = BTreeMap::new();
@@ -664,6 +664,9 @@ impl Store {
                 let net = validate_central_deny_network(&value).map_err(|msg| {
                     Error::FromSqlConversionFailure(1, Type::Text, msg.into())
                 })?;
+                if net.unsafe_for_global_deny() {
+                    continue;
+                }
                 if net.is_host() {
                     lists.deny.insert(net.base(), row.get(2)?);
                 } else {
@@ -681,7 +684,11 @@ impl Store {
                         format!("invalid central deny address: {ip}").into(),
                     ));
                 }
-                lists.deny.insert(ip, row.get(2)?);
+                // Legacy caches can contain private bans. Ignore only those
+                // entries, leaving local rules and other cloud bans intact.
+                if !guard_core::Network::from_ip(ip).unsafe_for_global_deny() {
+                    lists.deny.insert(ip, row.get(2)?);
+                }
             }
         }
         Ok(lists)
@@ -866,6 +873,14 @@ mod tests {
         assert_eq!(db.source_cursor("rdp")?, Some(500_000));
         assert_eq!(db.source_cursor("rdp_nla")?, Some(102));
 
+        assert!(db.record_stream(
+            "rdp_nla",
+            103,
+            1006,
+            ip,
+            Protocol::Rdp,
+            crate::Decision::Exempt
+        )?);
         let stats = db.protocol_stats()?;
         assert_eq!(stats.get(&Protocol::Rdp), Some(&(2, 1, Some(1005))));
         assert_eq!(stats.get(&Protocol::OpenSsh), None);

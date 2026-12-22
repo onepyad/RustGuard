@@ -219,6 +219,11 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 }
 .modal-head h3 { margin: 0; font-size: 16px; }
 .modal-body { padding: 18px 20px; }
+.diagnostics { max-width:860px; }
+.diagnostics .modal-foot { flex-wrap:wrap; }
+.diagnostics details { border-top:1px solid var(--border); padding:10px 0; overflow-wrap:anywhere; }
+.diagnostics summary { cursor:pointer; }
+.diagnostics pre { white-space:pre-wrap; max-height:32vh; overflow:auto; font:12px/1.6 var(--mono); }
 .modal-foot {
   padding: 12px 20px; border-top: 1px solid var(--border);
   display: flex; justify-content: flex-end; gap: 8px;
@@ -587,7 +592,7 @@ const state = {
   profiles: [],
   selectedProfileId: null,
   events: [],
-  eventFilters: { q: '', agent_id: '', protocol: '', limit: '100' },
+  eventFilters: { q: '', agent_id: '', protocol: '', category: 'attacks', limit: '100' },
   feeds: [],
   settings: null,
   timer: null
@@ -659,6 +664,7 @@ function modeBadge(mode) {
 
 function decisionBadge(dec) {
   const d = (dec || '').toLowerCase();
+  if (d === 'exempt') return '<span class="badge badge-gray">Исключение</span>';
   if (d === 'would_block') return '<span class="badge badge-amber">Порог достигнут</span>';
   if (d === 'counted') return '<span class="badge badge-blue">Учтено</span>';
   if (d === 'expired') return '<span class="badge badge-gray">Срок истёк</span>';
@@ -879,6 +885,7 @@ async function loadCurrentView(silent = false) {
       const f = state.eventFilters;
       const params = new URLSearchParams();
       params.set('limit', f.limit || '100');
+      params.set('category', f.category);
       if (f.q) params.set('q', f.q);
       if (f.agent_id) params.set('agent_id', f.agent_id);
       if (f.protocol) params.set('protocol', f.protocol);
@@ -908,6 +915,12 @@ async function loadCurrentView(silent = false) {
 }
 
 // --- Quick global ban action ---
+
+function eventBanAction(row) {
+  if (row.local) return '<span class="badge badge-gray">Локальная сеть</span>';
+  if (row.local !== false || (row.decision || '').toLowerCase() === 'exempt') return '—';
+  return `<button class="btn btn-sm btn-danger" onclick="quickBanEverywhere(this.dataset.ip,this.dataset.proto)" data-ip="${esc(row.ip)}" data-proto="${esc(row.protocol || row.last_protocol)}">Заблокировать везде</button>`;
+}
 
 async function quickBanEverywhere(ip, proto) {
   if (!confirm('Заблокировать IP ' + ip + ' глобально на всех серверах на 24 часа?')) return;
@@ -1083,7 +1096,7 @@ function renderDashboard() {
       <td><span class="badge badge-red">${esc(item.count)}</span></td>
       <td>${esc(item.last_protocol || '—')}</td>
       <td class="muted small">${esc(fmtRelative(item.last_seen))}</td>
-      <td><button class="btn btn-sm btn-danger" onclick="quickBanEverywhere(this.dataset.ip,this.dataset.proto)" data-ip="${esc(item.ip)}" data-proto="${esc(item.last_protocol)}">Заблокировать везде</button></td>
+      <td>${eventBanAction(item)}</td>
     </tr>
   `).join('') || '<tr><td colspan="5" class="muted">Атак за последние 24 часа не зафиксировано</td></tr>';
 
@@ -1117,7 +1130,7 @@ function renderDashboard() {
       <div class="kpi">
         <div class="kpi-label">Событий за 24 часа</div>
         <div class="kpi-val" style="color:var(--accent)">${esc(o.events_24h)}</div>
-        <div class="kpi-sub">Всего в базе: ${esc(o.total_events)}</div>
+        <div class="kpi-sub">Без исключений в базе: ${esc(o.total_events)} · Исключений за 24 ч: ${esc(o.exempt_24h)}</div>
       </div>
     </div>
     ${renderAnalyticsSection(state.analytics)}
@@ -1477,6 +1490,7 @@ function renderAgents() {
           `<button data-fleet-status="${key}" id="status-${key}">${title} <span></span></button>`).join('')}
       </div>
       <div class="fleet-actions">
+        <button class="btn" onclick="openDiagnostics()">Диагностика</button>
         <button class="btn" onclick="queueUpdate()" ${empty?'disabled':''}>Обновить все</button>
         <button class="btn btn-primary" onclick="openCreateAgentModal()">+ Добавить сервер</button>
       </div>
@@ -1518,6 +1532,145 @@ function profileOptionsHtml(selectedId) {
     opts.push(`<option value="${p.id}"${sel}>${esc(p.name)} (${esc(p.mode)})</option>`);
   }
   return opts.join('');
+}
+
+// Reports remain in this modal's closure, never in the persistent fleet state.
+function diagnosticExport(batch) {
+  return {
+    at: batch.at, hours: batch.hours,
+    agents: batch.agents.map(({report}, index) => ({
+      agent: 'agent_' + (index + 1),
+      ready: !!report,
+      report: report ? {
+        version: report.version, status: report.status, from: report.from, to: report.to, debug_enabled: report.debug_enabled,
+        truncated: report.truncated, lines: report.lines
+      } : null
+    }))
+  };
+}
+
+function openDiagnostics() {
+  const names = new Map(state.agents.map(a => [a.id, a.name]));
+  openModal(`<div class="modal diagnostics" role="dialog" aria-modal="true" aria-labelledby="diag-title">
+    <div class="modal-head"><h3 id="diag-title">Диагностика RustGuard</h3>
+      <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
+    <div class="modal-body">
+      <form class="inline-form" id="diag-form">
+        <div class="field"><label for="diag-agent">Сервер Windows</label>
+          <select id="diag-agent" required>
+            <option value="" disabled selected>Выберите сервер</option>
+            <option value="all">Все серверы (${names.size})</option>
+            ${state.agents.map(a=>`<option value="${esc(a.id)}">${esc(a.name)} · №${esc(a.id)}</option>`).join('')}
+          </select></div>
+        <div class="field"><label for="diag-hours">За последние часы (1–168)</label>
+          <input type="number" id="diag-hours" min="1" max="168" step="1" required value="24"></div>
+        <button class="btn btn-primary" id="diag-start" disabled>Запросить журналы</button>
+      </form>
+      <p class="small muted">Агенты версии 0.5.6 и новее отправят отфильтрованные записи при синхронизации, до 192 КиБ на сервер. Уровень отладки не меняется. Если отладка была выключена, восстановить такие записи задним числом нельзя.</p>
+      <p class="small muted">В памяти центра хранится один общий пакет для всех администраторов в течение часа. В JSON имена серверов заменены номерами. Перед передачей файла в ИИ проверьте содержимое. Автоматической отправки в ИИ нет.</p>
+      <div id="diag-error" role="alert" class="alert alert-red" hidden></div>
+      <p id="diag-status" role="status">Проверяем текущий запрос…</p>
+      <div id="diag-results"></div>
+    </div>
+    <div class="modal-foot">
+      <button class="btn btn-danger" id="diag-delete" disabled>Удалить пакет</button>
+      <button class="btn btn-primary" id="diag-download" disabled>Скачать JSON для ИИ</button>
+    </div></div>`);
+  const el = key => document.getElementById('diag-' + key);
+  const form = el('form'), start = el('start'), remove = el('delete'), download = el('download');
+  const results = el('results'), status = el('status'), error = el('error');
+  const base = '/api/v1/admin/diagnostics';
+  const headers = {'Content-Type':'application/json', 'X-RustGuard-Action':'diagnostics'};
+  const path = id => base + '/' + encodeURIComponent(id);
+  let batch = {}, timer, busy = false, known = false;
+
+  function display(next) {
+    if (batch.id !== next.id) results.replaceChildren();
+    batch = next;
+    if (!batch.id) {
+      status.textContent = 'Нет активного запроса.';
+      download.disabled = true;
+      return;
+    }
+    const count = batch.agents.filter(a => a.report).length;
+    status.textContent = `Получено ${count} из ${batch.agents.length} · за ${batch.hours} ч · запрос от ${fmtTime(batch.at)} · до ${fmtTime(batch.at + 3600)}`;
+    download.disabled = !count;
+    download.textContent = count && count < batch.agents.length ? 'Скачать частичный JSON для ИИ' : 'Скачать JSON для ИИ';
+    batch.agents.forEach(({agent_id, report}, index) => {
+      // Preserve expanded reports and the user's position while other agents respond.
+      const previous = results.children[index];
+      if (previous?.dataset.ready === String(!!report)) return;
+      const row = document.createElement(report ? 'details' : 'p');
+      row.dataset.ready = String(!!report);
+      const title = `agent_${index+1} · ${names.get(agent_id) || '№'+agent_id}`;
+      if (report) {
+        const {version, lines, debug_enabled, truncated} = report;
+        const summary = document.createElement('summary');
+        summary.textContent = `${title} · v${version} · строк: ${lines.length}${truncated?' · усечено':''}`;
+        const meta = document.createElement('p');
+        meta.className = 'small muted';
+        const label = {ok:'Готово', partial:'Частичные данные', unavailable:'Журнал недоступен'}[report.status] || report.status;
+        meta.textContent = `${label} · ${fmtTime(report.from)} — ${fmtTime(report.to)} · отладка ${debug_enabled?'включена':'выключена'}`;
+        const text = document.createElement('pre');
+        text.textContent = lines.join('\n') || 'Нет записей за выбранный период.';
+        row.append(summary, meta, text);
+      } else {
+        row.className = 'small muted';
+        row.textContent = title + ' · ожидаем ответа';
+      }
+      if (previous) previous.replaceWith(row);
+      else results.append(row);
+    });
+  }
+
+  async function refresh(action) {
+    if (!form.isConnected || busy) return;
+    busy = true;
+    clearTimeout(timer);
+    start.disabled = remove.disabled = true;
+    try {
+      const next = action ? await action() : await api(base, {cache:'no-store'});
+      if (!form.isConnected) return;
+      const changed = next.id !== batch.id || next.agents?.some((a,i) => a.ready !== !!batch.agents?.[i]?.report);
+      if (changed || !known) {
+        if (next.id !== batch.id) display({});
+        const full = next.agents?.some(a=>a.ready) ? await api(path(next.id), {cache:'no-store'}) : next;
+        if (!form.isConnected) return;
+        display(full);
+      }
+      known = true;
+      error.hidden = true;
+    } catch (e) {
+      error.textContent = e.message + ' Повторная проверка через 5 секунд.';
+      error.hidden = false;
+      if (!known) status.textContent = '';
+    } finally {
+      busy = false;
+      start.disabled = !known || !names.size;
+      remove.disabled = !batch.id;
+      if (form.isConnected) timer = setTimeout(() => refresh(), 5000);
+    }
+  }
+  form.onsubmit = e => {
+    e.preventDefault();
+    const hours = el('hours').valueAsNumber, selected = el('agent').value;
+    if (!selected || !Number.isInteger(hours) || hours < 1 || hours > 168) return;
+    if (batch.id && !confirm('Заменить текущий пакет для всех администраторов? Несохранённые результаты будут потеряны.')) return;
+    const body = JSON.stringify({hours, agent_id: selected === 'all' ? null : Number(selected)});
+    refresh(() => api(base, {method:'POST', headers:{...headers, 'X-RustGuard-Previous':batch.id || 'none'}, body}));
+  };
+  remove.onclick = () => {
+    if (batch.id && confirm('Удалить пакет диагностики для всех администраторов? Журналы на агентах сохранятся.'))
+      refresh(() => api(path(batch.id), {method:'DELETE', headers}));
+  };
+  download.onclick = () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([JSON.stringify(diagnosticExport(batch), null, 2)], {type:'application/json'}));
+    link.download = `rustguard-${batch.at}-${batch.hours}h.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  refresh();
 }
 
 function openModal(html) {
@@ -2219,7 +2372,7 @@ function renderEvents() {
       <td>${decisionBadge(ev.decision)}</td>
       <td class="small muted">${ev.until_at ? esc(fmtTime(ev.until_at)) : '—'}</td>
       <td>
-        <button class="btn btn-sm btn-danger" onclick="quickBanEverywhere(this.dataset.ip,this.dataset.proto)" data-ip="${esc(ev.ip)}" data-proto="${esc(ev.protocol)}">Заблокировать везде</button>
+        ${eventBanAction(ev)}
       </td>
     </tr>
   `).join('') || '<tr><td colspan="7" class="muted">События по заданному фильтру не найдены</td></tr>';
@@ -2231,6 +2384,13 @@ function renderEvents() {
           <div class="field" style="flex:1.6 1 200px">
             <label>Поиск (IP / сервер / решение)</label>
             <input name="q" type="text" value="${esc(f.q)}" placeholder="203.0.113.5 или WIN-SRV">
+          </div>
+          <div class="field">
+            <label for="event-category">Категория</label>
+            <select id="event-category" name="category">
+              ${[['attacks','Без исключений'],['exempt','Исключения'],['local','Локальная сеть'],['all','Все события']].map(([value,label]) =>
+                `<option value="${value}" ${value === f.category ? 'selected' : ''}>${label}</option>`).join('')}
+            </select>
           </div>
           <div class="field">
             <label>Сервер</label>
@@ -2254,7 +2414,7 @@ function renderEvents() {
     </div>
 
     <div class="panel">
-      <div class="panel-head"><h3>Журнал атак (${state.events.length})</h3></div>
+      <div class="panel-head"><h3>События (${state.events.length})</h3><span class="small muted">Исключения не входят в статистику атак</span></div>
       <div class="table-wrap">
         <table>
           <thead>
@@ -2270,6 +2430,7 @@ function renderEvents() {
     e.preventDefault();
     const fd = new FormData(e.target);
     state.eventFilters = {
+      category: fd.get('category') || 'attacks',
       q: fd.get('q') || '',
       agent_id: fd.get('agent_id') || '',
       protocol: fd.get('protocol') || '',

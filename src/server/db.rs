@@ -138,6 +138,7 @@ pub struct GlobalListItem {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct EventRow {
+    pub local: bool,
     pub username: Option<String>,
     pub id: i64,
     pub agent_id: i64,
@@ -151,6 +152,7 @@ pub struct EventRow {
 
 #[derive(Debug, Default)]
 pub struct EventQuery {
+    pub category: Option<String>,
     pub ip: Option<String>,
     pub limit: usize,
     pub q: Option<String>,
@@ -160,6 +162,7 @@ pub struct EventQuery {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct TopIpStat {
+    pub local: bool,
     pub ip: String,
     pub count: i64,
     pub last_seen: u64,
@@ -176,6 +179,7 @@ pub struct OverviewStats {
     pub global_deny_count: i64,
     pub blocks_24h: i64,
     pub events_24h: i64,
+    pub exempt_24h: i64,
     pub total_events: i64,
     pub lists_revision: u64,
     pub top_ips: Vec<TopIpStat>,
@@ -620,6 +624,10 @@ impl ServerDb {
         // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
         let tx = db.conn.unchecked_transaction()?;
         if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('private_lists','1')", [])? > 0 {
+            db.bump_lists_revision()?;
+        }
+        // Invalidate pre-upgrade caches so legacy agents drop unsafe denies.
+        if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('safe_global_deny','1')", [])? > 0 {
             db.bump_lists_revision()?;
         }
         tx.commit()?;
@@ -1449,7 +1457,12 @@ impl ServerDb {
     // --- Events & Overview ---
 
     pub fn query_events(&self, filter: &EventQuery) -> Result<Vec<EventRow>> {
-        let limit = filter.limit.clamp(1, 500) as i64;
+        let limit = filter.limit.clamp(1, 500);
+        let category = filter.category.as_deref().unwrap_or("all");
+        // Classify addresses using the same Rust parser as the deny list.
+        // Stream until we have enough matches, even if the latest rows are all public.
+        let local_only = category == "local";
+        let sql_limit = if local_only { -1 } else { limit as i64 };
         let q_like = filter
             .q
             .as_deref()
@@ -1468,18 +1481,26 @@ impl ServerDb {
              FROM events
              WHERE (?1 IS NULL OR agent_id = ?1)
                AND (?5 IS NULL OR ip = ?5)
+               AND (?6 != 'attacks' OR LOWER(decision) != 'exempt')
+               AND (?6 != 'exempt' OR LOWER(decision) = 'exempt')
                AND (?2 IS NULL OR LOWER(protocol) = ?2)
                AND (?3 IS NULL OR LOWER(ip) LIKE ?3 OR LOWER(agent_name) LIKE ?3 OR LOWER(protocol) LIKE ?3 OR LOWER(decision) LIKE ?3)
              ORDER BY at DESC, id DESC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![filter.agent_id, proto_filter, q_like, limit, filter.ip],
+            params![filter.agent_id, proto_filter, q_like, sql_limit, filter.ip, category],
             map_event_row,
         )?;
         let mut out = Vec::new();
         for item in rows {
-            out.push(item?);
+            let row = item?;
+            if !local_only || row.local {
+                out.push(row);
+                if out.len() == limit {
+                    break;
+                }
+            }
         }
         Ok(out)
     }
@@ -1512,8 +1533,13 @@ impl ServerDb {
             [],
             |r| r.get(0),
         )?;
+        let exempt_24h: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE at >= ?1 AND LOWER(decision) = 'exempt'",
+            [day_cutoff],
+            |r| r.get(0),
+        )?;
         let events_24h: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM events WHERE at >= ?1",
+            "SELECT COUNT(*) FROM events WHERE at >= ?1 AND LOWER(decision) != 'exempt'",
             [day_cutoff],
             |r| r.get(0),
         )?;
@@ -1524,20 +1550,22 @@ impl ServerDb {
         )?;
         let total_events: i64 =
             self.conn
-                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?;
+                .query_row("SELECT COUNT(*) FROM events WHERE LOWER(decision) != 'exempt'", [], |r| r.get(0))?;
 
         let mut top_stmt = self.conn.prepare(
             "SELECT ip, COUNT(*) AS cnt, MAX(at) AS last_at,
-                    (SELECT e2.protocol FROM events e2 WHERE e2.ip = e1.ip ORDER BY e2.at DESC, e2.id DESC LIMIT 1)
+                    (SELECT e2.protocol FROM events e2 WHERE e2.ip = e1.ip AND LOWER(e2.decision) != 'exempt' ORDER BY e2.at DESC, e2.id DESC LIMIT 1)
              FROM events e1
-             WHERE at >= ?1
+             WHERE at >= ?1 AND LOWER(decision) != 'exempt'
              GROUP BY ip
              ORDER BY cnt DESC, last_at DESC
              LIMIT 10",
         )?;
         let top_rows = top_stmt.query_map([day_cutoff], |r| {
+            let ip: String = r.get(0)?;
             Ok(TopIpStat {
-                ip: r.get(0)?,
+                local: ip.parse().map(is_private_or_special).unwrap_or(true),
+                ip,
                 count: r.get(1)?,
                 last_seen: r.get::<_, i64>(2)? as u64,
                 last_protocol: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
@@ -1549,6 +1577,7 @@ impl ServerDb {
         }
 
         let recent_events = self.query_events(&EventQuery {
+            category: Some("attacks".into()),
             limit: 15,
             ..Default::default()
         })?;
@@ -1563,6 +1592,7 @@ impl ServerDb {
             global_deny_count,
             blocks_24h,
             events_24h,
+            exempt_24h,
             total_events,
             lists_revision,
             top_ips,
@@ -1634,7 +1664,7 @@ impl ServerDb {
                         COUNT(*) AS ev,
                         SUM(CASE WHEN LOWER(decision) IN ('block', 'would_block') THEN 1 ELSE 0 END) AS blk
                  FROM events
-                 WHERE at >= ?1 AND at <= ?2
+                 WHERE at >= ?1 AND LOWER(decision) != 'exempt' AND at <= ?2
                  GROUP BY h",
             )?;
             let rows = stmt.query_map(params![start_hour as i64, end_ts as i64], |r| {
@@ -1658,7 +1688,7 @@ impl ServerDb {
 
         let top_countries = {
             let mut stmt = self.conn.prepare(
-                "SELECT ip, COUNT(*) FROM events WHERE at >= ?1 GROUP BY ip",
+                "SELECT ip, COUNT(*) FROM events WHERE at >= ?1 AND LOWER(decision) != 'exempt' GROUP BY ip",
             )?;
             let rows = stmt.query_map([day_cutoff], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -1683,7 +1713,7 @@ impl ServerDb {
             let mut stmt = self.conn.prepare(
                 "SELECT protocol, COUNT(*) AS cnt
                  FROM events
-                 WHERE at >= ?1 AND TRIM(protocol) != ''
+                 WHERE at >= ?1 AND LOWER(decision) != 'exempt' AND TRIM(protocol) != ''
                  GROUP BY protocol
                  ORDER BY cnt DESC, protocol ASC
                  LIMIT 10",
@@ -1705,7 +1735,7 @@ impl ServerDb {
             let mut stmt = self.conn.prepare(
                 "SELECT username, COUNT(*) AS cnt
                  FROM events
-                 WHERE at >= ?1 AND username IS NOT NULL AND TRIM(username) != ''
+                 WHERE at >= ?1 AND LOWER(decision) != 'exempt' AND username IS NOT NULL AND TRIM(username) != ''
                  GROUP BY username
                  ORDER BY cnt DESC, username ASC
                  LIMIT 10",
@@ -1728,7 +1758,7 @@ impl ServerDb {
                 "SELECT agent_id, MAX(agent_name), COUNT(*) AS cnt,
                         SUM(CASE WHEN LOWER(decision) IN ('block', 'would_block') THEN 1 ELSE 0 END) AS blk
                  FROM events
-                 WHERE at >= ?1
+                 WHERE at >= ?1 AND LOWER(decision) != 'exempt'
                  GROUP BY agent_id
                  ORDER BY cnt DESC, agent_id ASC
                  LIMIT 10",
@@ -2102,13 +2132,15 @@ fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyProfileView>
 }
 
 fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
+    let ip: String = r.get(4)?;
     Ok(EventRow {
+        local: ip.parse().map(is_private_or_special).unwrap_or(true),
         username: r.get(8)?,
         id: r.get(0)?,
         agent_id: r.get(1)?,
         agent_name: r.get(2)?,
         at: r.get::<_, i64>(3)? as u64,
-        ip: r.get(4)?,
+        ip,
         protocol: r.get(5)?,
         decision: r.get(6)?,
         until_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
@@ -2341,6 +2373,10 @@ fn load_effective_lists_in_tx(
         if is_allow {
             allow_set.insert(addr);
         } else {
+            // Keep historical entries visible/removable, but never distribute unsafe denies.
+            if !addr.parse::<Network>().is_ok_and(|net| !net.unsafe_for_global_deny()) {
+                continue;
+            }
             let target = if addr.contains('/') {
                 &mut deny_networks
             } else {
@@ -2445,55 +2481,11 @@ fn validate_feed_input(input: &ThreatFeedInput) -> Result<(String, String, u64)>
 }
 
 pub fn is_private_or_special(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            v4.is_private()
-                || v4.is_loopback()
-                || v4.is_link_local()
-                || v4.is_unspecified()
-                || v4.is_multicast()
-                || v4.is_broadcast()
-        }
-        IpAddr::V6(v6) => {
-            let seg0 = v6.segments()[0];
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || (seg0 & 0xfe00) == 0xfc00
-                || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
+    Network::from_ip(ip).unsafe_for_global_deny()
 }
 
 pub fn is_special_or_private_network(net: Network) -> bool {
-    static BLOCKED_RANGES: std::sync::LazyLock<Vec<Network>> = std::sync::LazyLock::new(|| {
-        [
-            "0.0.0.0/8",
-            "10.0.0.0/8",
-            "100.64.0.0/10",
-            "127.0.0.0/8",
-            "169.254.0.0/16",
-            "172.16.0.0/12",
-            "192.168.0.0/16",
-            "224.0.0.0/3",
-            "::/128",
-            "::1/128",
-            "fc00::/7",
-            "fe80::/10",
-            "ff00::/8",
-        ]
-        .into_iter()
-        .map(|s| s.parse::<Network>().expect("valid static CIDR"))
-        .collect()
-    });
-    if net.is_ipv4() {
-        if net.prefix() < 8 {
-            return true;
-        }
-    } else if net.prefix() < 16 {
-        return true;
-    }
-    BLOCKED_RANGES.iter().any(|blocked| net.overlaps(blocked))
+    net.unsafe_for_global_deny()
 }
 
 pub fn parse_feed_ips(body: &str, max_ips: usize) -> Vec<String> {
@@ -2545,8 +2537,8 @@ pub fn validate_deny_address(value: &str) -> Result<String> {
         .map_err(|_| anyhow!("invalid deny IP address '{}'", value.trim()))?;
     let ip = normalize(parsed);
     ensure!(
-        !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast(),
-        "forbidden deny address (loopback/unspecified/multicast): {ip}"
+        !is_private_or_special(ip),
+        "forbidden deny address (private/special): {ip}"
     );
     Ok(ip.to_string())
 }
@@ -2791,6 +2783,26 @@ fn truncate(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_denies_never_reach_local_ranges() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        for raw in ["192.168.90.1", "::ffff:192.168.90.1", "10.1.1.4", "172.20.0.1",
+                    "100.64.10.1", "fe80::1", "fd00::7", "169.254.10.1"] {
+            assert!(db.add_global_list(false, raw, None, "global", "manual", "", 100).is_err());
+            assert!(validate_deny_entry(raw).is_err());
+        }
+        assert!(validate_deny_entry("192.168.0.0/15").is_err());
+        db.add_global_list(true, "192.168.90.0/24", None, "global", "manual", "", 100)?;
+        db.conn.execute(
+            "INSERT INTO global_lists(allow,address,scope,source,comment,created_at)
+             VALUES(0,'192.168.90.1','global','manual','legacy',100)", [],
+        )?;
+        let lists = load_effective_lists_in_tx(&db.conn, "default", "@agent:1")?;
+        assert!(lists.deny.is_empty());
+        assert_eq!(lists.allow, ["192.168.90.0/24"]);
+        Ok(())
+    }
 
     #[test]
     fn seeds_default_profile_and_validates_lists() -> Result<()> {
@@ -3336,7 +3348,8 @@ mod tests {
                 { "seq": 1, "at": now - 100, "ip": "198.51.100.1", "protocol": "rdp", "decision": "block", "username": "Administrator" },
                 { "seq": 2, "at": now - 90, "ip": "198.51.100.2", "protocol": "rdp", "decision": "attempt", "username": "Administrator" },
                 { "seq": 3, "at": now - 3700, "ip": "198.51.100.3", "protocol": "ssh", "decision": "block", "username": "root" },
-                { "seq": 4, "at": now - 90_000, "ip": "198.51.100.4", "protocol": "ftp", "decision": "block", "username": "old" }
+                { "seq": 4, "at": now - 90_000, "ip": "198.51.100.4", "protocol": "ftp", "decision": "block", "username": "old" },
+                { "seq": 5, "at": now - 80, "ip": "192.168.90.1", "protocol": "rdp", "decision": "exempt", "username": "private" }
             ]
         }))?;
         db.process_agent_sync(&auth_a, &req_a, now)?;
@@ -3374,6 +3387,22 @@ mod tests {
         assert_eq!(data.top_agents[1].agent_name, "SRV-B");
         assert_eq!(data.top_agents[1].events, 1);
         assert_eq!(data.top_agents[1].blocks, 1);
+        let overview = db.overview(now)?;
+        assert_eq!(overview.events_24h, 4);
+        assert_eq!(overview.exempt_24h, 1);
+        assert_eq!(overview.total_events, 5);
+        assert!(overview.top_ips.iter().all(|ip| !ip.local));
+        assert!(overview.recent_events.iter().all(|ev| ev.decision != "exempt"));
+        for category in ["exempt", "local"] {
+            let rows = db.query_events(&EventQuery {
+                category: Some(category.into()),
+                limit: 1,
+                ..Default::default()
+            })?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].ip, "192.168.90.1");
+            assert!(rows[0].local);
+        }
         Ok(())
     }
 

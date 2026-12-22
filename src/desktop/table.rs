@@ -67,7 +67,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
         (Tab::History, false) => &[
             ("№", 64),
             ("IP-адрес", 145),
-            ("Страна", 82),
+            ("Страна / сеть", 128),
             ("Пользователь", 120),
             ("Дата (UTC)", 150),
             ("Протокол", 78),
@@ -77,7 +77,7 @@ fn columns(tab: Tab, local: bool) -> &'static [(&'static str, i32)] {
         (Tab::History, true) => &[
             ("№", 64),
             ("IP-адрес", 145),
-            ("Страна", 82),
+            ("Страна / сеть", 128),
             ("Пользователь", 120),
             ("Дата (местн.)", 150),
             ("Протокол", 78),
@@ -281,6 +281,20 @@ fn parse_service_log_line(line: &str, local: bool) -> (String, String) {
 #[cfg(test)]
 fn rows(tab: Tab, s: &Snapshot, filter: &str) -> Vec<Vec<String>> {
     rows_with_tz(tab, s, filter, false, None)
+}
+
+fn history_network(ip: &str, country: Option<&str>) -> String {
+    use std::net::IpAddr;
+    let local = match ip.parse::<IpAddr>().map(|ip| ip.to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
+        Err(_) => false,
+    };
+    if local {
+        "Локальная сеть".into()
+    } else {
+        country_cell(country)
+    }
 }
 
 fn country_cell(country: Option<&str>) -> String {
@@ -499,7 +513,7 @@ fn rows_with_tz(
                 out.push(vec![
                     seq_str,
                     entry["ip"].as_str().unwrap_or("—").into(),
-                    country_cell(entry["country"].as_str()),
+                    history_network(entry["ip"].as_str().unwrap_or(""), entry["country"].as_str()),
                     username.into(),
                     date(&entry["at"], local),
                     entry["protocol"].as_str().unwrap_or("—").to_uppercase(),
@@ -863,7 +877,8 @@ mod tests {
             history: json!([
                 {"ip":"2001:db8::1","username":"Administrator","at":0,"protocol":"rdp","decision":"counted","seq":42,"record":13716124},
                 {"ip":"192.0.2.9","username":"","at":60,"protocol":"ssh","decision":"counted","record":2},
-                {"ip":"192.0.2.10","at":120,"protocol":"ftp","decision":"counted","record":3}
+                {"ip":"192.0.2.10","at":120,"protocol":"ftp","decision":"counted","record":3},
+                {"ip":"192.168.90.1","at":125,"protocol":"rdp","decision":"exempt","record":4}
             ]),
             service_log: json!([]),
         };
@@ -881,6 +896,9 @@ mod tests {
         assert_eq!(ssh_row[0], "2");
         assert_eq!(ssh_row[3], "—");
         assert_eq!(rows(Tab::History, &s, "ftp")[0][3], "—");
+        assert_eq!(rows(Tab::History, &s, "локальная сеть")[0][6], "Исключение");
+        assert_eq!(history_network("::ffff:192.168.90.194", None), "Локальная сеть");
+        assert_eq!(history_network("fd12::1", None), "Локальная сеть");
     }
 
     #[test]
@@ -1032,7 +1050,7 @@ mod tests {
         assert_eq!(columns(Tab::History, false)[0].0, "№");
         assert_eq!(columns(Tab::History, true)[0].0, "№");
         assert_eq!(columns(Tab::History, false)[1].0, "IP-адрес");
-        assert_eq!(columns(Tab::History, false)[2].0, "Страна");
+        assert_eq!(columns(Tab::History, false)[2].0, "Страна / сеть");
         assert_eq!(columns(Tab::History, false)[3].0, "Пользователь");
         assert_eq!(columns(Tab::History, false)[4].0, "Дата (UTC)");
         assert_eq!(columns(Tab::History, true)[4].0, "Дата (местн.)");

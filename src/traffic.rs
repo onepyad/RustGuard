@@ -717,25 +717,8 @@ impl PacketAnalyzer {
             } else if let Some(flow) = self.rdp_flows.get_mut(&key) {
                 flow.last_at = now;
             }
-            if (flags & (TCP_RST | TCP_FIN)) != 0
-                && let Some(removed) = self.rdp_flows.remove(&key)
-                && now.saturating_sub(removed.started_at) <= RDP_FAIL_MAX_SECS
-                && removed.bytes < RDP_FAIL_MAX_BYTES
-            {
-                let reason = if removed.saw_handshake {
-                    "client_abort"
-                } else {
-                    "port_scan_rst"
-                };
-                push_failure(
-                    events,
-                    debug,
-                    Protocol::Rdp,
-                    src_ip,
-                    now,
-                    removed.username,
-                    reason,
-                );
+            if flags & (TCP_RST | TCP_FIN) != 0 {
+                self.close_rdp(key, flags & TCP_RST != 0, now, debug, events);
             }
             return;
         }
@@ -764,21 +747,8 @@ impl PacketAnalyzer {
                         return;
                     }
                 }
-                if (flags & (TCP_RST | TCP_FIN)) != 0
-                    && let Some(removed) = self.rdp_flows.remove(&key)
-                    && removed.saw_handshake
-                    && now.saturating_sub(removed.started_at) <= RDP_FAIL_MAX_SECS
-                    && removed.bytes < RDP_FAIL_MAX_BYTES
-                {
-                    push_failure(
-                        events,
-                        debug,
-                        Protocol::Rdp,
-                        dst_ip,
-                        now,
-                        removed.username,
-                        "quick_disconnect",
-                    );
+                if flags & (TCP_RST | TCP_FIN) != 0 {
+                    self.close_rdp(key, false, now, debug, events);
                 }
             } else if contains_tls_fatal_alert(payload) {
                 push_failure(
@@ -791,6 +761,40 @@ impl PacketAnalyzer {
                     "tls_fatal_alert",
                 );
             }
+        }
+    }
+
+    fn close_rdp(
+        &mut self,
+        key: (IpAddr, u16, u16),
+        client_reset: bool,
+        now: u64,
+        debug: bool,
+        events: &mut Vec<TrafficEvent>,
+    ) {
+        let Some(flow) = self.rdp_flows.remove(&key) else {
+            return;
+        };
+        let (ip, client, server) = key;
+        // A short FIN or RST after data transfer can be a session handoff.
+        // Leave authentication decisions to Windows and explicit TLS alerts.
+        if flow.saw_handshake {
+            // Retire this SYN only, preserving parallel half-open probes.
+            if let Some(at) = self.seen_syns.remove(&(Protocol::Rdp, ip, client, server))
+                && let Some(q) = self.syn_bursts.get_mut(&(Protocol::Rdp, ip))
+                && let Some(i) = q.iter().position(|&t| t == at)
+            {
+                q.remove(i);
+            }
+            if debug && now.saturating_sub(flow.started_at) <= RDP_FAIL_MAX_SECS
+                && flow.bytes < RDP_FAIL_MAX_BYTES
+            {
+                events.push(TrafficEvent::DebugLine(format!(
+                    "[NPCAP] close proto=rdp client={ip}:{client} reason=transport_close"
+                )));
+            }
+        } else if client_reset && now.saturating_sub(flow.started_at) <= RDP_FAIL_MAX_SECS {
+            push_failure(events, debug, Protocol::Rdp, ip, now, None, "port_scan_rst");
         }
     }
 
@@ -2552,7 +2556,7 @@ mod tests {
     }
 
     #[test]
-    fn detects_rdp_tls_fatal_alert_and_quick_rst_vs_normal_session() {
+    fn detects_rdp_tls_fatal_alert_but_not_quick_rst_or_normal_session() {
         let mut a = full_analyzer();
         let srv = Ipv4Addr::new(10, 0, 0, 20);
         let cli_alert = Ipv4Addr::new(203, 0, 113, 10);
@@ -2576,10 +2580,7 @@ mod tests {
         let hs2 = build_ipv4_tcp(cli_rst, srv, 40002, 3389, TCP_ACK, &[0x03, 0x00, 0x00, 0x13]);
         assert!(a.inspect_ip_packet(&hs2, 401, false).is_empty());
         let rst2 = build_ipv4_tcp(srv, cli_rst, 3389, 40002, TCP_RST | TCP_ACK, b"");
-        assert_eq!(
-            first_failure(a.inspect_ip_packet(&rst2, 405, false)),
-            Some((Protocol::Rdp, IpAddr::V4(cli_rst), None))
-        );
+        assert!(first_failure(a.inspect_ip_packet(&rst2, 405, false)).is_none());
 
         // Case 3: Normal RDP session (>16 KiB transferred or >15s duration) does NOT trigger
         let syn3 = build_ipv4_tcp(cli_long, srv, 40003, 3389, TCP_SYN, b"");
@@ -2826,14 +2827,37 @@ mod tests {
     }
 
     #[test]
-    fn detects_rdp_client_abort_and_tcp_syn_port_scanners() {
+    fn short_rdp_reconnects_across_addresses_do_not_accumulate_syn_bursts() {
+        let mut a = full_analyzer();
+        let srv = Ipv4Addr::new(192, 168, 90, 201);
+        for i in 0..8u16 {
+            let client = Ipv4Addr::new(192, 168, 90, if i % 2 == 0 { 194 } else { 1 });
+            let port = 50000 + i;
+            let at = 100 + u64::from(i) * 3;
+            let syn = build_ipv4_tcp(client, srv, port, 3389, TCP_SYN, b"");
+            let data = build_ipv4_tcp(client, srv, port, 3389, TCP_ACK, b"rdp");
+            let flags = if i % 4 < 2 { TCP_FIN } else { TCP_RST };
+            let end = if i % 2 == 0 {
+                build_ipv4_tcp(client, srv, port, 3389, flags, b"")
+            } else {
+                build_ipv4_tcp(srv, client, 3389, port, flags, b"")
+            };
+            for packet in [syn, data, end] {
+                assert!(first_failure(a.inspect_ip_packet(&packet, at, true)).is_none());
+            }
+        }
+        assert!(a.rdp_flows.is_empty());
+    }
+
+    #[test]
+    fn ignores_rdp_client_abort_but_detects_tcp_syn_port_scanners() {
         let mut a = full_analyzer();
         let srv = Ipv4Addr::new(10, 0, 0, 20);
         let scanner1 = Ipv4Addr::new(203, 0, 113, 91);
         let scanner2 = Ipv4Addr::new(203, 0, 113, 92);
         let legit = Ipv4Addr::new(203, 0, 113, 93);
 
-        // 1) Client-aborted RDP probe with mstshash username -> client_abort
+        // 1) A client reset with mstshash alone is not proof of failure.
         let syn = build_ipv4_tcp(scanner1, srv, 51001, 3389, TCP_SYN, b"");
         assert!(first_failure(a.inspect_ip_packet(&syn, 2000, true)).is_none());
         let x224 = build_ipv4_tcp(
@@ -2846,10 +2870,7 @@ mod tests {
         );
         assert!(first_failure(a.inspect_ip_packet(&x224, 2001, true)).is_none());
         let cli_rst = build_ipv4_tcp(scanner1, srv, 51001, 3389, TCP_RST, b"");
-        assert_eq!(
-            first_failure(a.inspect_ip_packet(&cli_rst, 2002, true)),
-            Some((Protocol::Rdp, IpAddr::V4(scanner1), Some("scanner".into())))
-        );
+        assert!(first_failure(a.inspect_ip_packet(&cli_rst, 2002, true)).is_none());
 
         // 2) Zero-payload SYN + client RST -> port_scan_rst
         let syn2 = build_ipv4_tcp(scanner1, srv, 51002, 3389, TCP_SYN, b"");

@@ -227,6 +227,7 @@ pub fn start_background_worker(state: Arc<AppState>) {
 
             loop {
                 let now = now_secs();
+                state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).expire(now);
 
                 // 1. Fleet monitoring & alerts
                 run_monitor_tick(&state, &mut alert_cooldowns, now);
