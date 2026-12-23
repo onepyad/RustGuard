@@ -91,6 +91,7 @@ fn allowed(event: &str, name: &str, value: &str) -> bool {
                 ("heartbeat", "desired" | "packets")
                     | ("update_general", "poll_secs" | "retention_secs")
                     | ("central_sync", "lists_rev" | "policy_rev" | "events")
+                    | ("time_sync", "code")
                     | ("configure_central", "sync_secs")
                     | ("seed_local_allowlist", "count")
                     | ("import_list", "added" | "invalid")
@@ -134,6 +135,8 @@ fn sanitize(ts: &str, message: &str) -> Option<String> {
             | "service_loop_error"
             | "central_sync"
             | "central_sync_error"
+            | "time_sync"
+            | "time_sync_error"
             | "heartbeat"
             | "autodiscovery"
             | "configure"
@@ -232,7 +235,7 @@ impl Routine {
             (&mut self.heartbeat, message, None)
         } else {
             match body.split_ascii_whitespace().next() {
-                Some("central_sync" | "central_sync_error") => self.sync = None,
+                Some("central_sync" | "central_sync_error" | "time_sync" | "time_sync_error") => self.sync = None,
                 Some("service_start" | "service_stop" | "configure_central" | "mode_change") => {
                     *self = Self::default()
                 }

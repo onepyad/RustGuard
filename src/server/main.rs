@@ -8,6 +8,7 @@ mod db;
 mod diagnostics;
 mod health;
 mod http;
+mod time_sync;
 
 use anyhow::Result;
 use clap::Parser;
@@ -440,7 +441,8 @@ mod tests {
         upload["health"] = json!({
             "sent_ms": received_ms - 610_000,
             "clock_offset_ms": -610_000, "rtt_ms": 83, "network_ms": 75,
-            "successes": 1, "failures": 0, "consecutive_failures": 0, "sync_secs": 30
+            "successes": 1, "failures": 0, "consecutive_failures": 0, "sync_secs": 30,
+            "time_sync": {}
         });
         upload["diagnostic_report"] = json!({"id":job["id"],"report":{
             "from":job["from"],"to":job["to"],"version":"0.5.6","debug_enabled":true,
@@ -460,6 +462,31 @@ mod tests {
         assert_eq!(measured["rtt_ms"], 83);
         assert_eq!(measured["network_ms"], 75);
         assert_eq!(measured["p95_rtt_ms"], 83);
+        assert_eq!(measured["time_sync"]["phase"], "idle");
+        let resync = format!("{health_url}/{agent_a_id}/resync");
+        let resync_all = format!("{health_url}/resync-all");
+        let trigger = ("X-RustGuard-Action", "resync-time");
+        let allowed = [auth_hdr[0], trigger];
+        assert_eq!(send_http(addr,"POST",&resync_all,&[trigger],Some("{}")).status,401);
+        assert_eq!(send_http(addr,"POST",&resync,&auth_hdr,Some("{}")).status,400);
+        assert_eq!(send_http(addr,"POST",&resync,&allowed,Some(r#"{"server":"outside"}"#)).status,400);
+        assert_eq!(send_http(addr,"POST",&resync,&allowed,Some("{}")).json()["queued"],1);
+        let group = send_http(addr,"POST",&resync_all,&allowed,Some("{}")).json();
+        assert_eq!(group["pending"],1);
+        assert_eq!(group["unsupported"],1);
+        let delivery = send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(&compressed)).json();
+        let receipt = delivery["time_sync_job"].as_str().unwrap();
+        assert_eq!(receipt.len(),32);
+        upload["health"]["time_sync"] = json!({"job":receipt,"phase":"done","code":0});
+        let reply = send_http(addr,"POST","/api/v1/agent/sync",&[headers[0]],Some(&upload.to_string())).json();
+        assert_eq!(reply["ok"],true);
+        assert!(reply.get("time_sync_job").is_none());
+        let done = send_http(addr,"GET",health_url,&auth_hdr,None);
+        assert!(!done.body.contains(receipt));
+        let done = done.json();
+        let finished = done["agents"].as_array().unwrap().iter().find(|row|row["id"]==agent_a_id).unwrap();
+        assert_eq!(finished["time_sync"]["phase"],"done");
+        assert_eq!(finished["status"],"critical");
         assert!(rows.iter().any(|row| row["id"] != agent_a_id && row["rtt_ms"].is_null()));
         assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["gzip_bytes"], compressed.len());
         assert!(uploaded.json().get("diagnostic_job").is_none());

@@ -188,6 +188,8 @@ struct TimedSync {
     response: crate::db::AgentSyncResponse,
     #[serde(skip_serializing_if = "Option::is_none")]
     diagnostic_job: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    time_sync_job: Option<String>,
     received_ms: u64,
     sent_ms: u64,
 }
@@ -219,7 +221,7 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
         Err(e) => return HttpResponse::error(400, format!("invalid JSON payload: {e}")),
     };
 
-    let (result, cb_alert) = {
+    let (result, cb_alert, time_sync_job) = {
         let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
         let agent = match db.find_agent_by_token(token) {
             Ok(Some(a)) => a,
@@ -247,7 +249,14 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
         } else {
             None
         };
-        (res, alert)
+        let time_sync_job = if res.is_ok() {
+            crate::time_sync::exchange(&db, agent.id, &payload.health["time_sync"], now_secs())
+                .unwrap_or_else(|e| {
+                    eprintln!("time sync exchange failed for agent {}: {e}", agent.id);
+                    None
+                })
+        } else { None };
+        (res, alert, time_sync_job)
     };
 
     if let Some((settings, reason)) = cb_alert {
@@ -266,6 +275,7 @@ fn handle_agent_sync(state: &AppState, req: &HttpRequest) -> HttpResponse {
             HttpResponse::json(200, &TimedSync {
                 response: resp,
                 diagnostic_job: job,
+                time_sync_job,
                 received_ms,
                 sent_ms: unix_millis(),
             })
@@ -406,6 +416,11 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
                 Err(_) => HttpResponse::error(500, "Не удалось получить состояние агентов"),
             }
         }
+        ("POST", ["health", "resync-all"]) => admin_time_sync(state, req, &user, None),
+        ("POST", ["health", id, "resync"]) => match id.parse::<i64>() {
+            Ok(id) if id > 0 => admin_time_sync(state, req, &user, Some(id)),
+            _ => HttpResponse::error(400, "invalid agent id"),
+        },
         (_, ["diagnostics"] | ["diagnostics", _]) => {
             let now = now_secs();
             let ids = if method == "POST" {
@@ -733,6 +748,19 @@ fn admin_refresh_feed(state: &AppState, id_str: &str) -> HttpResponse {
         Ok(Some(feed)) => HttpResponse::json(200, &json!({ "ok": true, "feed": feed })),
         Ok(None) => HttpResponse::error(404, "feed not found"),
         Err(e) => HttpResponse::error(500, e.to_string()),
+    }
+}
+
+fn admin_time_sync(state: &AppState, req: &HttpRequest, user: &SessionUser, agent: Option<i64>) -> HttpResponse {
+    if req.header("x-rustguard-action") != Some("resync-time")
+        || serde_json::from_slice::<serde_json::Value>(&req.body).ok() != Some(json!({}))
+    {
+        return HttpResponse::error(400, "invalid time sync request");
+    }
+    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    match crate::time_sync::queue(&db, agent, &user.username, now_secs()) {
+        Ok(result) => HttpResponse::json(200, &result),
+        Err(e) => HttpResponse::error(400, e.to_string()),
     }
 }
 

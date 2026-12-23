@@ -4,6 +4,7 @@ use std::path::Path;
 mod actions;
 mod central;
 mod sync_health;
+mod time_sync;
 mod cli;
 mod collectors;
 mod config;

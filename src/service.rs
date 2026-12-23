@@ -336,7 +336,7 @@ fn start_type_label(start_type: ServiceStartType) -> &'static str {
     }
 }
 
-fn wait_for_state(service: &Service, target: ServiceState, timeout: Duration) -> bool {
+pub(crate) fn wait_for_state(service: &Service, target: ServiceState, timeout: Duration) -> bool {
     let start = Instant::now();
     while start.elapsed() < timeout {
         if let Ok(st) = service.query_status()
@@ -822,6 +822,7 @@ fn run(
         log_path.clone(),
     );
     if scm {
+        control.time_sync = Some(crate::time_sync::TimeSync::default());
         // A broken updater must not interrupt firewall protection.
         match crate::service_update::Updater::open(&db, clock()?) {
             Ok(updater) => control.updater = Some(updater),

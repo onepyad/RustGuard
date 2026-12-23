@@ -112,6 +112,10 @@ a { color: var(--accent); text-decoration: none; }
 .health { font-variant-numeric: tabular-nums; }
 .health td { min-width:115px; padding-block:15px; }
 .health td:nth-child(2) { min-width:185px; max-width:295px; }
+.health td:nth-child(4) { min-width:165px; }
+.health .panel-head { flex-wrap:wrap; gap:10px; }
+.health .sync-time { margin-top:8px; max-width:100%; white-space:normal; }
+.health button:disabled { opacity:.55; cursor:default; }
 .health .small { margin-top:4px; }
 .health td, .health .kpi-sub { overflow-wrap:anywhere; }
 .health .panel-body { border-top:1px solid var(--border); line-height:1.55; }
@@ -948,6 +952,8 @@ async function loadCurrentView(silent = false) {
 
 // --- Agent health ---
 let healthRequest = 0;
+let healthAgents = [];
+let timeSyncSubmitting = false;
 async function loadHealth(silent) {
   const request = ++healthRequest;
   const content = document.getElementById('main-content');
@@ -955,11 +961,61 @@ async function loadHealth(silent) {
   try {
     const data = await api('/api/v1/admin/health', {cache:'no-store'});
     if (state.view !== 'health' || request !== healthRequest) return;
+    healthAgents = data.agents || [];
     content.innerHTML = healthHtml(data);
   } catch (e) {
     if (state.view !== 'health' || request !== healthRequest) return;
     content.innerHTML = '<div class="alert alert-red" role="alert">Не удалось обновить состояние агентов. ' + esc(e.message) + '</div>';
   }
+}
+
+function canResync(agent) {
+  return ['idle','done','failed','expired'].includes(agent.time_sync?.phase);
+}
+
+async function requestTimeSync(id = null) {
+  if (state.view !== 'health' || timeSyncSubmitting) return;
+  const targets = healthAgents.filter(a => canResync(a) && (id === null || a.id === id));
+  if (!targets.length) return;
+  const scope = id === null ? 'на всех доступных клиентах ('+targets.length+')'
+    : 'на клиенте «'+(targets[0].name || targets[0].hostname || '№'+id)+'»';
+  const offline = targets.filter(a => !a.online).length;
+  const detail = offline ? '\nСейчас без связи — '+offline+'. Они получат запрос, если подключатся за это время.' : '';
+  if (!confirm('Синхронизировать время '+scope+'?\n\nWindows Time запустится при необходимости и запросит время у настроенного источника. Часы могут измениться сразу, в том числе на контроллере домена.\n\nСрок доставки задания — 15 минут.'+detail)) return;
+  timeSyncSubmitting = true;
+  document.querySelectorAll('.health [data-time-sync]').forEach(b => b.disabled = true);
+  try {
+    const path = id === null ? 'resync-all' : id+'/resync';
+    const result = await api('/api/v1/admin/health/'+path, {
+      method:'POST', headers:{'Content-Type':'application/json','X-RustGuard-Action':'resync-time'},
+      body:'{}'
+    });
+    toast('В очереди — '+result.queued+(result.pending ? ' · уже выполняются — '+result.pending : '')
+      +(result.unsupported ? ' · не поддерживают — '+result.unsupported : ''));
+  } catch (e) {
+    toast('Не удалось подтвердить отправку. '+e.message);
+  } finally {
+    timeSyncSubmitting = false;
+    if (state.view === 'health') await loadHealth(true);
+  }
+}
+
+function timeSyncControl(a) {
+  const t = a.time_sync;
+  if (!t) return '<div class="small muted">Для синхронизации нужна служба 0.5.10+ и HTTPS</div>';
+  const pending = {queued:'В очереди',sent:'Отправлено',running:'Windows Time работает'};
+  const winCode = t.code >>> 0;
+  const code = (winCode >>> 16) === 0x8007 ? (winCode & 0xffff) : winCode;
+  const issue = ({5:'Нет прав',1058:'Служба отключена',1060:'Служба не установлена',
+    1062:'Служба остановлена',1223:'Служба агента перезапущена',1460:'Истекло время ожидания'})[code] || 'Ошибка Windows Time';
+  const text = t.phase === 'done' ? 'Команда выполнена' + (a.clock_measured_at > t.finished_at ? '' : ' · ждём замер')
+    : t.phase === 'failed' ? issue+' (0x'+winCode.toString(16).padStart(8,'0').toUpperCase()+')'
+    : t.phase === 'expired' ? 'Нет подтверждения за 15 мин' : pending[t.phase] || '';
+  const colour = ['failed','expired'].includes(t.phase) ? 'var(--red)' : 'var(--muted)';
+  return `<div><button class="btn btn-sm sync-time" data-time-sync onclick="requestTimeSync(${a.id})"
+    ${!canResync(a) || timeSyncSubmitting?'disabled':''}>Синхронизировать время</button></div>`
+    + (text ? `<div class="small" style="color:${colour}">${esc(text)}</div>
+      <div class="small muted">${esc(fmtTime(t.finished_at || t.requested_at))} · ${esc(t.requested_by)}</div>` : '');
 }
 
 function healthDuration(ms, signed = false) {
@@ -1015,7 +1071,7 @@ function healthHtml({agents = [], now}) {
       `<span title="${esc(fmtTime(a.last_seen_at))}">${a.last_seen_at?age(a.last_seen_at):'Ещё не подключался'}</span>`
         + hint('Интервал ' + seconds(a.sync_secs)) + hint('Макс. пауза за 24 ч ' + seconds(a.max_gap_secs)),
       `<b title="${esc(fmtTime(a.clock_measured_at))}">${healthDuration(a.clock_offset_ms,true)}</b>`
-        + hint(a.clock_measured_at ? age(a.clock_measured_at) : 'Нет замера'),
+        + hint(a.clock_measured_at ? age(a.clock_measured_at) : 'Нет замера') + timeSyncControl(a),
       `<span title="${esc(measured)}">${healthDuration(a.rtt_ms)}</span>` + hint('Сеть ' + healthDuration(a.network_ms))
         + hint(age(a.measured_at)),
       healthDuration(a.p95_rtt_ms) + hint('Замеров ' + esc(a.samples_24h ?? 0)),
@@ -1031,9 +1087,13 @@ function healthHtml({agents = [], now}) {
       ${peak('Максимальный P95 онлайн за 24 ч','p95_rtt_ms',2000,10000)}
     </div>
     <div class="panel">
-      <div class="panel-head"><h3>Состояние по степени риска</h3><span class="small muted">Обновлено ${esc(fmtTime(now))}</span></div>
+      <div class="panel-head"><h3>Состояние по степени риска</h3><span class="small muted">Обновлено ${esc(fmtTime(now))}</span>
+        <button class="btn btn-primary" data-time-sync onclick="requestTimeSync()"
+          ${timeSyncSubmitting || !rows.some(canResync)?'disabled':''}>Синхронизировать время на всех</button>
+      </div>
       ${body ? `<div class="table-wrap"><table><thead><tr>${columns.map(c=>'<th scope="col">'+c+'</th>').join('')}</tr></thead><tbody>${body}</tbody></table></div>` : '<div class="panel-body muted">Добавьте первый сервер в разделе «Серверы Windows».</div>'}
       <div class="panel-body small muted">
+        <b>Синхронизация.</b> Windows Time использует настроенный источник. После выполнения команды проверьте свежий сдвиг часов. Коррекция может идти постепенно.<br>
         <b>Часы.</b> Знак «+» означает, что клиент спешит относительно центра, «−» — отстаёт. Предупреждение от 30 с, критический сдвиг от 5 мин. Проверьте синхронизацию времени на обеих машинах.<br>
         <b>Обмен.</b> Агент передаёт длительность предыдущего запроса при следующей синхронизации. Под значением указано, когда центр получил замер. Оценка сети исключает время обработки центром. P95 — время, в которое укладывается 95% измерений за сутки. Предупреждение от 2 с, критическая задержка от 10 с.<br>
         <b>Данные.</b> Пауза между обращениями включает плановый интервал. Счётчики клиента обнуляются при перезапуске службы. Прочерк означает отсутствие данных.

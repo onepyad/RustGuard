@@ -649,6 +649,7 @@ impl ServerDb {
             conn.execute("ALTER TABLE agents ADD COLUMN firewall_enabled INTEGER", [])?;
         }
         crate::health::migrate(&conn)?;
+        crate::time_sync::migrate(&conn)?;
         let db = Self { conn };
         // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
         let tx = db.conn.unchecked_transaction()?;
@@ -1026,6 +1027,7 @@ impl ServerDb {
     }
 
     pub fn rotate_agent_token(&self, id: i64, now: u64) -> Result<Option<(AgentView, String)>> {
+        let tx = self.conn.unchecked_transaction()?;
         let token = crypto::random_hex(32);
         let token_hash = crypto::hash_token(&token);
         let changed = self.conn.execute(
@@ -1035,6 +1037,8 @@ impl ServerDb {
         if changed == 0 {
             return Ok(None);
         }
+        tx.execute("DELETE FROM time_sync WHERE agent_id=?1", [id])?;
+        tx.commit()?;
         let view = self
             .get_agent(id, now)?
             .ok_or_else(|| anyhow!("agent disappeared after token rotation"))?;

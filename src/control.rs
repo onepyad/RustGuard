@@ -27,6 +27,7 @@ struct PendingSync {
 
 pub struct Control {
     pub(crate) updater: Option<crate::service_update::Updater>,
+    pub(crate) time_sync: Option<crate::time_sync::TimeSync>,
     mode: Mode,
     mode_overridden: bool,
     debug: bool,
@@ -160,6 +161,7 @@ impl Control {
             central_deny_count: 0,
             server_sharing: None,
             updater: None,
+            time_sync: None,
             published_bans: None,
             last_sync_attempt: None,
             pending_sync: None,
@@ -421,6 +423,9 @@ impl Control {
         if !self.central.enabled {
             return false;
         }
+        if self.time_sync.as_ref().is_some_and(|t| t.finished()) {
+            return true;
+        }
         match self.last_sync_attempt {
             None => true,
             Some(last) => last.elapsed() >= Duration::from_secs(self.central.sync_secs),
@@ -428,6 +433,16 @@ impl Control {
     }
 
     pub fn tick_updates(&mut self, db: &Store, now: u64) {
+        if let Some(task) = &mut self.time_sync {
+            match task.poll(db) {
+                Ok(None) => {}
+                Ok(Some(code)) => {
+                    self.audit(&format!("time_sync code={code}"));
+                    self.last_sync_attempt = None;
+                }
+                Err(e) => self.audit(&format!("time_sync_error error={e:#}")),
+            }
+        }
         let Some(updater) = &mut self.updater else { return };
         match updater.tick(db, now) {
             Ok(false) => return,
@@ -941,6 +956,9 @@ impl Control {
 
         let cfg = self.central.clone();
         let health = self.sync_health;
+        let time_sync = self.time_sync.as_ref()
+            .filter(|_| cfg.url.trim().starts_with("https://"))
+            .map(|task| task.report());
         let job = self.diagnostic_job.clone();
         let log = self.audit_log.clone();
         let debug = self.is_debug();
@@ -948,6 +966,13 @@ impl Control {
             .name("rustguard-central".into())
             .spawn(move || {
                 let mut payload = payload;
+                let report = || {
+                    let mut data = health.report(cfg.sync_secs);
+                    if let Some(task) = &time_sync {
+                        data["time_sync"] = task.clone();
+                    }
+                    data
+                };
                 if let Some(job) = job
                     && let (Some(id), Some(from), Some(to)) = (
                         job["id"].as_str(), job["from"].as_u64(), job["to"].as_u64()
@@ -955,23 +980,23 @@ impl Control {
                     && id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit())
                     && from < to && to - from <= 168 * 3600 && now.abs_diff(to) <= 3600
                 {
-                    let report = crate::diagnostics::collect(log.as_deref(), debug, from, to);
+                    let diagnostics = crate::diagnostics::collect(log.as_deref(), debug, from, to);
                     if job["gzip"] == true {
-                        payload["health"] = health.report(cfg.sync_secs);
-                        payload["diagnostic_report"] = json!({"id": id, "report": report});
+                        payload["health"] = report();
+                        payload["diagnostic_report"] = json!({"id": id, "report": diagnostics});
                         if let Ok(bytes) = guard_core::diagnostic_wire::gzip_sync(&mut payload) {
                             return crate::central::send_sync(&cfg, bytes, true);
                         }
                         payload.as_object_mut().unwrap().remove("diagnostic_report");
-                        payload["health"] = health.report(cfg.sync_secs);
+                        payload["health"] = report();
                         return crate::central::post_sync(&cfg, &payload);
                     }
                     let room = (2 * 1024 * 1024_usize).saturating_sub(serde_json::to_vec(&payload)?.len() + 768);
-                    if let Some(data) = guard_core::diagnostic_wire::encode(report, room, job["zlib"] == true) {
+                    if let Some(data) = guard_core::diagnostic_wire::encode(diagnostics, room, job["zlib"] == true) {
                         payload["diagnostic_report"] = json!({"id": id, "report": data});
                     }
                 }
-                payload["health"] = health.report(cfg.sync_secs);
+                payload["health"] = report();
                 crate::central::post_sync(&cfg, &payload)
             })?;
         self.sync_id += 1;
@@ -1022,6 +1047,18 @@ impl Control {
             }
         }
         self.sync_health.success(sample);
+        if response["ok"] == true && self.central.url.trim().starts_with("https://")
+            && let Some(task) = &mut self.time_sync {
+            let job = response["time_sync_job"].as_str();
+            match task.receive(&m.db, job) {
+                Ok(true) => {
+                    self.last_sync_attempt = None;
+                    if job.is_some() { self.audit("time_sync requested"); }
+                }
+                Ok(false) => {}
+                Err(e) => self.audit(&format!("time_sync_error error={e:#}")),
+            }
+        }
         self.audit(&format!(
             "central_sync ok lists_rev={} policy_rev={} events={}",
             self.central_state.lists_revision,
@@ -1895,6 +1932,9 @@ impl Control {
                 }
                 if identity_changed {
                     self.sync_health = Default::default();
+                    if let Some(task) = &mut self.time_sync {
+                        *task = Default::default();
+                    }
                     // A snapshot from the previous tenant must not be used by the new one.
                     m.db.replace_central_lists(&[], &BTreeMap::new(), &BTreeMap::new())?;
                     self.server_sharing = None;

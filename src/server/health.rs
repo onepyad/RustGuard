@@ -249,7 +249,12 @@ pub fn snapshot(db: &ServerDb, now: u64) -> Result<Value> {
     let agents = db
         .list_agents(now)?
         .into_iter()
-        .map(|a| Ok(Window::read(db, a.id, now)?.view(a, now)))
+        .map(|a| {
+            let id = a.id;
+            let mut view = Window::read(db, id, now)?.view(a, now);
+            view["time_sync"] = crate::time_sync::status(db, id, now)?;
+            Ok(view)
+        })
         .collect::<Result<Vec<_>>>()?;
     Ok(json!({"now":now,"agents":agents}))
 }
