@@ -575,6 +575,25 @@ impl Store {
         deny: &BTreeMap<String, Option<u64>>,
         deny_networks: &BTreeMap<String, Option<u64>>,
     ) -> Result<()> {
+        self.write_central_lists(allow, deny, deny_networks, None)
+    }
+
+    pub fn apply_list_delta(&mut self, delta: &guard_core::sync_lists::Delta) -> Result<()> {
+        self.write_central_lists(
+            &delta.set.allow,
+            &delta.set.deny,
+            &delta.set.deny_networks,
+            Some(delta),
+        )
+    }
+
+    fn write_central_lists(
+        &mut self,
+        allow: &[String],
+        deny: &BTreeMap<String, Option<u64>>,
+        deny_networks: &BTreeMap<String, Option<u64>>,
+        patch: Option<&guard_core::sync_lists::Delta>,
+    ) -> Result<()> {
         let mut valid_allow = BTreeSet::new();
         for entry in allow {
             let net: guard_core::Network = entry
@@ -628,10 +647,24 @@ impl Store {
         let tx = self
             .0
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("DELETE FROM central_lists", [])?;
+        if let Some(delta) = patch {
+            let mut del = tx.prepare("DELETE FROM central_lists WHERE allow=?1 AND address=?2")?;
+            for (allow, addresses) in [(true, &delta.remove_allow), (false, &delta.remove_deny)] {
+                for address in addresses {
+                    let net: guard_core::Network = address
+                        .parse()
+                        .map_err(|e: &str| Error::ToSqlConversionFailure(e.into()))?;
+                    // Expired rows may already have been pruned by the client.
+                    del.execute(params![allow, net.to_string()])?;
+                }
+            }
+        } else {
+            tx.execute("DELETE FROM central_lists", [])?;
+        }
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO central_lists(allow, address, expires) VALUES(?1, ?2, ?3)",
+                "INSERT INTO central_lists(allow, address, expires) VALUES(?1, ?2, ?3)
+                 ON CONFLICT(allow,address) DO UPDATE SET expires=excluded.expires",
             )?;
             for net in &valid_allow {
                 stmt.execute(params![1i32, net, Option::<u64>::None])?;

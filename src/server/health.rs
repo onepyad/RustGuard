@@ -201,6 +201,18 @@ impl Window {
                 reasons.push(format!("Ошибок подряд перед восстановлением связи — {n}"));
             }
         }
+        if let Some(report) = &a.enforcement {
+            if a.mode == "enforce" && report.applied < a.desired_count {
+                critical = true;
+                reasons.push(format!(
+                    "Применено {} из {}",
+                    report.applied, a.desired_count
+                ));
+            }
+            if report.errors > 0 {
+                reasons.push(format!("Ошибки применения — {}", report.errors));
+            }
+        }
         if a.firewall_enabled == Some(false) {
             critical = true;
             reasons.push("Блокировка трафика отключена".into());
@@ -213,9 +225,12 @@ impl Window {
                 .iter()
                 .filter(|p| {
                     p["enabled"] == true
-                        && ["error", "capture_error"]
+                        && (["error", "capture_error"]
                             .iter()
                             .any(|k| p[*k].as_str().is_some_and(|s| !s.trim().is_empty()))
+                            || p["log_checks"]
+                                .as_array()
+                                .is_some_and(|v| v.iter().any(|c| c["status"] == "error")))
                 })
                 .count();
             if errors > 0 {

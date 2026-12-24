@@ -2,6 +2,7 @@
 #![doc = include_str!("../README.md")]
 mod adapter;
 pub mod diagnostic_wire;
+pub mod sync_lists;
 mod network;
 mod policy;
 pub use adapter::{Firewall, Reconciler};

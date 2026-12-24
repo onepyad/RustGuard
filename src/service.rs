@@ -794,6 +794,12 @@ fn clock() -> Result<u64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())
 }
 
+// Do not advance the event-time clock past unprocessed records. Enforcement
+// uses wall time independently and always runs between bounded source batches.
+fn reconciliation_due(backlog: bool, elapsed: Duration, rescan: bool, sync_due: bool) -> bool {
+    !backlog || rescan || sync_due || elapsed >= Duration::from_millis(250)
+}
+
 fn run(
     path: &Path,
     rx: Receiver<()>,
@@ -843,7 +849,11 @@ fn run(
         let _ = control.discover_services(&mut m, true, true);
         let _ = m.db.mark_autodiscovery_done();
     }
-    let mut first = true;
+    // Restore dynamic filters before touching a potentially long event backlog.
+    if let Err(e) = control.update(&mut m, clock()?, true) {
+        append_audit_log(&log_path, &format!("initial_apply_error {e:#}"));
+    }
+    let mut last_apply = Instant::now();
     ready()?;
     append_audit_log(
         &log_path,
@@ -858,13 +868,14 @@ fn run(
     control.flush_diagnostics();
     let mut maintenance = clock()?.saturating_add(60);
     let mut last_loop_err: Option<(String, Instant)> = None;
-    let mut log_transient = |context: &str, err: &anyhow::Error| {
+    let mut log_transient = |control: &mut control::Control, context: &str, err: &anyhow::Error| {
         let msg = format!("{context}: {err:#}");
         let should_log = !matches!(
             &last_loop_err,
             Some((prev, at)) if prev == &msg && at.elapsed() < Duration::from_secs(60)
         );
         if should_log {
+            control.service_error(&msg);
             append_audit_log(&log_path, &format!("service_loop_error {msg}"));
             last_loop_err = Some((msg, Instant::now()));
         }
@@ -873,7 +884,7 @@ fn run(
         let now = match clock() {
             Ok(t) => t,
             Err(e) => {
-                log_transient("clock", &e);
+                log_transient(&mut control, "clock", &e);
                 if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
                     append_audit_log(&log_path, "service_stop reason=shutdown");
                     return Ok(());
@@ -889,7 +900,7 @@ fn run(
                 .retention
                 .saturating_add(control.sources.config.max_window_secs());
             if let Err(e) = m.db.prune(now.saturating_sub(keep), now) {
-                log_transient("prune", &e.into());
+                log_transient(&mut control, "prune", &e.into());
             }
             maintenance = now.saturating_add(60);
         }
@@ -899,7 +910,7 @@ fn run(
             match control.sources.poll(&mut m, now, rescan) {
                 Ok(v) => v,
                 Err(e) => {
-                    log_transient("poll", &e);
+                    log_transient(&mut control, "poll", &e);
                     false
                 }
             }
@@ -907,7 +918,20 @@ fn run(
         if !full
             && let Err(e) = m.idle(now)
         {
-            log_transient("idle", &e);
+            log_transient(&mut control, "idle", &e);
+        }
+        if reconciliation_due(
+            full,
+            last_apply.elapsed(),
+            rescan,
+            control.central_sync_due(),
+        ) {
+            let at = clock().unwrap_or(now);
+            if let Err(e) = control.update(&mut m, at, rescan) {
+                log_transient(&mut control, "update", &e);
+            }
+            last_apply = Instant::now();
+            control.maybe_sync_central(&mut m, at);
         }
         if full {
             control.flush_diagnostics();
@@ -915,7 +939,6 @@ fn run(
                 append_audit_log(&log_path, "service_stop reason=shutdown");
                 return Ok(());
             }
-            first |= rescan;
             for _ in 0..16 {
                 match server.pump_activity(|q| match q {
                     cli::Request::Status
@@ -931,18 +954,13 @@ fn run(
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
-                        log_transient("ipc_backlog", &e);
+                        log_transient(&mut control, "ipc_backlog", &e);
                         break;
                     }
                 }
             }
             continue;
         }
-        if let Err(e) = control.update(&mut m, now, first || rescan) {
-            log_transient("update", &e);
-        }
-        first = false;
-        control.maybe_sync_central(&mut m, now);
         let start = Instant::now();
         loop {
             let mut wake = false;
@@ -969,12 +987,12 @@ fn run(
                     Ok(true) => {}
                     Ok(false) => break,
                     Err(e) => {
-                        log_transient("ipc", &e);
+                        log_transient(&mut control, "ipc", &e);
                         break;
                     }
                 }
             }
-            if wake || control.central_sync_due() {
+            if wake || control.central_sync_due() || control.backend_retry_due() {
                 break;
             }
             let interval = Duration::from_secs(control.poll_secs());
@@ -1000,6 +1018,23 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sustained_backlog_cannot_starve_reconciliation_or_sync() {
+        let mut elapsed = Duration::ZERO;
+        let mut applied = Vec::new();
+        for batch in 1..=100 {
+            elapsed += Duration::from_millis(50);
+            if reconciliation_due(true, elapsed, false, false) {
+                applied.push(batch);
+                elapsed = Duration::ZERO;
+            }
+        }
+        assert_eq!(applied, (5..=100).step_by(5).collect::<Vec<_>>());
+        assert!(reconciliation_due(true, Duration::ZERO, false, true));
+        assert!(reconciliation_due(true, Duration::ZERO, true, false));
+        assert!(reconciliation_due(false, Duration::ZERO, false, false));
+    }
 
     #[test]
     fn safe_data_dir_guard_rejects_system_roots() {

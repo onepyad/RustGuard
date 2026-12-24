@@ -321,7 +321,7 @@ fn run_monitor_tick(
             pending_alerts.push((
                 fw_key,
                 "firewall_disabled",
-                format!("[RustGuard] На сервере «{display_name}» отключён брандмауэр Windows!"),
+                format!("[RustGuard] На сервере «{display_name}» недоступна фильтрация или отключён профиль Windows Firewall."),
             ));
         } else if agent.firewall_enabled == Some(true) || !settings.alert_on_firewall_off {
             alert_cooldowns.remove(&fw_key);

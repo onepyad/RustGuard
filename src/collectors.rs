@@ -73,6 +73,7 @@ pub struct Sources {
     pub config: Config,
     pub traffic: TrafficMonitor,
     errors: BTreeMap<Protocol, String>,
+    log_checks: BTreeMap<Protocol, Vec<Value>>,
     patterns: BTreeMap<Protocol, regex::Regex>,
     overridden: BTreeSet<Protocol>,
     stats: BTreeMap<Protocol, ProtocolStats>,
@@ -91,6 +92,7 @@ impl Sources {
             config: cfg.clone(),
             traffic: TrafficMonitor::new(),
             errors: BTreeMap::new(),
+            log_checks: BTreeMap::new(),
             patterns: BTreeMap::new(),
             overridden: cfg.overridden.clone(),
             stats: BTreeMap::new(),
@@ -244,6 +246,11 @@ impl Sources {
                         item["active_method"] = json!(self.traffic.active_method());
                         item["capture_error"] = json!(self.traffic.capture_error());
                     }
+                    if self.config.modules[&p].enabled
+                        && self.config.modules[&p].monitor_mode != MonitorMode::Traffic
+                    {
+                        item["log_checks"] = json!(self.log_checks.get(&p));
+                    }
                     item["events_seen"] = json!(stats.events_seen);
                     item["blocks_triggered"] = json!(stats.blocks_triggered);
                     item["last_event_at"] = json!(stats.last_event_at);
@@ -282,6 +289,8 @@ impl Sources {
         let exclusions = setting.parsed_exclusions().map_err(anyhow::Error::msg)?;
         let old_paths = old.all_paths();
         let new_paths = setting.all_paths();
+        next.log_checks = self.log_checks.clone();
+        next.log_checks.remove(&p);
         next.errors = self.errors.clone();
         next.errors.remove(&p);
         next.stats = self.stats.clone();
@@ -469,6 +478,22 @@ impl Sources {
         }))
     }
 
+    fn record_check(&mut self, p: Protocol, name: &str, result: &Result<Batch>, now: u64) {
+        let status = match result {
+            Err(_) => "error",
+            Ok(batch) if batch.source.is_empty() => "waiting",
+            Ok(batch) if batch.more => "backlog",
+            Ok(_) => "ok",
+        };
+        let error = result
+            .as_ref()
+            .err()
+            .map(|e| format!("{e:#}").chars().take(240).collect::<String>());
+        self.log_checks.entry(p).or_default().push(json!({
+            "name": name, "status":status, "checked_at":now, "error":error
+        }));
+    }
+
     pub fn poll(&mut self, m: &mut Monitor, now: u64, rescan: bool) -> Result<bool> {
         if !self.stats_hydrated {
             self.hydrate_stats(&m.db)?;
@@ -496,12 +521,15 @@ impl Sources {
                 }
                 continue;
             }
+            self.log_checks.remove(&p);
             let all_paths = s.all_paths();
             if p == Protocol::Rdp && all_paths.is_empty() {
                 let sec_prev = load_saved(&m.db, label(p))?;
                 let nla_prev = load_saved(&m.db, RDP_NLA_KEY)?;
                 let sec_res = event_batch(p, sec_prev.as_ref(), rescan);
                 let nla_res = rdp_nla_batch(nla_prev.as_ref(), rescan);
+                self.record_check(p, "Security", &sec_res, now);
+                self.record_check(p, "RDP NLA", &nla_res, now);
                 match (sec_res, nla_res) {
                     (Ok(sec_batch), Ok(nla_batch)) => {
                         self.errors.remove(&p);
@@ -542,7 +570,9 @@ impl Sources {
             if all_paths.is_empty() {
                 let key = label(p);
                 let previous = load_saved(&m.db, key)?;
-                let batch = match event_batch(p, previous.as_ref(), rescan) {
+                let result = event_batch(p, previous.as_ref(), rescan);
+                self.record_check(p, "Журнал Windows", &result, now);
+                let batch = match result {
                     Err(e) => {
                         self.errors.insert(p, format!("{e:#}"));
                         continue;
@@ -560,7 +590,9 @@ impl Sources {
                         format!("{}#{idx}", label(p))
                     };
                     let previous = load_saved(&m.db, &stream_key)?;
-                    match file_batch(p, path, self.patterns.get(&p), previous.as_ref(), now) {
+                    let result = file_batch(p, path, self.patterns.get(&p), previous.as_ref(), now);
+                    self.record_check(p, path, &result, now);
+                    match result {
                         Err(e) => {
                             path_errors.push(format!("{path}: {e:#}"));
                         }

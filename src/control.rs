@@ -16,6 +16,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "enforcement.rs"]
+mod enforcement;
+
 struct PendingSync {
     worker: std::thread::JoinHandle<Result<(Value, crate::sync_health::Sample)>>,
     max_seq: Option<u64>,
@@ -42,8 +45,11 @@ pub struct Control {
     trusted: Vec<Network>,
     firewall: Option<WindowsFirewall>,
     wfp: Option<crate::wfp::WfpBlocker>,
-    wfp_error: Option<String>,
-    wfp_logged: bool,
+    wfp_retry: enforcement::Retry,
+    fw_retry: enforcement::Retry,
+    wfp_active: bool,
+    update_error: Option<String>,
+    last_service_error: Option<(u64, String)>,
     fw_cleaned_for_wfp: bool,
     reconciler: Reconciler,
     applied_ips: BTreeSet<IpAddr>,
@@ -55,6 +61,7 @@ pub struct Control {
     last_firewall_errors: Vec<String>,
     central: CentralConfig,
     central_state: CentralSyncState,
+    list_cursor: Option<String>,
     central_allow_count: usize,
     central_deny_count: usize,
     server_sharing: Option<bool>,
@@ -116,19 +123,6 @@ fn default_example_path(p: Protocol) -> Option<&'static str> {
 
 impl Control {
     pub fn new(cfg: &Config) -> Result<Self> {
-        let firewall = if cfg.firewall == Mode::Observe {
-            None
-        } else {
-            Some(WindowsFirewall::new()?)
-        };
-        let (wfp, wfp_error) = if cfg.firewall == Mode::Enforce && !cfg!(test) {
-            match crate::wfp::WfpBlocker::new() {
-                Ok(blocker) => (Some(blocker), None),
-                Err(e) => (None, Some(format!("{e:#}"))),
-            }
-        } else {
-            (None, None)
-        };
         Ok(Self {
             mode: cfg.firewall,
             mode_overridden: false,
@@ -142,10 +136,13 @@ impl Control {
             audit_log: None,
             sources: crate::collectors::Sources::new(cfg)?,
             trusted: cfg.trusted.clone(),
-            firewall,
-            wfp,
-            wfp_error,
-            wfp_logged: false,
+            firewall: None,
+            wfp: None,
+            wfp_retry: Default::default(),
+            fw_retry: Default::default(),
+            wfp_active: false,
+            update_error: None,
+            last_service_error: None,
             fw_cleaned_for_wfp: false,
             reconciler: Reconciler::default(),
             applied_ips: BTreeSet::new(),
@@ -157,6 +154,7 @@ impl Control {
             last_firewall_errors: vec![],
             central: cfg.central.clone(),
             central_state: CentralSyncState::default(),
+            list_cursor: None,
             central_allow_count: 0,
             central_deny_count: 0,
             server_sharing: None,
@@ -361,6 +359,9 @@ impl Control {
                 }
             }
             self.last_collector_errors = current_errors.clone();
+            if let Some((p, e)) = self.last_collector_errors.iter().next() {
+                self.service_error(&format!("{p:?} · {e}"));
+            }
         }
 
         for outcome in self.sources.take_outcomes() {
@@ -452,7 +453,10 @@ impl Control {
                     report.phase, report.target.as_deref().unwrap_or("-"), report.error.as_deref().unwrap_or("-"));
                 self.audit(&msg);
             }
-            Err(e) => self.audit(&format!("service_update error={e:#}")),
+            Err(e) => {
+                self.audit(&format!("service_update error={e:#}"));
+                self.service_error(&format!("Обновление · {e:#}"));
+            }
         }
         self.last_sync_attempt = None;
     }
@@ -483,6 +487,7 @@ impl Control {
     fn sync_failure(&mut self, m: &mut Monitor, error: anyhow::Error) -> Value {
         self.sync_health.failure();
         let message = format!("{error:#}");
+        self.service_error(&format!("Синхронизация · {message}"));
         self.central_state.last_error = Some(message.clone());
         let _ = m.db.set_central_sync_state(&self.central_state);
         self.audit(&format!("central_sync_error error={message}"));
@@ -490,47 +495,21 @@ impl Control {
     }
 
     fn apply_mode(&mut self, m: &mut Monitor, next_mode: Mode) -> Result<()> {
-        let next_fw = match (next_mode, self.firewall.is_some()) {
-            (Mode::Observe, _) => None,
-            (Mode::Enforce | Mode::Cleanup, true) => None,
-            (Mode::Enforce | Mode::Cleanup, false) => Some(WindowsFirewall::new()?),
-        };
         m.db.set_mode_override(Some(mode_name(next_mode)))?;
-        if next_mode == Mode::Observe {
-            self.firewall = None;
+        if self.mode != next_mode {
             self.wfp = None;
-            self.wfp_error = None;
-            self.wfp_logged = false;
+            self.wfp_active = false;
+            self.wfp_retry = Default::default();
+            self.fw_retry = Default::default();
+            self.fw_cleaned_for_wfp = false;
+            self.firewall = None;
+            self.fw_profiles_cache = None;
+            self.last_firewall_errors.clear();
             self.reconciler = Reconciler::default();
             self.applied_ips.clear();
             self.applied_networks.clear();
             self.errors.clear();
-        } else {
-            if let Some(fw) = next_fw {
-                self.firewall = Some(fw);
-            }
-            if next_mode == Mode::Enforce {
-                if self.wfp.is_none() && !cfg!(test) {
-                    match crate::wfp::WfpBlocker::new() {
-                        Ok(blocker) => {
-                            self.wfp = Some(blocker);
-                            self.wfp_error = None;
-                            self.wfp_logged = true;
-                            self.audit("wfp_active");
-                        }
-                        Err(e) => {
-                            let msg = format!("{e:#}");
-                            self.wfp_error = Some(msg.clone());
-                            self.wfp_logged = true;
-                            self.audit(&format!("wfp_init_error err={msg}"));
-                        }
-                    }
-                }
-            } else {
-                self.wfp = None;
-                self.wfp_error = None;
-                self.wfp_logged = false;
-            }
+            self.update_error = None;
         }
         if let Some(sync) = &mut self.pending_sync {
             sync.obsolete = true;
@@ -561,6 +540,47 @@ impl Control {
         Ok(())
     }
 
+    // A cursor belongs to a successfully committed SQLite snapshot. It is
+    // deliberately volatile: after a crash/restart the server must send a baseline.
+    fn apply_remote_lists(&mut self, db: &mut Store, resp: &Value) -> Result<()> {
+        let revision = resp["lists_revision"]
+            .as_u64()
+            .context("missing list revision")?;
+        let cursor = resp["list_cursor"].as_str();
+        if let Some(key) = cursor {
+            ensure!(
+                key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
+                "invalid list cursor"
+            );
+        }
+        if !resp["list_delta"].is_null() {
+            let change: guard_core::sync_lists::Delta =
+                serde_json::from_value(resp["list_delta"].clone())?;
+            ensure!(
+                resp["lists"].is_null()
+                    && cursor.is_some()
+                    && self.list_cursor.as_deref() == Some(&change.base)
+                    && self.central_state.lists_revision == change.base_revision
+                    && revision > change.base_revision,
+                "list baseline mismatch"
+            );
+            db.apply_list_delta(&change)?;
+        } else if !resp["lists"].is_null() {
+            let full: guard_core::sync_lists::Snapshot =
+                serde_json::from_value(resp["lists"].clone())?;
+            db.replace_central_lists(&full.allow, &full.deny, &full.deny_networks)?;
+        } else {
+            ensure!(
+                revision == self.central_state.lists_revision
+                    && (cursor.is_none() || cursor == self.list_cursor.as_deref()),
+                "missing list changes"
+            );
+        }
+        self.central_state.lists_revision = revision;
+        self.list_cursor = cursor.map(str::to_owned);
+        Ok(())
+    }
+
     fn apply_central_response(
         &mut self,
         m: &mut Monitor,
@@ -581,49 +601,13 @@ impl Control {
             self.central_state.last_event_seq = self.central_state.last_event_seq.max(seq);
         }
 
-        if self.central.pull_lists {
-            if let Some(lists_obj) = resp.get("lists").and_then(Value::as_object) {
-                let mut allow = Vec::new();
-                if let Some(arr) = lists_obj.get("allow").and_then(Value::as_array) {
-                    for entry in arr {
-                        let s = entry
-                            .as_str()
-                            .context("central lists.allow contains non-string entry")?;
-                        allow.push(s.to_owned());
-                    }
-                }
-                let mut deny = BTreeMap::new();
-                if let Some(map) = lists_obj.get("deny").and_then(Value::as_object) {
-                    for (ip, exp) in map {
-                        let expiry = if exp.is_null() {
-                            None
-                        } else {
-                            Some(
-                                exp.as_u64()
-                                    .with_context(|| format!("invalid central deny expiry for {ip}"))?,
-                            )
-                        };
-                        deny.insert(ip.clone(), expiry);
-                    }
-                }
-                let mut deny_networks = BTreeMap::new();
-                if let Some(map) = lists_obj.get("deny_networks").and_then(Value::as_object) {
-                    for (cidr, exp) in map {
-                        let expiry = if exp.is_null() {
-                            None
-                        } else {
-                            Some(exp.as_u64().with_context(|| {
-                                format!("invalid central deny network expiry for {cidr}")
-                            })?)
-                        };
-                        deny_networks.insert(cidr.clone(), expiry);
-                    }
-                }
-                m.db.replace_central_lists(&allow, &deny, &deny_networks)?;
-            }
-            if let Some(rev) = resp.get("lists_revision").and_then(Value::as_u64) {
-                self.central_state.lists_revision = rev;
-            }
+        if self.central.pull_lists
+            && let Err(err) = self.apply_remote_lists(&mut m.db, resp)
+        {
+            // Keep the last working rules until a complete replacement is received.
+            self.list_cursor = None;
+            self.central_state.lists_revision = 0;
+            return Err(err);
         }
 
         if self.central.pull_settings {
@@ -899,7 +883,12 @@ impl Control {
                 .iter()
                 .filter(|ip| self.reconciler.is_applied(ip))
             {
-                if local.deny.contains_key(ip) || m.engine.ban_details().contains_key(ip) {
+                if local.deny.contains_key(ip)
+                    || m.engine
+                        .ban_details()
+                        .get(ip)
+                        .is_some_and(|b| b.until > now)
+                {
                     local_applied += 1;
                 }
                 if self.central.pull_lists && cloud.deny.contains_key(ip) {
@@ -924,8 +913,10 @@ impl Control {
             .clone()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| host.clone());
-        let firewall_enabled = if self.wfp.is_some() {
+        let firewall_enabled = if self.wfp_active {
             Some(true)
+        } else if self.mode == Mode::Enforce && self.firewall.is_none() {
+            Some(false)
         } else {
             self.query_fw_profiles().map(|(d, p, u)| d && p && u)
         };
@@ -937,9 +928,11 @@ impl Control {
             "updater": self.updater.as_ref().map(|u| u.report()),
             "mode": mode_name(self.mode),
             "firewall_enabled": firewall_enabled,
+            "enforcement": self.enforcement(),
             "desired_count": self.desired.len() + self.desired_networks.len(),
             "uptime_secs": self.started_at.elapsed().as_secs(),
             "lists_revision": self.central_state.lists_revision,
+            "list_cursor": self.central.pull_lists.then(|| self.list_cursor.as_deref().unwrap_or("")),
             "policy_revision": self.central_state.policy_revision,
             "protocols": self.sources.status(),
             "recent_events": recent_events,
@@ -1153,6 +1146,15 @@ impl Control {
     }
 
     pub fn update(&mut self, m: &mut Monitor, now: u64, rescan: bool) -> Result<()> {
+        let result = self.update_inner(m, now, rescan);
+        self.update_error = result.as_ref().err().map(|err| format!("{err:#}"));
+        if let Some(msg) = self.update_error.clone() {
+            self.service_error(&msg);
+        }
+        result
+    }
+
+    fn update_inner(&mut self, m: &mut Monitor, now: u64, rescan: bool) -> Result<()> {
         if self.geoip_cfg.mode != crate::geoip::GeoIpMode::Off {
             let active = m.engine.tracked_attempt_ips();
             for (ip, proto) in active {
@@ -1229,8 +1231,9 @@ impl Control {
         };
         self.desired = m
             .engine
-            .blocked()
+            .ban_details()
             .iter()
+            .filter_map(|(ip, b)| (b.until > now).then_some(ip))
             .chain(lists.deny.keys())
             .chain(central_deny.into_iter().flatten())
             .copied()
@@ -1249,132 +1252,7 @@ impl Control {
         self.sources.set_blocked_ips(&self.desired);
         m.engine.set_trusted(trusted);
         self.sources.sync_exclusions(&mut m.engine)?;
-        // 1. Primary kernel-level blocking via WFP (enforces independently of Windows Firewall & GPO).
-        let mut wfp_enforcing = false;
-        if self.mode == Mode::Enforce {
-            if self.wfp.is_none() && self.wfp_error.is_none() && !cfg!(test) {
-                match crate::wfp::WfpBlocker::new() {
-                    Ok(blocker) => {
-                        self.wfp = Some(blocker);
-                        self.wfp_error = None;
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        self.wfp_error = Some(msg);
-                    }
-                }
-            }
-            if !self.wfp_logged {
-                if self.wfp.is_some() {
-                    self.wfp_logged = true;
-                    self.audit("wfp_active");
-                } else if let Some(err) = self.wfp_error.clone() {
-                    self.wfp_logged = true;
-                    self.audit(&format!("wfp_init_error err={err}"));
-                }
-            }
-            if let Some(wfp) = &mut self.wfp {
-                match wfp.sync(&self.desired, &self.desired_networks) {
-                    Ok(()) => {
-                        wfp_enforcing = true;
-                        for &ip in self.desired.difference(&self.applied_ips) {
-                            let _ = crate::firewall::drop_active_tcp_connections(ip);
-                        }
-                        self.applied_ips = self.desired.clone();
-                        self.applied_networks = self.desired_networks.clone();
-                        self.reconciler = Reconciler::from_applied(self.applied_ips.clone());
-                        self.errors.clear();
-                        if !self.last_firewall_errors.is_empty() {
-                            self.last_firewall_errors.clear();
-                        }
-                        if self.wfp_error.is_some() {
-                            self.wfp_error = None;
-                            self.audit("wfp_sync_error_cleared");
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("{e:#}");
-                        if self.wfp_error.as_deref() != Some(msg.as_str()) {
-                            self.audit(&format!("wfp_sync_error err={msg}"));
-                            self.wfp_error = Some(msg);
-                        }
-                    }
-                }
-            }
-        } else if self.wfp.is_some() || self.wfp_error.is_some() {
-            self.wfp = None;
-            self.wfp_error = None;
-            self.wfp_logged = false;
-        }
-
-        // 2. When WFP is actively enforcing, remove any leftover RustGuard Windows Firewall rules once
-        //    so wf.msc stays clean and mpssvc COM overhead is eliminated. Otherwise (fallback or Cleanup),
-        //    reconcile via Windows Firewall batch rules.
-        if wfp_enforcing {
-            if !self.fw_cleaned_for_wfp {
-                if let Some(fw) = &mut self.firewall {
-                    let empty = BTreeSet::new();
-                    let empty_nets = BTreeSet::new();
-                    let mut tmp_ips = BTreeSet::new();
-                    let mut tmp_nets = BTreeSet::new();
-                    fw.invalidate_batch_cache();
-                    let errs = fw.sync_batched(&empty, &empty_nets, &mut tmp_ips, &mut tmp_nets);
-                    if errs.is_empty() {
-                        self.fw_cleaned_for_wfp = true;
-                        self.audit("firewall_rules_cleaned_wfp_primary");
-                    }
-                } else {
-                    self.fw_cleaned_for_wfp = true;
-                }
-            }
-        } else if let Some(fw) = &mut self.firewall {
-            self.fw_cleaned_for_wfp = false;
-            if rescan {
-                let (applied, applied_nets) = if self.mode == Mode::Cleanup {
-                    (fw.all_managed_ips()?, fw.all_managed_networks()?)
-                } else {
-                    (fw.inventory()?, fw.inventory_networks()?)
-                };
-                self.applied_ips = applied.clone();
-                self.applied_networks = applied_nets;
-                self.reconciler = Reconciler::from_applied(applied);
-                fw.invalidate_batch_cache();
-            }
-            let empty = BTreeSet::new();
-            let empty_nets = BTreeSet::new();
-            let target = if self.mode == Mode::Cleanup {
-                &empty
-            } else {
-                &self.desired
-            };
-            let target_networks = if self.mode == Mode::Cleanup {
-                &empty_nets
-            } else {
-                &self.desired_networks
-            };
-            self.errors = fw
-                .sync_batched(
-                    target,
-                    target_networks,
-                    &mut self.applied_ips,
-                    &mut self.applied_networks,
-                )
-                .into_iter()
-                .map(|(entry, e)| format!("{entry}: {e}"))
-                .collect();
-            self.reconciler = Reconciler::from_applied(self.applied_ips.clone());
-            if self.errors != self.last_firewall_errors {
-                if !self.errors.is_empty() {
-                    self.audit(&format!(
-                        "firewall_sync_error errors={}",
-                        self.errors.join("; ")
-                    ));
-                } else if !self.last_firewall_errors.is_empty() {
-                    self.audit("firewall_sync_error_cleared");
-                }
-                self.last_firewall_errors = self.errors.clone();
-            }
-        }
+        self.reconcile_filters(rescan);
         self.flush_diagnostics();
         if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(300) {
             self.last_heartbeat = Instant::now();
@@ -1427,9 +1305,10 @@ impl Control {
             "desired_count": self.desired.len() + self.desired_networks.len(),
             "firewall_errors": self.errors,
             "firewall_profiles": fw_profiles,
-            "wfp_active": self.wfp.is_some(),
+            "wfp_active": self.wfp_active,
+            "enforcement": self.enforcement(),
             "wfp_entries": self.wfp.as_ref().map_or(0, |w| w.rule_count()),
-            "wfp_error": self.wfp_error,
+            "wfp_error": self.wfp_retry.error,
             "geoip_db_ranges": self.geoip.len(),
             "central": {
                 "enabled": self.central.enabled,
@@ -1942,6 +1821,8 @@ impl Control {
                     self.central_state.last_error = None;
                     self.central_state.last_sync_at = None;
                     self.central_state.lists_revision = 0;
+                    self.list_cursor = None;
+                    self.last_service_error = None;
                     self.central_state.policy_revision = 0;
                     self.central_state.profile_revision = None;
                     m.db.set_central_sync_state(&self.central_state)?;
@@ -2116,6 +1997,60 @@ mod tests {
         let mut cfg = crate::load(std::path::Path::new("guard.example.toml"))?;
         cfg.firewall = Mode::Observe;
         Ok(cfg)
+    }
+
+    #[test]
+    fn list_changes_are_atomic_and_acknowledged_only_after_commit() -> Result<()> {
+        let mut c = Control::new(&observer_config()?)?;
+        let mut db = Store::open(std::path::Path::new(":memory:"))?;
+        let a = "a".repeat(32);
+        let b = "b".repeat(32);
+        c.apply_remote_lists(
+            &mut db,
+            &json!({"lists_revision":1,"list_cursor":a,
+            "lists":{"allow":["192.0.2.0/24"],"deny":{"198.51.100.8":100,"198.51.100.9":null}}}),
+        )?;
+        let mut patch = json!({"lists_revision":2,"list_cursor":b,
+            "list_delta":{"base":b,"base_revision":1,"remove_allow":["192.0.2.0/24"],
+                "remove_deny":["198.51.100.9","invalid"],"set":{"allow":[],"deny":{"198.51.100.8":200},
+                "deny_networks":{"203.0.113.0/24":null}}}});
+        assert!(c.apply_remote_lists(&mut db, &patch).is_err());
+        patch["list_delta"]["base"] = json!(a);
+        assert!(c.apply_remote_lists(&mut db, &patch).is_err());
+        let old = db.central_lists(50)?;
+        assert_eq!((old.allow.len(), old.deny.len()), (1, 2));
+        assert_eq!(c.central_state.lists_revision, 1);
+        assert_eq!(c.list_cursor.as_ref(), Some(&a));
+        patch["list_delta"]["remove_deny"] = json!(["198.51.100.9"]);
+        c.apply_remote_lists(&mut db, &patch)?;
+        let new = db.central_lists(150)?;
+        assert!(new.allow.is_empty());
+        assert_eq!((new.deny.len(), new.deny_networks.len()), (1, 1));
+        assert_eq!(c.list_cursor.as_ref(), Some(&b));
+        assert!(c.apply_remote_lists(&mut db, &patch).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn report_counts_unique_current_targets_and_redacts_credentials() -> Result<()> {
+        let mut c = Control::new(&observer_config()?)?;
+        c.central.token = "sensitive".into();
+        c.service_error("test sensitive");
+        c.mode = Mode::Enforce;
+        c.wfp_active = true;
+        c.desired.insert("198.51.100.8".parse()?);
+        c.desired.insert("198.51.100.9".parse()?);
+        c.applied_ips.insert("198.51.100.8".parse()?);
+        c.applied_ips.insert("198.51.100.7".parse()?);
+        c.desired_networks.insert("203.0.113.0/24".parse().unwrap());
+        c.applied_networks = c.desired_networks.clone();
+        c.errors.push("test failure".into());
+        let r = c.enforcement();
+        assert_eq!((r.applied, r.errors), (2, 1));
+        assert!(!r.last_error.unwrap().contains("sensitive"));
+        c.mode = Mode::Observe;
+        assert_eq!(c.enforcement().applied, 0);
+        Ok(())
     }
 
     #[test]

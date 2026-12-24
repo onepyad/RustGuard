@@ -355,6 +355,15 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .fleet-data { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px 22px; margin:0 0 17px; }
 .fleet-data dt { margin-bottom:3px; color:var(--muted); font-size:12px; }
 .fleet-data dd { margin:0; overflow-wrap:anywhere; }
+.fleet-sources { margin:0 0 16px; padding:0; list-style:none; container-type:inline-size; }
+.fleet-sources li { display:grid; grid-template-columns:minmax(0,1.4fr) minmax(0,1fr) minmax(0,1fr); gap:4px 16px; padding:9px 0; border-top:1px solid var(--border); overflow-wrap:anywhere; }
+.fleet-sources .source-error { grid-column:1/-1; }
+.fleet-expanded h4 { margin:0 0 6px; font-size:13px; font-weight:600; }
+.fleet .filter-count { font-variant-numeric:tabular-nums; }
+.fleet .failed { color:#ff9898; }
+@container (width < 560px) {
+  .fleet-sources li { grid-template-columns:minmax(0,1fr); }
+}
 .fleet-links { gap:8px; }
 .fleet-links .btn-danger { margin-left:auto; }
 .fleet-empty { padding:44px 20px; text-align:center; }
@@ -573,6 +582,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
       </div>
     </header>
     <div id="circuit-breaker-banner" class="cb-banner hidden" role="alert"></div>
+    <div id="stale-data" class="alert alert-amber hidden" role="alert"></div>
     <main class="content" id="main-content"></main>
   </div>
 </div>
@@ -785,6 +795,7 @@ const VIEW_TITLES = {
 document.querySelectorAll('.nav-btn').forEach(btn => {
   btn.addEventListener('click', () => {
     ++listRequest;
+    if (state.view!==btn.dataset.view) document.getElementById('main-content').textContent='Загрузка…';
     state.view = btn.dataset.view;
     document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b === btn));
     document.getElementById('view-title').textContent = VIEW_TITLES[state.view] || '';
@@ -804,6 +815,7 @@ function startTimer() {
     // Do not interrupt profile editing or open modals
     if (!document.getElementById('modal-root').classList.contains('hidden')) return;
     if (state.view === 'agents' && document.activeElement?.closest('.fleet-links')) return;
+    if (state.view === 'events' && document.querySelector('#events-filter-form:focus-within, #events-filter-form[data-editing]')) return;
     if (state.view === 'profiles' || state.view === 'settings'
       || (state.view === 'lists' && document.querySelector('#add-list-form[data-editing], #list-filter:focus-within, #list-filter[data-editing]'))
       || (state.view === 'feeds' && document.querySelector('#add-feed-form[data-editing]'))) return;
@@ -866,7 +878,10 @@ async function resetCircuitBreaker() {
   }
 }
 
+const lastRefresh = {};
 async function loadCurrentView(silent = false) {
+  const view=state.view;
+  const stale=document.getElementById('stale-data');
   try {
     if (state.view === 'dashboard') {
       const [overview, analytics] = await Promise.all([
@@ -903,6 +918,8 @@ async function loadCurrentView(silent = false) {
           && JSON.stringify(next) === JSON.stringify(state.lists)
           && (ag.agents || []).map(agentName).join('\n') === state.agents.map(agentName).join('\n')) {
         state.agents = ag.agents || [];
+        lastRefresh[view]=new Date().toLocaleTimeString('ru-RU');
+        stale.classList.add('hidden');
         return;
       }
       state.lists = next;
@@ -929,7 +946,7 @@ async function loadCurrentView(silent = false) {
         api('/api/v1/admin/events?' + params.toString()),
         api('/api/v1/admin/agents')
       ]);
-      if (state.view !== 'events') return;
+      if (state.view !== 'events' || (silent && document.querySelector('#events-filter-form:focus-within, #events-filter-form[data-editing]'))) return;
       state.events = ev.events || [];
       state.eventCountries = ev.countries;
       state.agents = ag.agents || [];
@@ -945,8 +962,16 @@ async function loadCurrentView(silent = false) {
       state.settings = s;
       renderSettings();
     }
+    if (state.view===view) {
+      lastRefresh[view]=new Date().toLocaleTimeString('ru-RU');
+      stale.classList.add('hidden');
+    }
   } catch (err) {
-    if (!silent) toast('Ошибка: ' + err.message);
+    if(state.view!==view) return;
+    stale.textContent='Данные не обновлены. '+(lastRefresh[view]?'Последнее обновление в '+lastRefresh[view]+'. ':'')+err.message;
+    stale.classList.remove('hidden');
+    const content=document.getElementById('main-content');
+    if(content.textContent==='Загрузка…') content.textContent='Повторите загрузку кнопкой «Обновить данные».';
   }
 }
 
@@ -1156,7 +1181,7 @@ function renderAnalyticsSection(a) {
     const d = new Date((Number(b.hour_ts) || 0) * 1000);
     const localHour = d.toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' });
     const localDay = d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit' });
-    const tip = `${localDay} ${localHour} — Событий: ${ev}, Блокировок: ${bl}`;
+    const tip = `${localDay} ${localHour} — Событий: ${ev}, Срабатываний: ${bl}`;
     return `<div class="chart-col" title="${esc(tip)}">
       <div class="chart-pair">
         <div class="chart-bar chart-bar-ev" style="height:${evH}%"></div>
@@ -1219,7 +1244,7 @@ function renderAnalyticsSection(a) {
 
   const blockedList = a.recent_blocked || [];
   const blockedHtml = blockedList.length
-    ? `<table><thead><tr><th>Время</th><th>IP-адрес</th><th>Страна</th><th>Сервер</th><th>Протокол</th><th>Логин</th><th>Блокировка до</th></tr></thead><tbody>${
+    ? `<table><thead><tr><th>Время</th><th>IP-адрес</th><th>Страна</th><th>Сервер</th><th>Протокол</th><th>Логин</th><th>Расчётный срок</th></tr></thead><tbody>${
         blockedList.map(b => `<tr>
           <td class="small muted">${esc(fmtTime(b.at))}</td>
           <td class="mono">${esc(b.ip)}</td>
@@ -1230,7 +1255,7 @@ function renderAnalyticsSection(a) {
           <td class="small muted">${b.until_at ? esc(fmtTime(b.until_at)) : 'Бессрочно'}</td>
         </tr>`).join('')
       }</tbody></table>`
-    : '<div class="panel-body muted small">Заблокированных IP пока нет</div>';
+    : '<div class="panel-body muted small">Срабатываний пока нет</div>';
 
   return `
     <div class="panel">
@@ -1238,7 +1263,7 @@ function renderAnalyticsSection(a) {
         <h3>Активность атак за 24 часа</h3>
         <div class="chart-legend">
           <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--accent)"></span>События (${esc(totalEv)})</span>
-          <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--red)"></span>Блокировки (${esc(totalBl)})</span>
+          <span class="chart-legend-item"><span class="chart-swatch" style="background:var(--red)"></span>Срабатывания (${esc(totalBl)})</span>
         </div>
       </div>
       <div class="chart-wrap">
@@ -1248,7 +1273,7 @@ function renderAnalyticsSection(a) {
     </div>
     <div class="panel">
       <div class="panel-head">
-        <h3>Последние заблокированные IP</h3>
+        <h3>Последние срабатывания по IP</h3>
         <button class="btn btn-sm" type="button" onclick="document.querySelector('.nav-btn[data-view=&quot;lists&quot;]')?.click()">Все списки →</button>
       </div>
       <div class="table-wrap">${blockedHtml}</div>
@@ -1305,9 +1330,10 @@ function renderDashboard() {
         <div class="kpi-sub">Онлайн / Всего (офлайн: ${esc(o.offline_agents)})</div>
       </div>
       <div class="kpi">
-        <div class="kpi-label">Блокировок за 24 часа</div>
+        <div class="kpi-label">Срабатываний за 24 часа</div>
         <div class="kpi-val" style="color:var(--red)">${esc(o.blocks_24h ?? 0)}</div>
-        <div class="kpi-sub">Правил применено по парку: ${esc(o.active_bans_fleet)}</div>
+        <div class="kpi-sub">Назначено ${esc(o.desired_bans_fleet ?? '—')} · Применено ${o.enforcement_reports?esc(o.active_bans_fleet):'—'} · Ошибок ${o.enforcement_reports?esc(o.enforcement_errors):'—'}</div>
+        ${o.enforcement_reports<o.online_agents?`<div class="kpi-sub">Без отчёта о применении · ${esc(o.online_agents-o.enforcement_reports)}</div>`:''}
       </div>
       <div class="kpi">
         <div class="kpi-label">Централизованные списки</div>
@@ -1377,14 +1403,31 @@ async function applyProfile(id, agentId = null) {
   } catch (e) { toast(e.message); }
 }
 
-function monitoring(a) {
-  const enabled = (a.protocols || []).filter(p=>p?.enabled);
-  const warnings = enabled.filter(p => p.error || p.capture_error);
-  const modes = new Set(enabled.map(p=>p.active_method).filter(Boolean));
-  const methods = [modes.has('npcap')?'Npcap':'', modes.has('raw_sockets')?'Raw Sockets':''].filter(Boolean).join(', ');
-  const info = enabled.map(p=>`${p.module} · ${p.error || p.capture_error || p.active_method || (p.monitor_mode === 'logs' ? 'Журналы' : 'Нет данных о захвате')}`).join('\n');
-  return `<div class="small muted" title="${esc(info)}">Модулей ${enabled.length}${methods ? ' · '+methods : ''}</div>` +
-    (warnings.length ? `<div class="small" style="color:var(--amber)" title="${esc(info)}">Ошибки мониторинга · ${warnings.length}</div>`:'');
+function sourceRows(a) {
+  if (a.mode==='cleanup') return '';
+  const rows=[];
+  const add=(module,name,state,when,error)=>{
+    const label=({ok:'Работает',error:'Ошибка',waiting:'Ожидание файла',backlog:'Читает очередь',pending:'Нет проверки'})[state]||'Нет данных';
+    const color=state==='ok'?'good':state==='error'?'failed':'warn';
+    rows.push(`<li><span><b>${esc(String(module||'').toUpperCase())}</b> · ${esc(name)}</span>
+      <span class="${color}">${label}</span>
+      <span class="muted">${when?'Проверка · '+esc(fmtTime(when)):'По отчёту агента'}</span>
+      ${error?`<span class="failed source-error">${esc(error)}</span>`:''}</li>`);
+  };
+  for (const p of (a.protocols||[]).filter(p=>p?.enabled)) {
+    if (p.monitor_mode!=='traffic') {
+      if (p.log_checks?.length) {
+        for (const c of p.log_checks) add(p.module,c.name,c.status,c.checked_at,c.error);
+      } else {
+        add(p.module,'Журналы',p.error?'error':'pending',null,p.error||p.note);
+      }
+    }
+    if (p.monitor_mode==='traffic'||p.monitor_mode==='both') {
+      const method=({npcap:'Npcap',raw_sockets:'Raw Sockets'})[p.active_method];
+      add(p.module,method||'Захват трафика',p.capture_error?'error':method?'ok':'pending',null,p.capture_error);
+    }
+  }
+  return rows.length?`<h4>Источники событий</h4><ul class="fleet-sources">${rows.join('')}</ul>`:'<p class="muted">Активных источников нет</p>';
 }
 
 let connectionTimer;
@@ -1558,34 +1601,40 @@ function agentGroups() {
 function linkState(a) {
   return !a.last_seen_at ? 'waiting' : a.online ? 'online' : 'offline';
 }
+function backendName(a) {
+  return ({wfp:'WFP',firewall:'Windows Firewall',unavailable:'Нет фильтрации',observe:'Наблюдение',cleanup:'Очистка'})[a.enforcement?.backend]||'Нет данных';
+}
+function protectionIssue(a) {
+  const r=a.enforcement;
+  return !!(r && (r.errors || (a.mode==='enforce' && (r.backend==='unavailable' || r.applied<a.desired_count))));
+}
 function firewallBadge(a) {
-  if (a.firewall_enabled === false) {
-    return '<div class="fw-tag"><span class="badge badge-red">Firewall выкл.!</span></div>';
-  }
-  if (a.firewall_enabled === true) {
-    return '<div class="fw-tag"><span class="badge badge-green">FW вкл.</span></div>';
-  }
-  return '';
+  const r=a.enforcement;
+  if (!r) return '<div class="small muted">Нет отчёта о правилах</div>';
+  const badge=protectionIssue(a)?'warn':'muted';
+  return `<div class="small filter-count ${badge}">${esc(backendName(a))} · ${esc(r.applied)} из ${esc(a.desired_count)}</div>
+    ${r.errors?`<div class="small failed">Ошибок применения · ${esc(r.errors)}</div>`:''}`;
 }
 function fleetDetails(a,issue) {
   const waiting=!a.last_seen_at;
-  const fwText = a.firewall_enabled === false
-    ? '<span class="badge badge-red">Firewall выкл.!</span>'
-    : a.firewall_enabled === true
-      ? '<span class="badge badge-green">FW вкл.</span>'
-      : '—';
+  const r=a.enforcement;
+  const fwText=r?esc(backendName(a))+(r.backend==='firewall'&&a.firewall_enabled===false?' · профиль отключён':''):'Нет данных · нужен агент 0.5.11 или новее';
+  const recent=r?.last_error?`${esc(r.last_error)}<div class="small muted">${esc(fmtTime(r.last_error_at))}</div>`:r?'С запуска ошибок нет':'Нет данных';
   const parts=[
     ['Компьютер',esc(a.hostname || 'Ещё не подключён')],
     ['Операционная система',esc(a.os_version || '—')],
     ['Последняя связь',esc(fmtTime(a.last_seen_at))],
-    ['Windows Firewall',fwText],
-    ['Мониторинг',waiting?'—':monitoring(a)],
+    ['Механизм блокировки',waiting?'—':fwText],
+    ['Назначено · Применено · Ошибок',waiting?'—':`${esc(a.desired_count)} · ${esc(r?.applied??'—')} · ${esc(r?.errors??'—')}`],
+    ['Последняя ошибка службы',recent],
+    ...(r?.current_error?[['Ошибка применения',`<span class="failed">${esc(r.current_error)}</span>`]]:[]),
     ['Обмен блокировками',issue?esc(issue):'Отправлено на сервер · '+esc(a.published_bans)],
     ['Обновления',a.updater?esc(!a.updater.auto_check?'Расписание выключено':a.updater.auto_install?'Автоустановка включена':'Только проверка')+
       '<div class="small muted">'+esc(fmtTime(a.updater.checked_at))+'</div>':waiting?'—':'Требуется первое обновление']
   ];
   return `<tr class="fleet-expanded"><td colspan="8">
     <dl class="fleet-data">${parts.map(([k,v])=>`<div><dt>${k}</dt><dd>${v}</dd></div>`).join('')}</dl>
+    ${waiting?'':sourceRows(a)}
     <div class="fleet-links">
       <button class="btn btn-sm" onclick="openEditAgentModal(${a.id})">Настроить</button>
       ${!waiting&&a.profile_id?`<button class="btn btn-sm" onclick="applyProfile(${a.profile_id},${a.id})">Применить профиль</button>`:''}
@@ -1609,8 +1658,9 @@ function fleetRow(a) {
     : report && !report.pull_lists ? 'Приём IP выключен'
     : !report ? 'Обновите клиент' : '';
   const modules=(a.protocols||[]).filter(p=>p?.enabled);
-  const errors=modules.some(p=>p.error||p.capture_error);
-  const mode=waiting?'—':!a.online?'Нет связи':a.mode==='enforce'&&!modules.length?'Нет модулей':({enforce:'Включена',observe:'Наблюдение',cleanup:'Очистка'})[a.mode]||'—';
+  const errors=modules.some(p=>p.error||p.capture_error||p.log_checks?.some(c=>c.status==='error'));
+  const failed=protectionIssue(a)||a.firewall_enabled===false;
+  const mode=waiting?'—':!a.online?'Нет связи':a.enforcement?.backend==='unavailable'?'Недоступна':failed?'Есть ошибки':a.mode==='enforce'&&!modules.length?'Нет модулей':({enforce:'Включена',observe:'Наблюдение',cleanup:'Очистка'})[a.mode]||'—';
   const online=a.online && !waiting;
   const info=[a.hostname && a.hostname!==a.name?a.hostname:'',a.group_name].filter(Boolean);
   const label=agentName(a);
@@ -1624,7 +1674,7 @@ function fleetRow(a) {
     </td>
     <td><span class="compact-label">Профиль</span>${esc(a.profile_name || 'Не назначен')}${waiting?'':delivery(a)}</td>
     <td><span class="compact-label">Защита</span>
-      <div class="mode-name ${!a.online?'muted':a.mode==='enforce'&&!errors&&modules.length?'good':'warn'}">${mode}</div>
+      <div class="mode-name ${!a.online?'muted':a.mode==='enforce'&&!failed&&!errors&&modules.length&&a.enforcement?'good':'warn'}">${mode}</div>
       ${waiting?'':errors?'<div class="small warn">Ошибка модуля</div>':issue?`<div class="small warn">${esc(issue)}</div>`:
         `<div class="small muted">${modules.length===1?esc(String(modules[0].module || 'Модуль').toUpperCase()):'Модулей · '+modules.length}</div>`}
       ${waiting?'':firewallBadge(a)}
@@ -2678,7 +2728,9 @@ function renderEvents() {
     </div>
   `;
 
-  document.getElementById('events-filter-form').addEventListener('submit', (e) => {
+  const eventForm=document.getElementById('events-filter-form');
+  eventForm.addEventListener('input',()=>eventForm.dataset.editing='true');
+  eventForm.addEventListener('submit', (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
     state.eventFilters = {

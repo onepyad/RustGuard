@@ -372,7 +372,7 @@ impl WfpBlocker {
             return Err(anyhow!("LoadLibraryW(fwpuclnt.dll) failed: {err}"));
         }
 
-        let api = match unsafe {
+        let api = match (|| unsafe {
             Ok::<FwpApi, anyhow::Error>(FwpApi {
                 engine_open: resolve_proc(module, b"FwpmEngineOpen0\0")?,
                 engine_close: resolve_proc(module, b"FwpmEngineClose0\0")?,
@@ -383,7 +383,7 @@ impl WfpBlocker {
                 filter_add: resolve_proc(module, b"FwpmFilterAdd0\0")?,
                 filter_delete_by_id: resolve_proc(module, b"FwpmFilterDeleteById0\0")?,
             })
-        } {
+        })() {
             Ok(api) => api,
             Err(e) => {
                 // SAFETY: `module` was returned by `LoadLibraryW` above.
@@ -681,6 +681,22 @@ impl WfpBlocker {
 
         self.applied.clear();
         Ok(())
+    }
+
+    pub fn contains(&self, network: Network) -> bool {
+        self.applied.contains_key(&network)
+    }
+
+    /// Probe the dynamic handle even when the desired set has not changed.
+    pub fn check_session(&self) -> Result<()> {
+        // SAFETY: this service thread owns the handle. No filters are edited.
+        unsafe {
+            check_wfp(
+                (self.api.txn_begin)(self.engine, 0),
+                "FwpmTransactionBegin0",
+            )?;
+            check_wfp((self.api.txn_abort)(self.engine), "FwpmTransactionAbort0")
+        }
     }
 
     /// Number of blocked IP/CIDR entries currently enforced in WFP.

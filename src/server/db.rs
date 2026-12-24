@@ -1,4 +1,5 @@
 use crate::crypto;
+use guard_core::sync_lists::{Delta, Enforcement, Snapshot as AgentListsPayload};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use guard_core::{MAX_SYNC_BATCH, Network, Protocol, Rule, normalize};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -92,6 +93,7 @@ pub struct BanSyncStatus {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentView {
+    pub enforcement: Option<Enforcement>,
     pub id: i64,
     pub name: String,
     pub hostname: String,
@@ -199,6 +201,9 @@ pub struct OverviewStats {
     pub online_agents: i64,
     pub offline_agents: i64,
     pub active_bans_fleet: i64,
+    pub desired_bans_fleet: i64,
+    pub enforcement_reports: i64,
+    pub enforcement_errors: i64,
     pub global_allow_count: i64,
     pub global_deny_count: i64,
     pub blocks_24h: i64,
@@ -407,6 +412,9 @@ pub struct BanPage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncRequest {
+    pub enforcement: Option<Enforcement>,
+    // Absent on legacy clients. An empty string explicitly requests a snapshot.
+    pub list_cursor: Option<String>,
     #[serde(default)]
     pub health: serde_json::Value,
     pub updater: Option<guard_core::UpdateReport>,
@@ -443,14 +451,6 @@ pub struct AgentSyncRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AgentListsPayload {
-    pub allow: Vec<String>,
-    pub deny: BTreeMap<String, Option<u64>>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub deny_networks: BTreeMap<String, Option<u64>>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentPolicyPayload {
     pub mode: String,
     pub poll_secs: u64,
@@ -461,6 +461,10 @@ pub struct AgentPolicyPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSyncResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_cursor: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub list_delta: Option<Delta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update_job: Option<String>,
     pub ok: bool,
@@ -476,6 +480,7 @@ pub struct AgentSyncResponse {
 }
 
 pub struct ServerDb {
+    list_cache: std::cell::RefCell<crate::list_cache::Cache>,
     pub(super) conn: Connection,
 }
 
@@ -650,7 +655,10 @@ impl ServerDb {
         }
         crate::health::migrate(&conn)?;
         crate::time_sync::migrate(&conn)?;
-        let db = Self { conn };
+        let db = Self {
+            conn,
+            list_cache: Default::default(),
+        };
         // Refresh caches on pre-0.4.10 clients once, even when the IPs did not change.
         let tx = db.conn.unchecked_transaction()?;
         if tx.execute("INSERT OR IGNORE INTO meta(key,value) VALUES('private_lists','1')", [])? > 0 {
@@ -1081,9 +1089,15 @@ impl ServerDb {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let enforcement = req.enforcement.as_ref().filter(|r| {
+            r.applied <= req.desired_count
+                && r.applied <= i64::MAX as u64
+                && r.errors <= u32::MAX as u64
+        });
         let status_json = serde_json::to_string(&serde_json::json!({
             "protocols": protocols,
             "ban_status": req.ban_status,
+            "enforcement": enforcement,
             "policy_revision": req.policy_revision,
             "updater": req.updater,
         }))?;
@@ -1195,7 +1209,17 @@ impl ServerDb {
             )?;
         }
 
-        let lists = if req.lists_revision != lists_revision {
+        let cursor = req
+            .list_cursor
+            .as_deref()
+            .filter(|_| req.ban_page.is_some());
+        let resync = cursor.is_some_and(|key| {
+            !self
+                .list_cache
+                .borrow()
+                .matches(agent.id, &agent.group_name, req.lists_revision, key)
+        });
+        let mut lists = if resync || req.lists_revision != lists_revision {
             Some(load_effective_lists_in_tx(
                 &tx,
                 &agent.group_name,
@@ -1248,7 +1272,23 @@ impl ServerDb {
         }
         tx.commit()?;
 
+        let (list_cursor, list_delta) = match cursor {
+            Some(key) => {
+                let (next, change) = self.list_cache.borrow_mut().prepare(
+                    agent.id,
+                    &agent.group_name,
+                    lists_revision,
+                    req.lists_revision,
+                    key,
+                    &mut lists,
+                );
+                (Some(next), change)
+            }
+            None => (None, None),
+        };
         Ok(AgentSyncResponse {
+            list_cursor,
+            list_delta,
             update_job,
             ok: true,
             server_time: now,
@@ -1569,11 +1609,16 @@ impl ServerDb {
             [online_cutoff],
             |r| r.get(0),
         )?;
-        let active_bans_fleet: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(desired_count), 0) FROM agents WHERE last_seen_at IS NOT NULL AND last_seen_at >= ?1",
-            [online_cutoff],
-            |r| r.get(0),
-        )?;
+        let (desired_bans_fleet, active_bans_fleet, enforcement_reports, enforcement_errors) =
+            self.conn.query_row(
+                "SELECT COALESCE(SUM(desired_count), 0),
+                        COALESCE(SUM(json_extract(status_json,'$.enforcement.applied')),0),
+                        COUNT(json_extract(status_json,'$.enforcement.applied')),
+                        COALESCE(SUM(json_extract(status_json,'$.enforcement.errors')),0)
+                 FROM agents WHERE last_seen_at >= ?1",
+                [online_cutoff],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
         let global_allow_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM global_lists WHERE allow = 1",
             [],
@@ -1639,6 +1684,9 @@ impl ServerDb {
             online_agents,
             offline_agents: (total_agents - online_agents).max(0),
             active_bans_fleet,
+            desired_bans_fleet,
+            enforcement_reports,
+            enforcement_errors,
             global_allow_count,
             global_deny_count,
             blocks_24h,
@@ -1967,13 +2015,18 @@ impl ServerDb {
         let expires = now.saturating_add(ttl) as i64;
 
         let mut old_addrs = BTreeSet::new();
+        let mut renewed = false;
         {
             let mut stmt = tx.prepare(
-                "SELECT address FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1",
+                "SELECT address,expires FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1",
             )?;
-            let rows = stmt.query_map([&source], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map([&source], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+            })?;
             for r in rows {
-                old_addrs.insert(r?);
+                let (addr, previous) = r?;
+                renewed |= previous != Some(expires);
+                old_addrs.insert(addr);
             }
         }
 
@@ -2030,7 +2083,7 @@ impl ServerDb {
             params![now as i64, applied_count as i64, feed_id],
         )?;
 
-        if changed {
+        if changed || renewed {
             let next = self.lists_revision()?.saturating_add(1);
             tx.execute(
                 "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
@@ -2058,6 +2111,7 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
     let status_raw: String = r.get(11)?;
     let mut status: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
     // Existing databases contain just the protocol array.
+    let enforcement = serde_json::from_value(status["enforcement"].clone()).ok();
     let ban_status = serde_json::from_value(status["ban_status"].clone()).ok();
     let updater = serde_json::from_value(status["updater"].clone()).ok();
     let ticket: Option<u64> = r.get(16)?;
@@ -2070,6 +2124,7 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
     let last_seen_at: Option<u64> = r.get::<_, Option<i64>>(12)?.map(|v| v as u64);
     let online = last_seen_at.is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_WINDOW_SECS);
     Ok(AgentView {
+        enforcement,
         id: r.get(0)?,
         name: r.get(1)?,
         hostname: r.get(2)?,
@@ -2280,7 +2335,13 @@ fn reconcile_shared_bans(
     }
 
     let mut changed = false;
-    if page.is_some() {
+    // A failed backend may have lost acknowledgements. A partial page is
+    // not evidence of operator-requested removals. Expiry is still enforced.
+    let incomplete = req.enforcement.as_ref().is_some_and(|r| {
+        r.applied < req.desired_count
+            || matches!(r.backend, guard_core::sync_lists::Backend::Unavailable)
+    });
+    if page.is_some() && !incomplete {
         let mut old = tx.prepare("SELECT address FROM global_lists WHERE scope=?1")?;
         let mut remove = tx.prepare("DELETE FROM global_lists WHERE scope=?1 AND address=?2")?;
         for entry in old.query_map([scope], |r| r.get::<_, String>(0))? {
@@ -2319,7 +2380,9 @@ fn reconcile_shared_bans(
          ON CONFLICT(allow,address,scope) DO UPDATE SET
             expires=excluded.expires, source=excluded.source, comment=excluded.comment
          WHERE (global_lists.expires IS NOT excluded.expires OR
-                global_lists.source != excluded.source OR global_lists.comment != excluded.comment)
+                global_lists.source != excluded.source OR
+                (global_lists.comment != excluded.comment AND
+                 instr(global_lists.comment, excluded.comment || ' (эскалация:') != 1))
            AND (?7 OR global_lists.expires < excluded.expires)",
     )?;
     let mut count_agents_stmt = tx.prepare(
@@ -3043,6 +3106,8 @@ mod tests {
         let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
 
         let mut request = AgentSyncRequest {
+            enforcement: None,
+            list_cursor: None,
             health: serde_json::Value::Null,
             updater: None,
             agent_name: agent_a.name,
@@ -3123,6 +3188,8 @@ mod tests {
         let resp_b = db.process_agent_sync(
             &auth_b,
             &AgentSyncRequest {
+                enforcement: None,
+                list_cursor: None,
                 health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "SRV-B".into(),
@@ -3218,6 +3285,8 @@ mod tests {
         let sync_dmz = db.process_agent_sync(
             &auth_dmz,
             &AgentSyncRequest {
+                enforcement: None,
+                list_cursor: None,
                 health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "DMZ-1".into(),
@@ -3247,6 +3316,8 @@ mod tests {
         let sync_corp = db.process_agent_sync(
             &auth_corp,
             &AgentSyncRequest {
+                enforcement: None,
+                list_cursor: None,
                 health: serde_json::Value::Null,
                 updater: None,
                 agent_name: "CORP-1".into(),
@@ -3764,6 +3835,156 @@ mod tests {
         .expect("updated profile");
         assert_eq!(saved.protocols.len(), 14);
         assert!(saved.protocols[13].enabled);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use serde_json::json;
+    const NOW: u64 = 1780000000;
+    const IP: &str = "198.51.100.17";
+    fn feed(db: &ServerDb, label: &str) -> Result<ThreatFeed> {
+        db.create_feed(&ThreatFeedInput {
+            name: label.into(),
+            url: format!("https://example.org/{label}.txt"),
+            enabled: true,
+            refresh_mins: 360,
+        })
+    }
+    fn agent(db: &ServerDb, label: &str) -> Result<AgentAuthRow> {
+        let (_, t) = db.create_agent(label, "default", None, NOW)?;
+        Ok(db.find_agent_by_token(&t)?.unwrap())
+    }
+    fn report(rev: u64, bans: serde_json::Value) -> AgentSyncRequest {
+        serde_json::from_value(json!({"mode":"enforce","hostname":"test","agent_version":"0.5.10","lists_revision":rev,"ban_page":{"manual":{}},"shared_bans":bans})).unwrap()
+    }
+    #[test]
+    fn renewal_is_sent_before_initial_expiry() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let source = feed(&db, "source")?;
+        let recipient = agent(&db, "recipient")?;
+        db.apply_feed_ips(source.id, &[IP.into()], NOW)?;
+        let first = db.process_agent_sync(&recipient, &report(0, json!([])), NOW)?;
+        let expiry = first.lists.unwrap().deny[IP].unwrap();
+        for n in 1..=4 {
+            db.apply_feed_ips(source.id, &[IP.into()], NOW + n * 21600)?;
+        }
+        let second = db.process_agent_sync(
+            &recipient,
+            &report(first.lists_revision, json!([])),
+            expiry + 1,
+        )?;
+        let (_, live) = db.list_global_lists(expiry + 1)?;
+        assert!(live[0].expires.unwrap() > expiry);
+        assert!(second.lists.is_some());
+        Ok(())
+    }
+    #[test]
+    fn year_bans_do_not_republish_on_same_snapshot() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let a = agent(&db, "first")?;
+        let b = agent(&db, "second")?;
+        let bans = json!([{"ip":IP,"protocol":"rdp","until":NOW+31536000}]);
+        let x = db.process_agent_sync(&a, &report(0, bans.clone()), NOW)?;
+        let y = db.process_agent_sync(&b, &report(x.lists_revision, bans.clone()), NOW)?;
+        let z = db.process_agent_sync(&a, &report(y.lists_revision, bans), NOW + 30)?;
+        assert_eq!(y.lists_revision, z.lists_revision);
+        Ok(())
+    }
+    #[test]
+    fn only_confirmed_bases_get_changes_and_legacy_agents_still_get_snapshots() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let a = agent(&db, "recipient")?;
+        let b = agent(&db, "another")?;
+        let sync = |recipient: &AgentAuthRow, cursor: Option<&str>, rev: u64| {
+            let mut req = report(rev, json!([]));
+            req.list_cursor = cursor.map(str::to_owned);
+            db.process_agent_sync(recipient, &req, NOW)
+        };
+        let (old, _) = db.add_global_list(
+            false,
+            IP,
+            Some(60),
+            "global",
+            "manual",
+            "secret-source",
+            NOW,
+        )?;
+        db.add_global_list(false, "198.51.100.18", None, "global", "manual", "", NOW)?;
+        let first = sync(&a, Some(""), 0)?;
+        assert_eq!(first.lists.as_ref().unwrap().deny.len(), 2);
+        let cursor = first.list_cursor.as_deref();
+        let same = sync(&a, cursor, first.lists_revision)?;
+        assert!(same.lists.is_none() && same.list_delta.is_none());
+        assert_eq!(same.list_cursor, first.list_cursor);
+        let (allow, _) =
+            db.add_global_list(true, "192.0.2.0/24", None, "global", "manual", "", NOW)?;
+        let net = feed(&db, "cidr")?;
+        db.apply_feed_ips(net.id, &["203.0.113.0/24".into()], NOW)?;
+        db.add_global_list(
+            false,
+            IP,
+            Some(120),
+            "global",
+            "manual",
+            "secret-source",
+            NOW,
+        )?;
+        let next = sync(&a, cursor, first.lists_revision)?;
+        assert!(next.lists.is_none());
+        assert!(!serde_json::to_string(&next)?.contains("secret-source"));
+        let change = next.list_delta.unwrap();
+        assert_eq!(change.set.deny.len(), 1);
+        assert_eq!(change.set.deny[IP], Some(NOW + 120));
+        assert_eq!(change.set.deny_networks.len(), 1);
+        assert_eq!(change.set.allow.len(), 1);
+        assert!(
+            sync(&b, next.list_cursor.as_deref(), next.lists_revision)?
+                .lists
+                .is_some()
+        );
+        db.delete_global_list(old.id)?;
+        db.delete_global_list(allow.id)?;
+        db.delete_feed(net.id)?;
+        let removals = sync(&a, next.list_cursor.as_deref(), next.lists_revision)?
+            .list_delta
+            .unwrap();
+        assert_eq!(removals.remove_allow.len(), 1);
+        assert_eq!(removals.remove_deny.len(), 2);
+        assert!(removals.set.deny.is_empty());
+        let lost = sync(&a, next.list_cursor.as_deref(), next.lists_revision)?;
+        assert_eq!(lost.lists.unwrap().deny.len(), 1);
+        assert!(lost.list_delta.is_none());
+        let legacy = sync(&a, None, first.lists_revision)?;
+        assert!(legacy.lists.is_some() && legacy.list_cursor.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn applied_totals_only_include_online_agents_with_reports() -> Result<()> {
+        let db = ServerDb::open_in_memory()?;
+        let a = agent(&db, "first")?;
+        let b = agent(&db, "legacy")?;
+        let mut req = report(0, json!([]));
+        req.desired_count = 5;
+        db.process_agent_sync(&b, &req, NOW)?;
+        req.enforcement = Some(serde_json::from_value(
+            json!({"backend":"firewall","applied":3,"errors":1,"last_error":"test"}),
+        )?);
+        db.process_agent_sync(&a, &req, NOW)?;
+        let o = db.overview(NOW)?;
+        assert_eq!(
+            (
+                o.desired_bans_fleet,
+                o.active_bans_fleet,
+                o.enforcement_reports,
+                o.enforcement_errors
+            ),
+            (10, 3, 1, 1)
+        );
+        assert_eq!(db.overview(NOW + 3600)?.active_bans_fleet, 0);
         Ok(())
     }
 }

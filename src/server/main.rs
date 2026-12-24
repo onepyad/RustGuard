@@ -5,6 +5,7 @@ mod bg;
 mod country;
 mod crypto;
 mod db;
+mod list_cache;
 mod diagnostics;
 mod health;
 mod http;

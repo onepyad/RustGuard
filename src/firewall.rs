@@ -852,6 +852,7 @@ impl WindowsFirewall {
     /// Returns IPs that currently have BOTH Inbound and Outbound managed rules.
     /// Legacy Inbound-only rules are omitted so `Reconciler` in enforce mode
     /// automatically upgrades them by calling `block(ip)`.
+    #[cfg(test)]
     pub fn inventory(&self) -> Result<BTreeSet<IpAddr>> {
         let (inbound, outbound) = self.audit_details()?;
         Ok(inbound.intersection(&outbound).copied().collect())
@@ -862,26 +863,6 @@ impl WindowsFirewall {
     pub fn all_managed_ips(&self) -> Result<BTreeSet<IpAddr>> {
         let (inbound, outbound) = self.audit_details()?;
         Ok(inbound.union(&outbound).copied().collect())
-    }
-
-    /// Returns CIDR networks that currently have BOTH Inbound and Outbound managed rules.
-    pub fn inventory_networks(&self) -> Result<BTreeSet<Network>> {
-        let snap = self.scan_managed_rules()?;
-        Ok(snap
-            .inbound_networks
-            .intersection(&snap.outbound_networks)
-            .copied()
-            .collect())
-    }
-
-    /// Returns the union of all CIDR networks that have any managed rule.
-    pub fn all_managed_networks(&self) -> Result<BTreeSet<Network>> {
-        let snap = self.scan_managed_rules()?;
-        Ok(snap
-            .inbound_networks
-            .union(&snap.outbound_networks)
-            .copied()
-            .collect())
     }
 
     /// Returns `true` if any managed firewall rule (IP, CIDR, batch, or legacy) still exists.
@@ -1071,6 +1052,9 @@ impl WindowsFirewall {
             Err(e) => {
                 self.batch_synced = false;
                 errors.push((fallback_entry(), e));
+                // No inventory was read. Never report stale acknowledgements.
+                applied.clear();
+                applied_networks.clear();
                 return errors;
             }
         };
