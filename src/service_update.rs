@@ -30,6 +30,7 @@ pub struct Updater {
     record: Record,
     root: PathBuf,
     child: Option<Child>,
+    hold_until: Option<std::time::Instant>,
     manual: bool,
     job: Option<String>,
     poll: u64,
@@ -51,11 +52,30 @@ impl Record {
 
     fn finish(&mut self, phase: Phase, error: Option<&str>, now: u64) {
         self.run = None;
-        self.next = now.saturating_add(if phase == Phase::Failed {
-            RETRY
+        let d = &mut self.report.details;
+        if phase == Phase::Failed {
+            let same = d.stage.as_deref() == error && d.expected == self.report.target;
+            d.attempts = if same {
+                d.attempts.saturating_add(1)
+            } else {
+                1
+            };
+            d.stage = error.map(str::to_owned);
+            d.expected = self.report.target.clone();
+            d.failed_at = Some(now);
+            d.file = None;
+            d.windows_code = None;
+            d.actual = None;
+            let delay = RETRY.saturating_mul(1u64 << d.attempts.saturating_sub(1).min(5));
+            self.next = now.saturating_add(delay.min(PERIOD));
         } else {
-            PERIOD
-        });
+            if phase == Phase::Updated {
+                d.succeeded_at = Some(now);
+            }
+            d.attempts = 0;
+            self.next = now.saturating_add(PERIOD);
+        }
+        d.next_check = Some(self.next);
         self.report.phase = phase;
         self.report.error = error.map(str::to_owned);
         self.report.checked_at = Some(now);
@@ -71,7 +91,10 @@ impl Record {
         else {
             return;
         };
-        self.report.target = (!target.is_empty()).then(|| target.to_owned());
+        self.report.target = (!target.is_empty()
+            && target.len() <= 48
+            && target.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+        .then(|| target.to_owned());
         match phase {
             "downloading" => self.report.phase = Phase::Downloading,
             "installing" => self.report.phase = Phase::Installing,
@@ -79,7 +102,23 @@ impl Record {
             "available" => self.finish(Phase::Available, None, now),
             "updated" if target == VERSION => self.finish(Phase::Updated, None, now),
             "updated" => self.finish(Phase::Failed, Some("version"), now),
-            "failed" => self.finish(Phase::Failed, Some(reason), now),
+            "failed" => {
+                let safe = |s: &str| {
+                    !s.is_empty()
+                        && s.len() <= 64
+                        && s.bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+                };
+                self.finish(
+                    Phase::Failed,
+                    Some(if safe(reason) { reason } else { "worker" }),
+                    now,
+                );
+                let d = &mut self.report.details;
+                d.file = fields.next().filter(|s| safe(s)).map(str::to_owned);
+                d.windows_code = fields.next().filter(|s| safe(s)).map(str::to_owned);
+                d.actual = fields.next().filter(|s| safe(s)).map(str::to_owned);
+            }
             _ => {}
         }
     }
@@ -117,6 +156,7 @@ impl Updater {
             record,
             root,
             child: None,
+            hold_until: None,
             manual: false,
             job: None,
             poll: 0,
@@ -141,6 +181,12 @@ impl Updater {
         ensure!(self.record.run.is_none(), "Обновление уже выполняется");
         self.manual = true;
         Ok(())
+    }
+
+    pub fn hold_schedule(&mut self, hold: bool) {
+        // Loss of contact must never disable autonomous updates indefinitely.
+        self.hold_until =
+            hold.then(|| std::time::Instant::now() + std::time::Duration::from_secs(1800));
     }
 
     pub fn receive(&mut self, receipt: Option<&str>) {
@@ -185,7 +231,11 @@ impl Updater {
         self.record.run.is_none()
             && (self.manual
                 || self.job.is_some()
-                || (self.report().auto_check && now >= self.record.next))
+                || (self.report().auto_check
+                    && now >= self.record.next
+                    && self
+                        .hold_until
+                        .is_none_or(|t| std::time::Instant::now() >= t)))
     }
 
     pub fn tick(&mut self, db: &Store, now: u64) -> Result<bool> {
@@ -283,6 +333,27 @@ fn clean_stage(dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn archived_failure_is_bounded_and_backoff_resets_on_success() {
+        let mut r = Record::default();
+        for delay in [900, 1800, 3600, 7200, 14400, 21600, 21600] {
+            r.progress(
+                "failed|0.6.1|zip_version|guard-core.exe|0x80070005|0.6.0",
+                10,
+            );
+            assert_eq!(r.next, 10 + delay);
+            assert_eq!(r.report.details.file.as_deref(), Some("guard-core.exe"));
+            assert_eq!(r.report.details.actual.as_deref(), Some("0.6.0"));
+        }
+        r.progress("failed|0.6.1|zip_launch|C:/private/file|5|", 20);
+        assert!(r.report.details.file.is_none());
+        assert_eq!(r.next, 20 + RETRY);
+        r.progress(&format!("updated|{VERSION}|"), 30);
+        assert_eq!(r.report.details.attempts, 0);
+        assert_eq!(r.report.details.succeeded_at, Some(30));
+        assert_eq!(r.report.details.stage.as_deref(), Some("zip_launch"));
+    }
 
     #[test]
     fn schedule_is_machine_wide_and_admin_request_ignores_the_timer() -> Result<()> {

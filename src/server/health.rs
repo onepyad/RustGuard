@@ -7,6 +7,12 @@ use serde_json::{Value, json};
 
 const DAY: u64 = 86_400;
 
+pub fn is_online(last: Option<u64>, interval: Option<u64>, now: u64) -> bool {
+    last.is_some_and(|ts| {
+        now.saturating_sub(ts) <= ONLINE_WINDOW_SECS.max(3 * interval.unwrap_or_default().min(3600))
+    })
+}
+
 pub fn migrate(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS health_samples (
@@ -142,7 +148,7 @@ impl Window {
     fn view(self, a: AgentView, now: u64) -> Value {
         let ttl = ONLINE_WINDOW_SECS.max(3 * self.interval.unwrap_or_default());
         let stale = |t: Option<u64>| t.is_none_or(|t| now.saturating_sub(t) > ttl);
-        let online = !stale(a.last_seen_at);
+        let online = a.online;
         let mut reasons = Vec::<String>::new();
         let mut critical = false;
         if !online {
@@ -198,7 +204,9 @@ impl Window {
                 reasons.push(format!("Высокая задержка p95 за сутки ({p} мс)"));
             }
             if let Some(n) = self.consecutive.filter(|n| *n > 0) {
-                reasons.push(format!("Ошибок подряд перед восстановлением связи — {n}"));
+                reasons.push(format!(
+                    "Связь восстановлена после ошибок — {n}. Ждём контрольный отчёт"
+                ));
             }
         }
         if let Some(report) = &a.enforcement {
@@ -237,6 +245,54 @@ impl Window {
                 reasons.push(format!("Ошибки активных источников — {errors}"));
             }
         }
+        if a.updater
+            .as_ref()
+            .is_some_and(|u| u.phase == guard_core::UpdatePhase::Failed)
+        {
+            reasons.push("Сбой обновления службы".into());
+        }
+        if let Some(items) = a.fleet.as_ref().and_then(|v| v["drift"].as_array())
+            && !items.is_empty()
+            && a.profile_confirmed
+        {
+            reasons.push(format!("Расхождения с профилем — {}", items.len()));
+        }
+        if a.profile_id.is_some() && !a.profile_confirmed && a.last_seen_at.is_some() {
+            reasons.push("Профиль ожидает подтверждения".into());
+        }
+        if a.mode == "enforce"
+            && a.enforcement
+                .as_ref()
+                .is_some_and(|e| e.backend == guard_core::sync_lists::Backend::Unavailable)
+        {
+            critical = true;
+            reasons.push("Механизм блокировки недоступен".into());
+        }
+        let priority = if !online
+            || a.firewall_enabled == Some(false)
+            || a.mode != "enforce"
+            || a.enforcement
+                .as_ref()
+                .is_some_and(|e| e.backend == guard_core::sync_lists::Backend::Unavailable)
+        {
+            0
+        } else if a
+            .enforcement
+            .as_ref()
+            .is_some_and(|e| e.applied < a.desired_count || e.errors > 0)
+        {
+            1
+        } else if a
+            .updater
+            .as_ref()
+            .is_some_and(|u| u.phase == guard_core::UpdatePhase::Failed)
+        {
+            2
+        } else if reasons.iter().any(|r| r.contains("источников")) {
+            3
+        } else {
+            4
+        };
         let status = if a.last_seen_at.is_none() {
             "unknown"
         } else if !online {
@@ -252,6 +308,7 @@ impl Window {
         };
         json!({"id":a.id,"name":a.name,"hostname":a.hostname,"agent_version":a.agent_version,
             "group_name":a.group_name,"online":online,"last_seen_at":a.last_seen_at,"status":status,
+            "priority":priority,"fleet":a.fleet,"enforcement":a.enforcement,"desired_count":a.desired_count,"mode":a.mode,
             "reasons":reasons,"measured_at":self.measured,"clock_measured_at":self.clock_at,
             "clock_offset_ms":self.offset,"rtt_ms":self.rtt,"network_ms":self.network,
             "p95_rtt_ms":self.p95,"max_gap_secs":self.max_gap,"samples_24h":self.count,
@@ -268,6 +325,19 @@ pub fn snapshot(db: &ServerDb, now: u64) -> Result<Value> {
             let id = a.id;
             let mut view = Window::read(db, id, now)?.view(a, now);
             view["time_sync"] = crate::time_sync::status(db, id, now)?;
+            let task=&mut view["time_sync"];
+            if let Some(start)=task["requested_at"].as_u64(){
+                use rusqlite::OptionalExtension;
+                let before:Option<i64>=db.conn.query_row("SELECT offset_ms FROM health_samples WHERE agent_id=?1 AND at<=?2 AND offset_ms IS NOT NULL ORDER BY at DESC LIMIT 1",params![id,start],|r|r.get(0)).optional()?;
+                task["before_ms"]=json!(before);
+                if task["phase"]=="done" && let Some(end)=task["finished_at"].as_u64(){
+                    let mut stmt=db.conn.prepare("SELECT offset_ms FROM health_samples WHERE agent_id=?1 AND at>?2 AND offset_ms IS NOT NULL ORDER BY at ASC LIMIT 2")?;
+                    let after=stmt.query_map(params![id,end],|r|r.get::<_,i64>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                    task["verification"]=json!(if after.len()<2{if now.saturating_sub(end)>86400{"expired"}else{"measuring"}}
+                        else if after.iter().all(|v|v.unsigned_abs()<=5000){"verified"}else{"remaining"});
+                    task["after_ms"]=json!(after);
+                }
+            }
             Ok(view)
         })
         .collect::<Result<Vec<_>>>()?;
@@ -364,4 +434,35 @@ mod tests {
         assert_eq!(a["reasons"].as_array().unwrap().len(), 2);
         Ok(())
     }
+}
+
+#[test]
+fn time_command_is_distinct_from_two_healthy_samples() -> Result<()> {
+    for (after, expected) in [([-609000, -609100], "remaining"), ([0, 5], "verified")] {
+        let db = ServerDb::open_in_memory()?;
+        let a = db.create_agent("clock", "default", None, 0)?.0;
+        let sample = |t, offset| {
+            record(
+                &db,
+                a.id,
+                t,
+                &json!({"clock_offset_ms":offset,"rtt_ms":20,"sync_secs":30,"failures":0,"successes":10,"consecutive_failures":0}),
+            )
+        };
+        sample(100000, -610000)?;
+        crate::time_sync::exchange(&db, a.id, &json!({}), 101)?;
+        crate::time_sync::queue(&db, Some(a.id), "tester", 110)?;
+        let key = crate::time_sync::exchange(&db, a.id, &json!({}), 120)?.unwrap();
+        crate::time_sync::exchange(&db, a.id, &json!({"job":key,"code":0,"phase":"done"}), 130)?;
+        sample(160000, after[0])?;
+        assert_eq!(
+            snapshot(&db, 160)?["agents"][0]["time_sync"]["verification"],
+            "measuring"
+        );
+        sample(190000, after[1])?;
+        let t = &snapshot(&db, 190)?["agents"][0]["time_sync"];
+        assert_eq!(t["before_ms"], -610000);
+        assert_eq!(t["verification"], expected);
+    }
+    Ok(())
 }

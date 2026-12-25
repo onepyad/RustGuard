@@ -527,8 +527,24 @@ pub enum UpdatePhase {
     Failed,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct UpdateDetails {
+    pub stage: Option<String>,
+    pub file: Option<String>,
+    pub windows_code: Option<String>,
+    pub actual: Option<String>,
+    pub expected: Option<String>,
+    pub failed_at: Option<u64>,
+    pub succeeded_at: Option<u64>,
+    pub attempts: u32,
+    pub next_check: Option<u64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpdateReport {
+    #[serde(default)]
+    pub details: UpdateDetails,
     pub auto_check: bool,
     pub auto_install: bool,
     pub phase: UpdatePhase,
@@ -541,6 +557,7 @@ pub struct UpdateReport {
 impl Default for UpdateReport {
     fn default() -> Self {
         Self {
+            details: Default::default(),
             auto_check: true,
             auto_install: true,
             phase: UpdatePhase::Idle,

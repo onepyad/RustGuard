@@ -1,14 +1,18 @@
 #![forbid(unsafe_code)]
 
 mod api;
+mod backups;
 mod bg;
 mod country;
 mod crypto;
 mod db;
-mod list_cache;
 mod diagnostics;
 mod health;
 mod http;
+mod incidents;
+mod list_cache;
+mod operations;
+mod rollout;
 mod time_sync;
 
 use anyhow::Result;
@@ -31,9 +35,30 @@ struct Cli {
     #[arg(long)]
     db: Option<PathBuf>,
 
-    /// Ask all capable agents to check the latest stable GitHub release and exit.
+    /// Ask capable agents to check the latest stable GitHub release and exit.
     #[arg(long, conflicts_with = "apply_profile")]
     queue_updates: bool,
+
+    /// Limit a one-step update to a registered agent.
+    #[arg(long, requires = "queue_updates", conflicts_with = "pilot")]
+    agent: Option<i64>,
+
+    /// Ask all agents which rule currently covers a single IP address.
+    #[arg(long, conflicts_with_all = ["queue_updates", "apply_profile", "rollout_status", "health_report", "check_result"])]
+    check_ip: Option<std::net::IpAddr>,
+
+    /// Read the authenticated answers to an earlier IP check.
+    #[arg(long, conflicts_with_all = ["queue_updates", "apply_profile", "rollout_status", "health_report"])]
+    check_result: Option<String>,
+
+    /// Queue the pilot first. Other devices are released after two healthy reports.
+    #[arg(long, requires = "queue_updates", requires = "target_version")]
+    pilot: Option<i64>,
+    #[arg(long, requires = "pilot")]
+    target_version: Option<String>,
+    /// Show progress without issuing an update.
+    #[arg(long,conflicts_with_all=["apply_profile","queue_updates","health_report"])]
+    rollout_status: bool,
 
     /// Print the same agent health snapshot as the authenticated dashboard and exit.
     #[arg(long, conflicts_with_all = ["apply_profile", "queue_updates"])]
@@ -89,25 +114,93 @@ fn main() -> Result<()> {
         .public_url
         .or_else(|| env_non_empty("RUSTGUARD_PUBLIC_URL"));
 
+    if cli.check_ip.is_some() || cli.check_result.is_some() {
+        anyhow::ensure!(
+            db_path.is_file(),
+            "No existing database at the configured path"
+        );
+        let db = db::ServerDb::open(&db_path)?;
+        let now = db::now_secs();
+        let result = if let Some(ip) = cli.check_ip {
+            let result = db.start_check(ip, now)?;
+            db.record_admin("console", "ip/check", 200, &ip.to_string(), now)?;
+            result
+        } else {
+            db.check_results(cli.check_result.as_deref().unwrap_or_default(), now)?
+        };
+        println!("{result}");
+        return Ok(());
+    }
+
+    if cli.rollout_status {
+        anyhow::ensure!(db_path.is_file(), "No database");
+        let db = db::ServerDb::open(&db_path)?;
+        println!("{}", crate::rollout::status(&db)?);
+        return Ok(());
+    }
+
     if cli.health_report {
-        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        anyhow::ensure!(
+            db_path.is_file(),
+            "No existing database at the configured path"
+        );
         let db = db::ServerDb::open(&db_path)?;
         println!("{}", crate::health::snapshot(&db, db::now_secs())?);
         return Ok(());
     }
 
     if cli.queue_updates {
-        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        anyhow::ensure!(
+            db_path.is_file(),
+            "No existing database at the configured path"
+        );
         let db = db::ServerDb::open(&db_path)?;
-        let (queued, pending, legacy) = db.queue_updates(None, db::now_secs())?;
+        if let (Some(pilot), Some(target)) = (cli.pilot, cli.target_version) {
+            let result = crate::rollout::begin(&db, pilot, &target, db::now_secs())?;
+            db.record_admin(
+                "console",
+                "rollout/start",
+                200,
+                &format!("pilot={pilot} version={target}"),
+                db::now_secs(),
+            )?;
+            println!("{result}");
+            return Ok(());
+        }
+        let (queued, pending, legacy) = db.queue_updates(cli.agent, db::now_secs())?;
+        db.record_admin(
+            "console",
+            if cli.agent.is_some() {
+                "agents/update"
+            } else {
+                "agents/update-all"
+            },
+            200,
+            &format!(
+                "target={} queued={queued} pending={pending} unsupported={legacy}",
+                cli.agent
+                    .map_or_else(|| "all".to_owned(), |id| id.to_string())
+            ),
+            db::now_secs(),
+        )?;
         println!("queued={queued} pending={pending} unsupported={legacy}");
         return Ok(());
     }
 
     if let (Some(id), Some(revision)) = (cli.apply_profile, cli.revision) {
-        anyhow::ensure!(db_path.is_file(), "No existing database at the configured path");
+        anyhow::ensure!(
+            db_path.is_file(),
+            "No existing database at the configured path"
+        );
         let db = db::ServerDb::open(&db_path)?;
         let n = db.reapply_profile(id, revision, None)?;
+        db.record_admin(
+            "console",
+            "profiles/apply",
+            200,
+            &format!("profile={id} revision={revision}"),
+            db::now_secs(),
+        )?;
         println!("Profile {id}, revision {revision}, queued for {n} devices");
         return Ok(());
     }
@@ -124,9 +217,7 @@ fn main() -> Result<()> {
     let state = Arc::new(api::AppState::new(db, public_url));
     bg::start_background_worker(Arc::clone(&state));
     let state_handler = Arc::clone(&state);
-    let handle = http::start_server(&listen, move |req| {
-        api::handle_request(&state_handler, req)
-    })?;
+    let handle = http::start_server(&listen, move |req| api::handle_request(&state_handler, req))?;
 
     println!(
         "rustguard-server v{} listening on http://{} (db: {})",
@@ -191,8 +282,11 @@ mod tests {
     }
 
     fn send_binary(
-        addr: SocketAddr, method: &str, path: &str,
-        extra_headers: &[(&str, &str)], body: Option<&[u8]>,
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        extra_headers: &[(&str, &str)],
+        body: Option<&[u8]>,
     ) -> RawResp {
         let mut stream = TcpStream::connect(addr).expect("connect to test server");
         stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
@@ -316,7 +410,13 @@ mod tests {
             ]
         })
         .to_string();
-        let prof_resp = send_http(addr, "POST", "/api/v1/admin/profiles", &auth_hdr, Some(&prof_body));
+        let prof_resp = send_http(
+            addr,
+            "POST",
+            "/api/v1/admin/profiles",
+            &auth_hdr,
+            Some(&prof_body),
+        );
         assert_eq!(prof_resp.status, 201, "profile create: {}", prof_resp.body);
         let prof_id = prof_resp.json()["profile"]["id"].as_i64().unwrap();
 
@@ -347,7 +447,13 @@ mod tests {
         assert_eq!(page["list"]["allow_count"], 1);
         assert_eq!(page["list"]["deny_count"], 1);
         assert_eq!(page["list"]["items"][0]["address"], "198.51.100.7");
-        let sources = send_http(addr, "GET", "/api/v1/admin/lists/sources?ip=198.51.100.7", &auth_hdr, None);
+        let sources = send_http(
+            addr,
+            "GET",
+            "/api/v1/admin/lists/sources?ip=198.51.100.7",
+            &auth_hdr,
+            None,
+        );
         assert_eq!(sources.json()["items"][0]["comment"], "Manual");
 
         // 6. Create Agent A and Agent B
@@ -356,7 +462,10 @@ mod tests {
             "POST",
             "/api/v1/admin/agents",
             &auth_hdr,
-            Some(&json!({"name": "WIN-SRV-01", "group_name": "prod", "profile_id": prof_id}).to_string()),
+            Some(
+                &json!({"name": "WIN-SRV-01", "group_name": "prod", "profile_id": prof_id})
+                    .to_string(),
+            ),
         );
         assert_eq!(create_a.status, 201);
         let create_a_json = create_a.json();
@@ -380,7 +489,10 @@ mod tests {
             "POST",
             "/api/v1/admin/agents",
             &auth_hdr,
-            Some(&json!({"name": "WIN-SRV-02", "group_name": "prod", "profile_id": prof_id}).to_string()),
+            Some(
+                &json!({"name": "WIN-SRV-02", "group_name": "prod", "profile_id": prof_id})
+                    .to_string(),
+            ),
         );
         assert_eq!(create_b.status, 201);
         let token_b = create_b.json()["token"].as_str().unwrap().to_string();
@@ -396,9 +508,20 @@ mod tests {
         assert!(!initial.body.contains(&token_a));
         let diag = "/api/v1/admin/diagnostics";
         assert_eq!(send_http(addr, "GET", diag, &[], None).status, 401);
-        let action = [auth_hdr[0], ("X-RustGuard-Action", "diagnostics"), ("X-RustGuard-Previous", "none")];
-        let start = |hours| send_http(addr, "POST", diag, &action,
-            Some(&json!({"hours":hours,"agent_id":agent_a_id}).to_string()));
+        let action = [
+            auth_hdr[0],
+            ("X-RustGuard-Action", "diagnostics"),
+            ("X-RustGuard-Previous", "none"),
+        ];
+        let start = |hours| {
+            send_http(
+                addr,
+                "POST",
+                diag,
+                &action,
+                Some(&json!({"hours":hours,"agent_id":agent_a_id}).to_string()),
+            )
+        };
         assert_eq!(start(169).status, 400);
         let batch = start(24).json();
         assert_eq!(batch["agents"].as_array().unwrap().len(), 1);
@@ -449,12 +572,24 @@ mod tests {
             "from":job["from"],"to":job["to"],"version":"0.5.6","debug_enabled":true,
             "status":"ok","truncated":false,"lines":["sample"]
         }});
-        assert_eq!(job["gzip"],true);
+        assert_eq!(job["gzip"], true);
         let compressed = guard_core::diagnostic_wire::gzip_sync(&mut upload)?;
-        let headers = [("Authorization",bearer_a.as_str()),("Content-Encoding","gzip")];
-        assert_eq!(send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(b"bad")).status,400);
-        let uploaded = send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(&compressed));
-        assert_eq!(uploaded.status,200);
+        let headers = [
+            ("Authorization", bearer_a.as_str()),
+            ("Content-Encoding", "gzip"),
+        ];
+        assert_eq!(
+            send_binary(addr, "POST", "/api/v1/agent/sync", &headers, Some(b"bad")).status,
+            400
+        );
+        let uploaded = send_binary(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &headers,
+            Some(&compressed),
+        );
+        assert_eq!(uploaded.status, 200);
         let snapshot = send_http(addr, "GET", health_url, &auth_hdr, None).json();
         let rows = snapshot["agents"].as_array().unwrap();
         let measured = rows.iter().find(|row| row["id"] == agent_a_id).unwrap();
@@ -468,32 +603,86 @@ mod tests {
         let resync_all = format!("{health_url}/resync-all");
         let trigger = ("X-RustGuard-Action", "resync-time");
         let allowed = [auth_hdr[0], trigger];
-        assert_eq!(send_http(addr,"POST",&resync_all,&[trigger],Some("{}")).status,401);
-        assert_eq!(send_http(addr,"POST",&resync,&auth_hdr,Some("{}")).status,400);
-        assert_eq!(send_http(addr,"POST",&resync,&allowed,Some(r#"{"server":"outside"}"#)).status,400);
-        assert_eq!(send_http(addr,"POST",&resync,&allowed,Some("{}")).json()["queued"],1);
-        let group = send_http(addr,"POST",&resync_all,&allowed,Some("{}")).json();
-        assert_eq!(group["pending"],1);
-        assert_eq!(group["unsupported"],1);
-        let delivery = send_binary(addr,"POST","/api/v1/agent/sync",&headers,Some(&compressed)).json();
+        assert_eq!(
+            send_http(addr, "POST", &resync_all, &[trigger], Some("{}")).status,
+            401
+        );
+        assert_eq!(
+            send_http(addr, "POST", &resync, &auth_hdr, Some("{}")).status,
+            400
+        );
+        assert_eq!(
+            send_http(
+                addr,
+                "POST",
+                &resync,
+                &allowed,
+                Some(r#"{"server":"outside"}"#)
+            )
+            .status,
+            400
+        );
+        assert_eq!(
+            send_http(addr, "POST", &resync, &allowed, Some("{}")).json()["queued"],
+            1
+        );
+        let group = send_http(addr, "POST", &resync_all, &allowed, Some("{}")).json();
+        assert_eq!(group["pending"], 1);
+        assert_eq!(group["unsupported"], 1);
+        let delivery = send_binary(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &headers,
+            Some(&compressed),
+        )
+        .json();
         let receipt = delivery["time_sync_job"].as_str().unwrap();
-        assert_eq!(receipt.len(),32);
+        assert_eq!(receipt.len(), 32);
         upload["health"]["time_sync"] = json!({"job":receipt,"phase":"done","code":0});
-        let reply = send_http(addr,"POST","/api/v1/agent/sync",&[headers[0]],Some(&upload.to_string())).json();
-        assert_eq!(reply["ok"],true);
+        let reply = send_http(
+            addr,
+            "POST",
+            "/api/v1/agent/sync",
+            &[headers[0]],
+            Some(&upload.to_string()),
+        )
+        .json();
+        assert_eq!(reply["ok"], true);
         assert!(reply.get("time_sync_job").is_none());
-        let done = send_http(addr,"GET",health_url,&auth_hdr,None);
+        let done = send_http(addr, "GET", health_url, &auth_hdr, None);
         assert!(!done.body.contains(receipt));
         let done = done.json();
-        let finished = done["agents"].as_array().unwrap().iter().find(|row|row["id"]==agent_a_id).unwrap();
-        assert_eq!(finished["time_sync"]["phase"],"done");
-        assert_eq!(finished["status"],"critical");
-        assert!(rows.iter().any(|row| row["id"] != agent_a_id && row["rtt_ms"].is_null()));
-        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["gzip_bytes"], compressed.len());
+        let finished = done["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == agent_a_id)
+            .unwrap();
+        assert_eq!(finished["time_sync"]["phase"], "done");
+        assert_eq!(finished["status"], "critical");
+        assert!(
+            rows.iter()
+                .any(|row| row["id"] != agent_a_id && row["rtt_ms"].is_null())
+        );
+        assert_eq!(
+            send_http(addr, "GET", &report_path, &auth_hdr, None).json()["agents"][0]["report"]["gzip_bytes"],
+            compressed.len()
+        );
         assert!(uploaded.json().get("diagnostic_job").is_none());
-        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).json()["agents"][0]["report"]["lines"][0],"sample");
-        assert_eq!(send_http(addr,"DELETE",&report_path,&action,None).status,200);
-        assert_eq!(send_http(addr,"GET",&report_path,&auth_hdr,None).status,404);
+        assert_eq!(
+            send_http(addr, "GET", &report_path, &auth_hdr, None).json()["agents"][0]["report"]["lines"]
+                [0],
+            "sample"
+        );
+        assert_eq!(
+            send_http(addr, "DELETE", &report_path, &action, None).status,
+            200
+        );
+        assert_eq!(
+            send_http(addr, "GET", &report_path, &auth_hdr, None).status,
+            404
+        );
         assert_eq!(sa_json["ok"], true);
         assert_eq!(sa_json["agent_id"], agent_a_id);
         assert!(sa_json["lists"].is_object());
@@ -532,7 +721,10 @@ mod tests {
             "POST",
             "/api/v1/agent/sync",
             &[("Authorization", &bearer_b)],
-            Some(&json!({"agent_name": "WIN-SRV-02", "lists_revision": 0, "policy_revision": 0}).to_string()),
+            Some(
+                &json!({"agent_name": "WIN-SRV-02", "lists_revision": 0, "policy_revision": 0})
+                    .to_string(),
+            ),
         );
         assert_eq!(sync_b.status, 200);
         let sb_lists = &sync_b.json()["lists"];
@@ -562,8 +754,11 @@ mod tests {
         let mut reissue_headers = auth_hdr.to_vec();
         reissue_headers.push(("X-RustGuard-Action", "reissue"));
         let stale = send_http(
-            addr, "POST", &format!("/api/v1/admin/agents/{agent_a_id}/reissue"),
-            &reissue_headers, Some("{}"),
+            addr,
+            "POST",
+            &format!("/api/v1/admin/agents/{agent_a_id}/reissue"),
+            &reissue_headers,
+            Some("{}"),
         );
         assert_eq!(stale.status, 409);
 
@@ -622,31 +817,72 @@ mod tests {
         let bad_body = json!({"username": "admin", "password": "wrong"}).to_string();
         let xff_attacker = [("X-Forwarded-For", "198.51.100.10, 10.0.0.1")];
         for i in 1..=4 {
-            let r = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&bad_body));
+            let r = send_http(
+                addr,
+                "POST",
+                "/api/v1/auth/login",
+                &xff_attacker,
+                Some(&bad_body),
+            );
             assert_eq!(r.status, 401, "attempt {i} should be 401");
         }
-        let blocked = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&bad_body));
+        let blocked = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_attacker,
+            Some(&bad_body),
+        );
         assert_eq!(blocked.status, 429, "5th failure should trigger 429");
         assert!(blocked.header("retry-after").is_some());
-        assert!(blocked.json()["error"].as_str().unwrap().contains("Слишком много"));
+        assert!(
+            blocked.json()["error"]
+                .as_str()
+                .unwrap()
+                .contains("Слишком много")
+        );
 
         // Even with the right password, blocked IP still gets 429
         let good_body = json!({"username": "admin", "password": "initial-pass-123"}).to_string();
-        let still_blocked = send_http(addr, "POST", "/api/v1/auth/login", &xff_attacker, Some(&good_body));
+        let still_blocked = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_attacker,
+            Some(&good_body),
+        );
         assert_eq!(still_blocked.status, 429);
 
         // 2. Different IP fails twice then succeeds -> resets its failure counter
         let xff_admin = [("X-Forwarded-For", "203.0.113.50")];
         for _ in 0..2 {
-            let r = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&bad_body));
+            let r = send_http(
+                addr,
+                "POST",
+                "/api/v1/auth/login",
+                &xff_admin,
+                Some(&bad_body),
+            );
             assert_eq!(r.status, 401);
         }
-        let login1 = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        let login1 = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_admin,
+            Some(&good_body),
+        );
         assert_eq!(login1.status, 200);
         let cookie1 = login1.cookie_pair("rg_session").unwrap();
 
         // Second session to verify invalidation of other sessions on password change
-        let login2 = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        let login2 = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_admin,
+            Some(&good_body),
+        );
         assert_eq!(login2.status, 200);
         let cookie2 = login2.cookie_pair("rg_session").unwrap();
 
@@ -659,7 +895,10 @@ mod tests {
             "POST",
             "/api/v1/admin/auth/change-password",
             &auth1,
-            Some(&json!({"current_password": "initial-pass-123", "new_password": "short"}).to_string()),
+            Some(
+                &json!({"current_password": "initial-pass-123", "new_password": "short"})
+                    .to_string(),
+            ),
         );
         assert_eq!(too_short.status, 400);
 
@@ -688,7 +927,13 @@ mod tests {
         assert_eq!(check2.status, 401, "other session must be invalidated");
 
         // Old password fails, new password works
-        let old_login = send_http(addr, "POST", "/api/v1/auth/login", &xff_admin, Some(&good_body));
+        let old_login = send_http(
+            addr,
+            "POST",
+            "/api/v1/auth/login",
+            &xff_admin,
+            Some(&good_body),
+        );
         assert_eq!(old_login.status, 401);
         let new_login = send_http(
             addr,
@@ -711,7 +956,8 @@ mod tests {
         {
             let mut rel = state.latest_release.write().unwrap();
             rel.latest_version = Some("9.9.9".into());
-            rel.release_url = Some("https://github.com/onepyad/RustGuard/releases/tag/v9.9.9".into());
+            rel.release_url =
+                Some("https://github.com/onepyad/RustGuard/releases/tag/v9.9.9".into());
             rel.checked_at = Some(db::now_secs());
         }
         let st = Arc::clone(&state);
@@ -739,11 +985,14 @@ mod tests {
             "PUT",
             "/api/v1/admin/settings",
             &auth_hdr,
-            Some(&json!({
-                "telegram_bot_token": "999:secret-token",
-                "telegram_chat_id": "12345",
-                "circuit_breaker_limit_per_min": 2
-            }).to_string()),
+            Some(
+                &json!({
+                    "telegram_bot_token": "999:secret-token",
+                    "telegram_chat_id": "12345",
+                    "circuit_breaker_limit_per_min": 2
+                })
+                .to_string(),
+            ),
         );
         assert_eq!(put_s.status, 200, "put settings: {}", put_s.body);
         assert_eq!(put_s.json()["settings"]["telegram_bot_token"], "");
@@ -755,10 +1004,13 @@ mod tests {
             "PUT",
             "/api/v1/admin/settings",
             &auth_hdr,
-            Some(&json!({
-                "telegram_chat_id": "12345",
-                "circuit_breaker_limit_per_min": 2
-            }).to_string()),
+            Some(
+                &json!({
+                    "telegram_chat_id": "12345",
+                    "circuit_breaker_limit_per_min": 2
+                })
+                .to_string(),
+            ),
         );
         assert_eq!(put_s2.status, 200);
         assert_eq!(put_s2.json()["settings"]["telegram_bot_token_set"], true);

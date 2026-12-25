@@ -9,6 +9,20 @@ use std::net::IpAddr;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[path = "db/fleet.rs"]
+mod fleet;
+#[path = "db/history.rs"]
+mod history;
+use guard_core::sync_lists::{FleetReply, FleetReport};
+#[path = "db/feeds.rs"]
+mod feeds;
+#[path = "db/policies.rs"]
+mod policies;
+#[path = "db/reasons.rs"]
+mod reasons;
+use policies::*;
+use reasons::*;
+
 pub const ONLINE_WINDOW_SECS: u64 = 120;
 pub const SESSION_TTL_SECS: u64 = 7 * 24 * 3600;
 pub const MAX_EVENTS_STORED: i64 = 50_000;
@@ -94,6 +108,7 @@ pub struct BanSyncStatus {
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentView {
     pub enforcement: Option<Enforcement>,
+    pub fleet: Option<serde_json::Value>,
     pub id: i64,
     pub name: String,
     pub hostname: String,
@@ -230,6 +245,7 @@ pub struct ServerSettings {
     pub spike_threshold_per_min: u32,
     pub alert_on_firewall_off: bool,
     pub alert_on_update_error: bool,
+    pub alert_on_health: bool,
     pub cloud_escalation_min_agents: u32,
     pub cloud_escalation_ban_secs: u64,
     pub circuit_breaker_limit_per_min: u32,
@@ -244,6 +260,7 @@ impl Default for ServerSettings {
             offline_alert_mins: 10,
             spike_threshold_per_min: 50,
             alert_on_firewall_off: true,
+            alert_on_health: false,
             alert_on_update_error: true,
             cloud_escalation_min_agents: 2,
             cloud_escalation_ban_secs: 2_592_000,
@@ -262,6 +279,7 @@ pub struct ServerSettingsView {
     pub spike_threshold_per_min: u32,
     pub alert_on_firewall_off: bool,
     pub alert_on_update_error: bool,
+    pub alert_on_health: bool,
     pub cloud_escalation_min_agents: u32,
     pub cloud_escalation_ban_secs: u64,
     pub circuit_breaker_limit_per_min: u32,
@@ -277,6 +295,7 @@ impl ServerSettings {
             offline_alert_mins: self.offline_alert_mins,
             spike_threshold_per_min: self.spike_threshold_per_min,
             alert_on_firewall_off: self.alert_on_firewall_off,
+            alert_on_health: self.alert_on_health,
             alert_on_update_error: self.alert_on_update_error,
             cloud_escalation_min_agents: self.cloud_escalation_min_agents,
             cloud_escalation_ban_secs: self.cloud_escalation_ban_secs,
@@ -357,6 +376,11 @@ pub struct ThreatFeed {
     pub last_fetch_at: Option<u64>,
     pub last_count: i64,
     pub last_error: Option<String>,
+    pub last_good_at: Option<u64>,
+    pub rejected: i64,
+    pub removed: i64,
+    pub review_token: Option<String>,
+    pub review_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -412,6 +436,7 @@ pub struct BanPage {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AgentSyncRequest {
+    pub fleet: Option<FleetReport>,
     pub enforcement: Option<Enforcement>,
     // Absent on legacy clients. An empty string explicitly requests a snapshot.
     pub list_cursor: Option<String>,
@@ -461,6 +486,8 @@ pub struct AgentPolicyPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentSyncResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fleet: Option<FleetReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub list_cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -653,6 +680,12 @@ impl ServerDb {
         if !conn.prepare("SELECT * FROM agents")?.column_names().contains(&"firewall_enabled") {
             conn.execute("ALTER TABLE agents ADD COLUMN firewall_enabled INTEGER", [])?;
         }
+        reasons::migrate(&conn)?;
+        crate::backups::migrate(&conn)?;
+        crate::incidents::migrate(&conn)?;
+        crate::rollout::migrate(&conn)?;
+        history::migrate(&conn)?;
+        fleet::migrate(&conn)?;
         crate::health::migrate(&conn)?;
         crate::time_sync::migrate(&conn)?;
         let db = Self {
@@ -914,7 +947,8 @@ impl ServerDb {
                        AND (g.expires IS NULL OR g.expires > ?1)),
                     p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
                     (SELECT requested_at FROM pending_updates WHERE agent_id=a.id),
-                    a.firewall_enabled
+                    a.firewall_enabled,
+                    (SELECT h.sync_secs FROM health_samples h WHERE h.agent_id=a.id ORDER BY h.at DESC LIMIT 1)
              FROM agents a
              LEFT JOIN policy_profiles p ON p.id = a.profile_id
              ORDER BY a.id ASC",
@@ -937,7 +971,8 @@ impl ServerDb {
                        AND (g.expires IS NULL OR g.expires > ?2)),
                     p.revision, COALESCE((SELECT 4294967296+id FROM policy_delivery WHERE agent_id=a.id),p.revision),
                     (SELECT requested_at FROM pending_updates WHERE agent_id=a.id),
-                    a.firewall_enabled
+                    a.firewall_enabled,
+                    (SELECT h.sync_secs FROM health_samples h WHERE h.agent_id=a.id ORDER BY h.at DESC LIMIT 1)
                  FROM agents a
                  LEFT JOIN policy_profiles p ON p.id = a.profile_id
                  WHERE a.id = ?1",
@@ -1014,6 +1049,10 @@ impl ServerDb {
     /// the first receipt, including when a device is offline or restarting.
     pub fn queue_updates(&self, agent: Option<i64>, now: u64) -> Result<(usize, usize, usize)> {
         let tx = self.conn.unchecked_transaction()?;
+        ensure!(
+            !crate::rollout::active(self)?,
+            "Выполняется поэтапное обновление"
+        );
         let agents = self.list_agents(now)?;
         let (mut queued, mut pending, mut legacy) = (0, 0, 0);
         for a in agents.into_iter().filter(|a| agent.is_none_or(|id| id == a.id)) {
@@ -1046,6 +1085,7 @@ impl ServerDb {
             return Ok(None);
         }
         tx.execute("DELETE FROM time_sync WHERE agent_id=?1", [id])?;
+        tx.execute("DELETE FROM ip_checks WHERE agent_id=?1", [id])?;
         tx.commit()?;
         let view = self
             .get_agent(id, now)?
@@ -1094,7 +1134,9 @@ impl ServerDb {
                 && r.applied <= i64::MAX as u64
                 && r.errors <= u32::MAX as u64
         });
+        let fleet_status = fleet::record_report(&tx, agent, req, now)?;
         let status_json = serde_json::to_string(&serde_json::json!({
+            "fleet":fleet_status,
             "protocols": protocols,
             "ban_status": req.ban_status,
             "enforcement": enforcement,
@@ -1165,6 +1207,10 @@ impl ServerDb {
             )?;
         }
 
+        tx.execute(
+            "DELETE FROM ban_deadlines WHERE expires < ?1",
+            [now.saturating_sub(7 * 86400)],
+        )?;
         // Purge expired lists first
         let mut list_changed = tx.execute(
             "DELETE FROM global_lists WHERE expires IS NOT NULL AND expires <= ?1",
@@ -1173,7 +1219,7 @@ impl ServerDb {
 
         // Fetch assigned policy profile if any
         let profile = match agent.profile_id {
-            Some(pid) => load_profile_in_tx(&tx, pid)?,
+            Some(pid) => history::effective(&tx, pid, agent.id)?,
             None => None,
         };
 
@@ -1213,13 +1259,33 @@ impl ServerDb {
             .list_cursor
             .as_deref()
             .filter(|_| req.ban_page.is_some());
+        let mut fleet = if req.fleet.is_some() {
+            Some(fleet::reply(&tx, agent, now)?)
+        } else {
+            None
+        };
+        if let Some(extra) = &mut fleet {
+            extra.hold_update = crate::rollout::hold(&tx, agent.id, now)?;
+        }
+        let continuation = req
+            .fleet
+            .as_ref()
+            .and_then(|f| f.page.as_ref())
+            .filter(|_| cursor.is_some());
+        let resumed = continuation.and_then(|q| {
+            self.list_cache
+                .borrow()
+                .resume(agent.id, &agent.group_name, lists_revision, q)
+        });
         let resync = cursor.is_some_and(|key| {
             !self
                 .list_cache
                 .borrow()
                 .matches(agent.id, &agent.group_name, req.lists_revision, key)
         });
-        let mut lists = if resync || req.lists_revision != lists_revision {
+        let mut lists = if resumed.is_none()
+            && (resync || req.lists_revision != lists_revision || continuation.is_some())
+        {
             Some(load_effective_lists_in_tx(
                 &tx,
                 &agent.group_name,
@@ -1273,7 +1339,9 @@ impl ServerDb {
         tx.commit()?;
 
         let (list_cursor, list_delta) = match cursor {
+            Some(_) if resumed.is_some() => (continuation.map(|q| q.key.clone()), None),
             Some(key) => {
+                let key = if continuation.is_some() { "" } else { key };
                 let (next, change) = self.list_cache.borrow_mut().prepare(
                     agent.id,
                     &agent.group_name,
@@ -1286,7 +1354,31 @@ impl ServerDb {
             }
             None => (None, None),
         };
+        if let Some(extra) = &mut fleet {
+            extra.reason = if resumed.is_some() {
+                "page"
+            } else if continuation.is_some() {
+                "restart"
+            } else if cursor == Some("") {
+                "initial"
+            } else if resync {
+                "reset"
+            } else if lists.is_some() {
+                "replace"
+            } else if list_delta.is_some() {
+                "delta"
+            } else {
+                "current"
+            }
+            .to_owned();
+            extra.page =
+                resumed.or_else(|| lists.as_ref().and_then(|s| crate::list_cache::page(s, 0)));
+            if extra.page.is_some() {
+                lists = None;
+            }
+        }
         Ok(AgentSyncResponse {
+            fleet,
             list_cursor,
             list_delta,
             update_job,
@@ -1305,132 +1397,6 @@ impl ServerDb {
 
     // --- Centralized Lists ---
 
-    pub fn list_sources(&self, ip: &str, now: u64) -> Result<Vec<GlobalListItem>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, allow, address, scope, expires, source, comment, created_at
-             FROM global_lists WHERE allow=0 AND address=?1 AND (expires IS NULL OR expires>?2)
-             ORDER BY created_at DESC, id DESC",
-        )?;
-        Ok(stmt.query_map(params![ip, now], map_list_row)?.collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn list_page(&self, now: u64, allow: bool, q: &str, page: u64, size: u64) -> Result<ListPage> {
-        let revision = self.purge_expired_lists(now)?;
-        let count = |kind: bool| self.conn.query_row(
-            "SELECT count(*) FROM global_lists WHERE allow=?1", [kind], |r| r.get::<_, u64>(0),
-        );
-        let allow_count = count(true)?;
-        let deny_count = count(false)?;
-        let size = size.clamp(1, 200);
-        let mut filter = " FROM global_lists WHERE allow=?1".to_owned();
-        let mut args = vec![rusqlite::types::Value::Integer(allow as i64)];
-        let total = if q.is_empty() {
-            if allow { allow_count } else { deny_count }
-        } else {
-            filter.push_str(" AND (instr(lower(address),lower(?2)) OR instr(lower(scope),lower(?2))
-                OR instr(lower(source),lower(?2)) OR instr(lower(comment),lower(?2)))");
-            args.push(q.to_owned().into());
-            self.conn.query_row(&format!("SELECT count(*){filter}"),
-                rusqlite::params_from_iter(&args), |r| r.get::<_, u64>(0))?
-        };
-        let page = page.clamp(1, total.div_ceil(size).max(1));
-        args.push((size as i64).into());
-        args.push((((page - 1) * size) as i64).into());
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT id, allow, address, scope, expires, source, comment, created_at{filter}
-             ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
-        ))?;
-        let items = stmt.query_map(rusqlite::params_from_iter(&args), map_list_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(ListPage { revision, allow_count, deny_count, total, page, size, items })
-    }
-
-    pub fn list_global_lists(&self, now: u64) -> Result<(u64, Vec<GlobalListItem>)> {
-        let rev = self.purge_expired_lists(now)?;
-        let mut stmt = self.conn.prepare(
-            "SELECT id, allow, address, scope, expires, source, comment, created_at
-             FROM global_lists
-             ORDER BY allow ASC, created_at DESC, id DESC",
-        )?;
-        let rows = stmt.query_map([], map_list_row)?;
-        let mut items = Vec::new();
-        for item in rows {
-            items.push(item?);
-        }
-        Ok((rev, items))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn add_global_list(
-        &self,
-        allow: bool,
-        address: &str,
-        seconds: Option<u64>,
-        scope: &str,
-        source: &str,
-        comment: &str,
-        now: u64,
-    ) -> Result<(GlobalListItem, u64)> {
-        ensure!(
-            !(allow && seconds.is_some()),
-            "allow list entries do not support expiration"
-        );
-        let canonical = if allow {
-            validate_allow_address(address)?
-        } else {
-            validate_deny_address(address)?
-        };
-        let clean_scope = validate_scope(scope)?;
-        let clean_source = truncate(source.trim(), 64);
-        let clean_comment = truncate(comment.trim(), 256);
-        let expires = match seconds {
-            Some(0) => bail!("duration seconds must be positive"),
-            Some(secs) => Some(now.checked_add(secs).ok_or_else(|| anyhow!("expiry overflow"))?),
-            None => None,
-        };
-
-        self.conn.execute(
-            "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(allow, address, scope) DO UPDATE SET
-               expires = excluded.expires,
-               source = excluded.source,
-               comment = excluded.comment,
-               created_at = excluded.created_at",
-            params![
-                if allow { 1i64 } else { 0i64 },
-                &canonical,
-                &clean_scope,
-                expires.map(|v| v as i64),
-                &clean_source,
-                &clean_comment,
-                now as i64
-            ],
-        )?;
-
-        let rev = self.bump_lists_revision()?;
-        let item = self.conn.query_row(
-            "SELECT id, allow, address, scope, expires, source, comment, created_at
-             FROM global_lists
-             WHERE allow = ?1 AND address = ?2 AND scope = ?3",
-            params![if allow { 1i64 } else { 0i64 }, &canonical, &clean_scope],
-            map_list_row,
-        )?;
-        Ok((item, rev))
-    }
-
-    pub fn delete_global_list(&self, id: i64) -> Result<Option<u64>> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM global_lists WHERE id = ?1", [id])?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        Ok(Some(self.bump_lists_revision()?))
-    }
-
-    // --- Policy Profiles ---
-
     fn profile_exists(&self, id: i64) -> Result<bool> {
         let found: Option<i64> = self
             .conn
@@ -1442,110 +1408,6 @@ impl ServerDb {
             .optional()?;
         Ok(found.is_some())
     }
-
-    pub fn list_profiles(&self) -> Result<Vec<PolicyProfileView>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
-                    p.share_bans, p.protocols_json, p.revision, p.updated_at,
-                    (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count, p.protection_json
-             FROM policy_profiles p
-             ORDER BY p.id ASC",
-        )?;
-        let rows = stmt.query_map([], map_profile_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_profile(&self, id: i64) -> Result<Option<PolicyProfileView>> {
-        self.conn
-            .query_row(
-                "SELECT p.id, p.name, p.mode, p.poll_secs, p.retention_secs,
-                        p.share_bans, p.protocols_json, p.revision, p.updated_at,
-                        (SELECT COUNT(*) FROM agents a WHERE a.profile_id = p.id) AS agent_count, p.protection_json
-                 FROM policy_profiles p
-                 WHERE p.id = ?1",
-                [id],
-                map_profile_row,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn create_profile(&self, input: &ProfileInput, now: u64) -> Result<PolicyProfileView> {
-        let validated = validate_profile_input(input)?;
-        let json = serde_json::to_string(&validated.protocols)?;
-        self.conn.execute(
-            "INSERT INTO policy_profiles(name, mode, poll_secs, retention_secs, share_bans, protocols_json, revision, updated_at, protection_json)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
-            params![
-                validated.name,
-                validated.mode,
-                validated.poll_secs as i64,
-                validated.retention_secs as i64,
-                if validated.share_bans { 1i64 } else { 0i64 },
-                json,
-                now as i64,
-                input.protection.as_ref().map(serde_json::to_string).transpose()?
-            ],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        self.get_profile(id)?
-            .ok_or_else(|| anyhow!("failed to load newly created profile"))
-    }
-
-    pub fn update_profile(
-        &self,
-        id: i64,
-        input: &ProfileInput,
-        now: u64,
-    ) -> Result<Option<PolicyProfileView>> {
-        let validated = validate_profile_input(input)?;
-        let json = serde_json::to_string(&validated.protocols)?;
-        let changed = self.conn.execute(
-            "UPDATE policy_profiles
-             SET name = ?1, mode = ?2, poll_secs = ?3, retention_secs = ?4,
-                 share_bans = ?5, protocols_json = ?6, revision = revision + 1, updated_at = ?7, protection_json = ?9
-             WHERE id = ?8",
-            params![
-                validated.name,
-                validated.mode,
-                validated.poll_secs as i64,
-                validated.retention_secs as i64,
-                if validated.share_bans { 1i64 } else { 0i64 },
-                json,
-                now as i64,
-                id,
-                input.protection.as_ref().map(serde_json::to_string).transpose()?
-            ],
-        )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.get_profile(id)
-    }
-
-    pub fn reapply_profile(&self, id: i64, revision: u64, agent_id: Option<i64>) -> Result<usize> {
-        let n = self.conn.execute(
-            "INSERT OR REPLACE INTO policy_delivery(agent_id)
-             SELECT a.id FROM agents a JOIN policy_profiles p ON p.id=a.profile_id
-             WHERE p.id=?1 AND p.revision=?2 AND (?3 IS NULL OR a.id=?3)",
-            params![id, revision, agent_id],
-        )?;
-        ensure!(n > 0, "Профиль изменён или нет привязанных устройств. Обновите страницу.");
-        Ok(n)
-    }
-
-    pub fn delete_profile(&self, id: i64) -> Result<bool> {
-        let changed = self
-            .conn
-            .execute("DELETE FROM policy_profiles WHERE id = ?1", [id])?;
-        Ok(changed > 0)
-    }
-
-    // --- Events & Overview ---
 
     pub fn query_events(&self, filter: &EventQuery) -> Result<Vec<EventRow>> {
         let limit = filter.limit.clamp(1, 500);
@@ -1598,27 +1460,17 @@ impl ServerDb {
 
     pub fn overview(&self, now: u64) -> Result<OverviewStats> {
         let lists_revision = self.purge_expired_lists(now)?;
-        let online_cutoff = now.saturating_sub(ONLINE_WINDOW_SECS) as i64;
         let day_cutoff = now.saturating_sub(24 * 3600) as i64;
 
-        let total_agents: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM agents", [], |r| r.get(0))?;
-        let online_agents: i64 = self.conn.query_row(
-            "SELECT COUNT(*) FROM agents WHERE last_seen_at IS NOT NULL AND last_seen_at >= ?1",
-            [online_cutoff],
-            |r| r.get(0),
-        )?;
-        let (desired_bans_fleet, active_bans_fleet, enforcement_reports, enforcement_errors) =
-            self.conn.query_row(
-                "SELECT COALESCE(SUM(desired_count), 0),
-                        COALESCE(SUM(json_extract(status_json,'$.enforcement.applied')),0),
-                        COUNT(json_extract(status_json,'$.enforcement.applied')),
-                        COALESCE(SUM(json_extract(status_json,'$.enforcement.errors')),0)
-                 FROM agents WHERE last_seen_at >= ?1",
-                [online_cutoff],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        let agents = self.list_agents(now)?;
+        let total_agents = agents.len() as i64;
+        let online = agents.iter().filter(|a| a.online);
+        let online_agents = online.clone().count() as i64;
+        let desired_bans_fleet = online.clone().map(|a| a.desired_count as i64).sum();
+        let reports = online.filter_map(|a| a.enforcement.as_ref());
+        let enforcement_reports = reports.clone().count() as i64;
+        let active_bans_fleet = reports.clone().map(|r| r.applied as i64).sum();
+        let enforcement_errors = reports.map(|r| r.errors as i64).sum();
         let global_allow_count: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM global_lists WHERE allow = 1",
             [],
@@ -1915,194 +1767,6 @@ impl ServerDb {
     }
 
     // --- Threat Feeds ---
-
-    pub fn list_feeds(&self) -> Result<Vec<ThreatFeed>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
-             FROM threat_feeds
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([], map_feed_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
-    }
-
-    pub fn get_feed(&self, id: i64) -> Result<Option<ThreatFeed>> {
-        self.conn
-            .query_row(
-                "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
-                 FROM threat_feeds
-                 WHERE id = ?1",
-                [id],
-                map_feed_row,
-            )
-            .optional()
-            .map_err(Into::into)
-    }
-
-    pub fn list_due_feeds(&self, now: u64) -> Result<Vec<ThreatFeed>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, name, url, enabled, refresh_mins, last_fetch_at, last_count, last_error
-             FROM threat_feeds
-             WHERE enabled = 1 AND (last_fetch_at IS NULL OR last_fetch_at + refresh_mins * 60 <= ?1)
-             ORDER BY id ASC",
-        )?;
-        let rows = stmt.query_map([now as i64], map_feed_row)?;
-        let mut out = Vec::new();
-        for item in rows {
-            out.push(item?);
-        }
-        Ok(out)
-    }
-
-    pub fn create_feed(&self, input: &ThreatFeedInput) -> Result<ThreatFeed> {
-        let (name, url, refresh_mins) = validate_feed_input(input)?;
-        self.conn.execute(
-            "INSERT INTO threat_feeds(name, url, enabled, refresh_mins)
-             VALUES(?1, ?2, ?3, ?4)",
-            params![name, url, if input.enabled { 1i64 } else { 0i64 }, refresh_mins as i64],
-        )?;
-        let id = self.conn.last_insert_rowid();
-        self.get_feed(id)?
-            .ok_or_else(|| anyhow!("failed to load newly created feed"))
-    }
-
-    pub fn update_feed(&self, id: i64, input: &ThreatFeedInput) -> Result<Option<ThreatFeed>> {
-        let (name, url, refresh_mins) = validate_feed_input(input)?;
-        let changed = self.conn.execute(
-            "UPDATE threat_feeds SET name = ?1, url = ?2, enabled = ?3, refresh_mins = ?4 WHERE id = ?5",
-            params![name, url, if input.enabled { 1i64 } else { 0i64 }, refresh_mins as i64, id],
-        )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.get_feed(id)
-    }
-
-    pub fn delete_feed(&self, id: i64) -> Result<bool> {
-        let tx = self.conn.unchecked_transaction()?;
-        let changed = tx.execute("DELETE FROM threat_feeds WHERE id = ?1", [id])?;
-        if changed > 0 {
-            let source = format!("feed:{id}");
-            let removed = tx.execute(
-                "DELETE FROM global_lists WHERE source = ?1",
-                [source],
-            )?;
-            if removed > 0 {
-                let next = self.lists_revision()?.saturating_add(1);
-                tx.execute(
-                    "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
-                    [next.to_string()],
-                )?;
-            }
-        }
-        tx.commit()?;
-        Ok(changed > 0)
-    }
-
-    pub fn apply_feed_ips(&self, feed_id: i64, ips: &[String], now: u64) -> Result<usize> {
-        let Some(feed) = self.get_feed(feed_id)? else {
-            bail!("threat feed {feed_id} not found");
-        };
-        let tx = self.conn.unchecked_transaction()?;
-        let allowed = load_allow_networks_in_tx(&tx, "global")?;
-        let source = format!("feed:{feed_id}");
-        let comment = format!("Фид: {}", truncate(&feed.name, 120));
-        let ttl = feed.refresh_mins.saturating_mul(60).saturating_mul(2).max(86_400);
-        let expires = now.saturating_add(ttl) as i64;
-
-        let mut old_addrs = BTreeSet::new();
-        let mut renewed = false;
-        {
-            let mut stmt = tx.prepare(
-                "SELECT address,expires FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1",
-            )?;
-            let rows = stmt.query_map([&source], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
-            })?;
-            for r in rows {
-                let (addr, previous) = r?;
-                renewed |= previous != Some(expires);
-                old_addrs.insert(addr);
-            }
-        }
-
-        let mut desired_addrs = BTreeSet::new();
-        for raw in ips {
-            let Ok(canonical) = validate_deny_entry(raw) else {
-                continue;
-            };
-            let Ok(net) = canonical.parse::<Network>() else {
-                continue;
-            };
-            if is_special_or_private_network(net) {
-                continue;
-            }
-            if allowed.iter().any(|allow_net| allow_net.overlaps(&net)) {
-                continue;
-            }
-            desired_addrs.insert(canonical);
-        }
-
-        let mut changed = false;
-        {
-            let mut del = tx.prepare(
-                "DELETE FROM global_lists WHERE allow = 0 AND scope = 'global' AND source = ?1 AND address = ?2",
-            )?;
-            for addr in old_addrs.difference(&desired_addrs) {
-                changed |= del.execute(params![&source, addr])? > 0;
-            }
-        }
-
-        let mut applied_count = 0usize;
-        {
-            let mut upsert = tx.prepare(
-                "INSERT INTO global_lists(allow, address, scope, expires, source, comment, created_at)
-                 VALUES(0, ?1, 'global', ?2, ?3, ?4, ?5)
-                 ON CONFLICT(allow, address, scope) DO UPDATE SET
-                    expires = excluded.expires,
-                    comment = excluded.comment
-                 WHERE global_lists.source = excluded.source",
-            )?;
-            for addr in &desired_addrs {
-                let n = upsert.execute(params![addr, expires, &source, &comment, now as i64])?;
-                if n > 0 {
-                    applied_count += 1;
-                    if !old_addrs.contains(addr) {
-                        changed = true;
-                    }
-                }
-            }
-        }
-
-        tx.execute(
-            "UPDATE threat_feeds SET last_fetch_at = ?1, last_count = ?2, last_error = NULL WHERE id = ?3",
-            params![now as i64, applied_count as i64, feed_id],
-        )?;
-
-        if changed || renewed {
-            let next = self.lists_revision()?.saturating_add(1);
-            tx.execute(
-                "UPDATE meta SET value = ?1 WHERE key = 'lists_revision'",
-                [next.to_string()],
-            )?;
-        }
-
-        tx.commit()?;
-        Ok(applied_count)
-    }
-
-    pub fn record_feed_error(&self, feed_id: i64, error: &str, now: u64) -> Result<()> {
-        let clean_err = truncate(error.trim(), 512);
-        self.conn.execute(
-            "UPDATE threat_feeds SET last_fetch_at = ?1, last_error = ?2 WHERE id = ?3",
-            params![now as i64, clean_err, feed_id],
-        )?;
-        Ok(())
-    }
 }
 
 // --- Internal Row Mappers & Tx Helpers ---
@@ -2111,6 +1775,7 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
     let status_raw: String = r.get(11)?;
     let mut status: serde_json::Value = serde_json::from_str(&status_raw).unwrap_or_default();
     // Existing databases contain just the protocol array.
+    let fleet = status.get("fleet").filter(|v| v.is_object()).cloned();
     let enforcement = serde_json::from_value(status["enforcement"].clone()).ok();
     let ban_status = serde_json::from_value(status["ban_status"].clone()).ok();
     let updater = serde_json::from_value(status["updater"].clone()).ok();
@@ -2122,8 +1787,10 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         status["protocols"].take()
     };
     let last_seen_at: Option<u64> = r.get::<_, Option<i64>>(12)?.map(|v| v as u64);
-    let online = last_seen_at.is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_WINDOW_SECS);
+    let interval = r.get::<_, Option<u64>>(19)?;
+    let online = crate::health::is_online(last_seen_at, interval, now);
     Ok(AgentView {
+        fleet,
         enforcement,
         id: r.get(0)?,
         name: r.get(1)?,
@@ -2147,19 +1814,6 @@ fn map_agent_row(r: &rusqlite::Row<'_>, now: u64) -> rusqlite::Result<AgentView>
         online,
         created_at: r.get::<_, i64>(13)? as u64,
         firewall_enabled: r.get::<_, Option<i64>>(18)?.map(|v| v != 0),
-    })
-}
-
-fn map_feed_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreatFeed> {
-    Ok(ThreatFeed {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        url: r.get(2)?,
-        enabled: r.get::<_, i64>(3)? != 0,
-        refresh_mins: r.get::<_, i64>(4)?.max(5) as u64,
-        last_fetch_at: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
-        last_count: r.get(6)?,
-        last_error: r.get(7)?,
     })
 }
 
@@ -2201,42 +1855,6 @@ fn save_circuit_breaker_in_tx(tx: &Connection, state: &CircuitBreakerState) -> R
     Ok(())
 }
 
-fn normalize_profile_protocols(raw: Vec<PolicyProtocol>) -> Vec<PolicyProtocol> {
-    let mut by_index: BTreeMap<usize, PolicyProtocol> = default_protocols()
-        .into_iter()
-        .map(|p| (p.index, p))
-        .collect();
-    for item in raw {
-        if item.index < Protocol::ALL.len() {
-            by_index.insert(item.index, item);
-        }
-    }
-    by_index.into_values().collect()
-}
-
-fn map_profile_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PolicyProfileView> {
-    let raw_proto: String = r.get(6)?;
-    let protocols = serde_json::from_str::<Vec<PolicyProtocol>>(&raw_proto)
-        .map(normalize_profile_protocols)
-        .unwrap_or_else(|_| default_protocols());
-    Ok(PolicyProfileView {
-        id: r.get(0)?,
-        name: r.get(1)?,
-        mode: r.get(2)?,
-        poll_secs: r.get::<_, i64>(3)?.max(1) as u64,
-        retention_secs: r.get::<_, i64>(4)?.max(1) as u64,
-        share_bans: r.get::<_, i64>(5)? != 0,
-        protocols,
-        revision: r.get::<_, i64>(7)?.max(1) as u64,
-        updated_at: r.get::<_, i64>(8)? as u64,
-        agent_count: r.get(9)?,
-        protection: r.get::<_, Option<String>>(10)?
-            .map(|s| serde_json::from_str(&s))
-            .transpose()
-            .map_err(|e| rusqlite::Error::FromSqlConversionFailure(10, rusqlite::types::Type::Text, Box::new(e)))?,
-    })
-}
-
 fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     let ip: String = r.get(4)?;
     Ok(EventRow {
@@ -2252,267 +1870,6 @@ fn map_event_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         until_at: r.get::<_, Option<i64>>(7)?.map(|v| v as u64),
     })
 }
-
-fn load_profile_in_tx(tx: &Connection, id: i64) -> Result<Option<PolicyProfileView>> {
-    tx.query_row(
-        "SELECT id, name, mode, poll_secs, retention_secs,
-                share_bans, protocols_json, revision, updated_at, 0, protection_json
-         FROM policy_profiles WHERE id = ?1",
-        [id],
-        map_profile_row,
-    )
-    .optional()
-    .map_err(Into::into)
-}
-
-fn load_allow_networks_in_tx(tx: &Connection, group_name: &str) -> Result<Vec<Network>> {
-    let mut stmt = tx.prepare(
-        "SELECT address FROM global_lists
-         WHERE allow = 1 AND (scope = 'global' OR scope = ?1)",
-    )?;
-    let rows = stmt.query_map([group_name], |r| r.get::<_, String>(0))?;
-    let mut nets = Vec::new();
-    for addr in rows.flatten() {
-        if let Ok(net) = addr.parse::<Network>() {
-            nets.push(net);
-        }
-    }
-    Ok(nets)
-}
-
-fn reconcile_shared_bans(
-    tx: &Connection,
-    agent: &AgentAuthRow,
-    req: &AgentSyncRequest,
-    scope: &str,
-    now: u64,
-) -> Result<bool> {
-    let page = req.ban_page.as_ref();
-    if let Some(p) = page {
-        ensure!(
-            req.shared_bans.len() + p.manual.len() <= MAX_SYNC_BATCH,
-            "ban page too large"
-        );
-        ensure!(
-            !matches!((p.after, p.through), (Some(a), Some(b)) if a >= b),
-            "invalid ban interval"
-        );
-    } else if req.shared_bans.is_empty() {
-        return Ok(false);
-    }
-
-    let in_range = |ip: IpAddr| {
-        page.is_none_or(|p| p.after.is_none_or(|a| ip > a) && p.through.is_none_or(|b| ip <= b))
-    };
-    let allowed = load_allow_networks_in_tx(tx, &agent.group_name)?;
-    let source = format!("shared:{}", truncate(
-        if agent.name.is_empty() { &req.hostname } else { &agent.name }, 48));
-    let mut incoming: BTreeMap<String, (Option<u64>, String, bool)> = BTreeMap::new();
-    let auto = req.shared_bans.iter().map(|b| {
-        (
-            b.ip.as_str(),
-            Some(b.until),
-            format!("Автобан ({})", truncate(&b.protocol, 32)),
-            true,
-        )
-    });
-    let manual = page
-        .into_iter()
-        .flat_map(|p| &p.manual)
-        .map(|(ip, until)| (ip.as_str(), *until, "Ручная блокировка".to_owned(), false));
-    for (raw, until, comment, is_auto) in auto.chain(manual) {
-        if until.is_some_and(|t| t <= now || t > i64::MAX as u64) {
-            continue;
-        }
-        let Ok(address) = validate_deny_address(raw) else {
-            continue;
-        };
-        let ip = address.parse::<IpAddr>()?;
-        ensure!(in_range(ip), "IP outside submitted ban interval");
-        if !allowed.iter().any(|net| net.contains(ip)) {
-            incoming.insert(address, (until, comment, is_auto));
-        }
-    }
-
-    let mut changed = false;
-    // A failed backend may have lost acknowledgements. A partial page is
-    // not evidence of operator-requested removals. Expiry is still enforced.
-    let incomplete = req.enforcement.as_ref().is_some_and(|r| {
-        r.applied < req.desired_count
-            || matches!(r.backend, guard_core::sync_lists::Backend::Unavailable)
-    });
-    if page.is_some() && !incomplete {
-        let mut old = tx.prepare("SELECT address FROM global_lists WHERE scope=?1")?;
-        let mut remove = tx.prepare("DELETE FROM global_lists WHERE scope=?1 AND address=?2")?;
-        for entry in old.query_map([scope], |r| r.get::<_, String>(0))? {
-            let addr = entry?;
-            if !incoming.contains_key(&addr) && in_range(addr.parse()?) {
-                changed |= remove.execute(params![scope, addr])? > 0;
-            }
-        }
-    }
-
-    let settings = load_settings_in_tx(tx)?;
-    let mut cb = load_circuit_breaker_in_tx(tx)?;
-    let has_auto = incoming.values().any(|(_, _, is_auto)| *is_auto);
-
-    let mut existing_in_scope = HashSet::new();
-    let mut recent_auto_bans: i64 = 0;
-    if has_auto {
-        let mut stmt = tx.prepare("SELECT address FROM global_lists WHERE allow=0 AND scope=?1")?;
-        for row in stmt.query_map([scope], |r| r.get::<_, String>(0))? {
-            existing_in_scope.insert(row?);
-        }
-        if !cb.tripped && settings.circuit_breaker_limit_per_min > 0 {
-            let cutoff = now.saturating_sub(60) as i64;
-            recent_auto_bans = tx.query_row(
-                "SELECT COUNT(*) FROM global_lists
-                 WHERE allow = 0 AND scope GLOB '@agent:*' AND source LIKE 'shared:%' AND created_at >= ?1",
-                [cutoff],
-                |r| r.get(0),
-            )?;
-        }
-    }
-
-    let mut upsert = tx.prepare(
-        "INSERT INTO global_lists(allow,address,scope,expires,source,comment,created_at)
-         VALUES(0,?1,?2,?3,?4,?5,?6)
-         ON CONFLICT(allow,address,scope) DO UPDATE SET
-            expires=excluded.expires, source=excluded.source, comment=excluded.comment
-         WHERE (global_lists.expires IS NOT excluded.expires OR
-                global_lists.source != excluded.source OR
-                (global_lists.comment != excluded.comment AND
-                 instr(global_lists.comment, excluded.comment || ' (эскалация:') != 1))
-           AND (?7 OR global_lists.expires < excluded.expires)",
-    )?;
-    let mut count_agents_stmt = tx.prepare(
-        "SELECT COUNT(DISTINCT scope) FROM global_lists
-         WHERE allow = 0 AND address = ?1 AND scope GLOB '@agent:*'
-           AND (expires IS NULL OR expires > ?2)",
-    )?;
-    let mut escalate_stmt = tx.prepare(
-        "UPDATE global_lists
-         SET expires = CASE WHEN expires IS NULL THEN NULL WHEN expires < ?1 THEN ?1 ELSE expires END,
-             comment = CASE
-                 WHEN instr(comment, '(эскалация:') > 0 THEN substr(comment, 1, instr(comment, '(эскалация:') - 1) || ?2
-                 ELSE comment || ' ' || ?2
-             END
-         WHERE allow = 0 AND address = ?3 AND scope GLOB '@agent:*'
-           AND (expires IS NULL OR expires > ?4)
-           AND ( (expires IS NOT NULL AND expires < ?5) OR comment NOT LIKE '%' || ?2 || '%' )",
-    )?;
-
-    let mut newly_added_auto: i64 = 0;
-    for (address, (until, comment, is_auto)) in incoming {
-        let already_exists = existing_in_scope.contains(&address);
-        if is_auto && !already_exists {
-            if cb.tripped {
-                continue;
-            }
-            if settings.circuit_breaker_limit_per_min > 0
-                && recent_auto_bans + newly_added_auto >= settings.circuit_breaker_limit_per_min as i64
-            {
-                cb.tripped = true;
-                cb.tripped_at = Some(now);
-                cb.reason = Some(format!(
-                    "Превышен лимит глобальных автобанов: {} за 60 сек (лимит {})",
-                    recent_auto_bans + newly_added_auto,
-                    settings.circuit_breaker_limit_per_min
-                ));
-                save_circuit_breaker_in_tx(tx, &cb)?;
-                continue;
-            }
-        }
-
-        let affected = upsert.execute(params![
-            &address,
-            scope,
-            until,
-            &source,
-            &comment,
-            now,
-            page.is_some()
-        ])?;
-        if affected > 0 {
-            changed = true;
-            if is_auto && !already_exists {
-                newly_added_auto += 1;
-                existing_in_scope.insert(address.clone());
-            }
-        }
-
-        if is_auto
-            && settings.cloud_escalation_min_agents > 0
-            && settings.cloud_escalation_ban_secs > 0
-        {
-            let distinct_agents: i64 =
-                count_agents_stmt.query_row(params![&address, now as i64], |r| r.get(0))?;
-            if distinct_agents >= settings.cloud_escalation_min_agents as i64 {
-                let escalated_until = now.saturating_add(settings.cloud_escalation_ban_secs);
-                let threshold_until = escalated_until.saturating_sub(3600);
-                let esc_note = format!("(эскалация: {distinct_agents} серв.)");
-                let esc_updated = escalate_stmt.execute(params![
-                    escalated_until as i64,
-                    &esc_note,
-                    &address,
-                    now as i64,
-                    threshold_until as i64
-                ])?;
-                changed |= esc_updated > 0;
-            }
-        }
-    }
-    Ok(changed)
-}
-
-fn load_effective_lists_in_tx(
-    tx: &Connection,
-    group_name: &str,
-    own_scope: &str,
-) -> Result<AgentListsPayload> {
-    let mut stmt = tx.prepare(
-        "SELECT allow, address, expires
-         FROM global_lists
-         WHERE scope = 'global' OR scope = ?1 OR (scope GLOB '@agent:*' AND scope != ?2)
-         ORDER BY allow DESC, address ASC",
-    )?;
-    let mut allow_set = BTreeSet::new();
-    let mut deny: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    let mut deny_networks: BTreeMap<String, Option<u64>> = BTreeMap::new();
-    let mut rows = stmt.query([group_name, own_scope])?;
-    while let Some(row) = rows.next()? {
-        let is_allow = row.get::<_, i64>(0)? != 0;
-        let addr: String = row.get(1)?;
-        let exp: Option<u64> = row.get::<_, Option<i64>>(2)?.map(|v| v as u64);
-        if is_allow {
-            allow_set.insert(addr);
-        } else {
-            // Keep historical entries visible/removable, but never distribute unsafe denies.
-            if !addr.parse::<Network>().is_ok_and(|net| !net.unsafe_for_global_deny()) {
-                continue;
-            }
-            let target = if addr.contains('/') {
-                &mut deny_networks
-            } else {
-                &mut deny
-            };
-            target
-                .entry(addr)
-                .and_modify(|existing| match (*existing, exp) {
-                    (None, _) | (_, None) => *existing = None,
-                    (Some(a), Some(b)) => *existing = Some(a.max(b)),
-                })
-                .or_insert(exp);
-        }
-    }
-    Ok(AgentListsPayload {
-        allow: allow_set.into_iter().collect(),
-        deny,
-        deny_networks,
-    })
-}
-
-// --- Validation Helpers ---
 
 pub fn validate_http_url(url: &str) -> Result<String> {
     let trimmed = url.trim();
@@ -2989,7 +2346,11 @@ mod tests {
             db.add_global_list(false, "224.0.0.1", None, "global", "manual", "", now)
                 .is_err()
         );
-        // Allow entry with expiry must be rejected
+        // Temporary exceptions are host-only and cannot overwrite a permanent grant.
+        assert!(
+            db.add_global_list(true, "10.0.0.1", Some(60), "global", "manual", "", now)
+                .is_ok()
+        );
         assert!(
             db.add_global_list(true, "10.0.0.0/8", Some(60), "global", "manual", "", now)
                 .is_err()
@@ -3106,6 +2467,7 @@ mod tests {
         let auth_b = db.find_agent_by_token(&token_b)?.unwrap();
 
         let mut request = AgentSyncRequest {
+            fleet: None,
             enforcement: None,
             list_cursor: None,
             health: serde_json::Value::Null,
@@ -3188,6 +2550,7 @@ mod tests {
         let resp_b = db.process_agent_sync(
             &auth_b,
             &AgentSyncRequest {
+                fleet: None,
                 enforcement: None,
                 list_cursor: None,
                 health: serde_json::Value::Null,
@@ -3285,6 +2648,7 @@ mod tests {
         let sync_dmz = db.process_agent_sync(
             &auth_dmz,
             &AgentSyncRequest {
+                fleet: None,
                 enforcement: None,
                 list_cursor: None,
                 health: serde_json::Value::Null,
@@ -3316,6 +2680,7 @@ mod tests {
         let sync_corp = db.process_agent_sync(
             &auth_corp,
             &AgentSyncRequest {
+                fleet: None,
                 enforcement: None,
                 list_cursor: None,
                 health: serde_json::Value::Null,
@@ -3724,16 +3089,21 @@ mod tests {
         // Second agent reports same IP -> escalates to 30 days (2_592_000s)
         db.process_agent_sync(&auth_b, &ban_req, now)?;
         let (_, lists2) = db.list_global_lists(now)?;
-        let entries: Vec<_> = lists2.iter().filter(|i| i.address == "198.51.100.77").collect();
-        assert_eq!(entries.len(), 2);
-        for e in &entries {
-            assert_eq!(e.expires, Some(now + 2_592_000));
-            assert!(
-                e.comment.contains("(эскалация: 2 серв.)"),
-                "unexpected comment: {}",
-                e.comment
-            );
-        }
+        let entries: Vec<_> = lists2
+            .iter()
+            .filter(|i| i.address == "198.51.100.77")
+            .collect();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|e| e.expires == Some(now + 3600))
+                .count(),
+            2
+        );
+        let extended = entries.iter().find(|e| e.source == "escalation").unwrap();
+        assert_eq!(extended.expires, Some(now + 2_592_000));
+        assert!(extended.comment.contains("эскалация: 2 серв."));
 
         // Third agent receives the escalated ban expiry
         let empty_req: AgentSyncRequest = serde_json::from_value(serde_json::json!({
@@ -3988,3 +3358,7 @@ mod incremental_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "db/regression.rs"]
+mod regression;

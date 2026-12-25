@@ -101,15 +101,33 @@ unsafe extern "system" {
     fn SetTcpEntry(p_tcp_row: *const MibTcpRow) -> u32;
 }
 
-/// Best-effort termination of all active IPv4 TCP connections to/from `ip`
-/// via `iphlpapi.dll` (`GetExtendedTcpTable` + `SetTcpEntry` with
-/// `MIB_TCP_STATE_DELETE_TCB`). Compatible with Windows 7 / Server 2008 R2+.
-/// Returns the number of TCP sessions dropped (0 for IPv6, no matches, or error).
+/// Keep the existing IPv4-only policy. A sizing probe and one snapshot serve
+/// all new addresses; a growing OS table may need a bounded resize retry.
 pub fn drop_active_tcp_connections(ip: IpAddr) -> usize {
-    let IpAddr::V4(v4) = guard_core::normalize(ip) else {
+    drop_active_tcp_batch([ip])
+}
+fn tcp_batch(
+    ips: impl IntoIterator<Item = IpAddr>,
+    read: impl FnOnce(&std::collections::HashSet<u32>) -> usize,
+) -> usize {
+    let targets: std::collections::HashSet<_> = ips
+        .into_iter()
+        .filter_map(|ip| match guard_core::normalize(ip) {
+            IpAddr::V4(v4) => Some(u32::from_ne_bytes(v4.octets())),
+            _ => None,
+        })
+        .collect();
+    if targets.is_empty() {
         return 0;
-    };
-    let target_addr = u32::from_ne_bytes(v4.octets());
+    }
+    read(&targets)
+}
+
+pub fn drop_active_tcp_batch(ips: impl IntoIterator<Item = IpAddr>) -> usize {
+    tcp_batch(ips, terminate_matches)
+}
+
+fn terminate_matches(targets: &std::collections::HashSet<u32>) -> usize {
     let mut size: u32 = 0;
     // SAFETY: first call with null buffer queries the required byte size.
     let rc = unsafe {
@@ -175,7 +193,7 @@ pub fn drop_active_tcp_connections(ip: IpAddr) -> usize {
 
     let mut dropped = 0usize;
     for row in rows {
-        if row.dw_remote_addr == target_addr {
+        if targets.contains(&row.dw_remote_addr) {
             let kill = MibTcpRow {
                 dw_state: MIB_TCP_STATE_DELETE_TCB,
                 dw_local_addr: row.dw_local_addr,
@@ -1083,7 +1101,6 @@ impl WindowsFirewall {
             }
         }
 
-        let prev_applied = applied.clone();
         let mut new_applied = BTreeSet::new();
         let mut new_applied_networks = BTreeSet::new();
         for (idx, chunk_entries) in &chunks {
@@ -1135,10 +1152,6 @@ impl WindowsFirewall {
                     .unwrap_or_else(fallback_entry);
                 errors.push((rep, e));
             }
-        }
-
-        for &ip in new_applied.difference(&prev_applied) {
-            let _ = drop_active_tcp_connections(ip);
         }
 
         *applied = new_applied;
@@ -1410,6 +1423,39 @@ mod tests {
         let (_domain, _private, _public) = fw
             .profile_states()
             .expect("WindowsFirewall::profile_states");
+    }
+
+    #[test]
+    fn one_tcp_inventory_per_nonempty_ipv4_change_set() {
+        for size in [100u32, 2500, 10000] {
+            let ips: Vec<_> = (0..size)
+                .map(|i| IpAddr::V4((0xc0000200u32 + i).into()))
+                .collect();
+            let remote = [0xc0000200u32, 0xc0000280, 0xc0001000, 0xcb007109];
+            let old = remote
+                .iter()
+                .filter(|&&v| ips.contains(&IpAddr::V4(v.into())))
+                .count();
+            let mut scans = 0;
+            let start = std::time::Instant::now();
+            let count = tcp_batch(ips, |targets| {
+                scans += 1;
+                remote
+                    .iter()
+                    .filter(|&&ip| targets.contains(&ip.to_be()))
+                    .count()
+            });
+            assert_eq!((scans, count), (1, old));
+            eprintln!(
+                "{size} IPs, {scans} TCP snapshot, matched {count}, {:?}",
+                start.elapsed()
+            );
+        }
+        assert_eq!(tcp_batch([], |_| panic!("empty set")), 0);
+        assert_eq!(
+            tcp_batch(["2001:db8::1".parse().unwrap()], |_| panic!("IPv6")),
+            0
+        );
     }
 
     #[test]

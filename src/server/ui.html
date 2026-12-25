@@ -165,7 +165,7 @@ tbody tr:hover { background: rgba(255, 255, 255, 0.02); }
 /* Inputs & Buttons */
 .field { margin-bottom: 14px; }
 .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; font-weight: 500; }
-input[type="text"], input[type="password"], input[type="number"], select, textarea {
+input[type="text"], input[type="search"], input[type="password"], input[type="number"], select, textarea {
   width: 100%; background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: 7px; padding: 8px 10px;
   outline: none; transition: border-color 0.15s;
@@ -507,6 +507,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 .form-grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .fw-tag { margin-top: 4px; }
 
+/* RUSTGUARD_TOOLS_STYLE */
 </style>
 </head>
 <body>
@@ -588,6 +589,7 @@ input:focus, select:focus, textarea:focus { border-color: var(--accent); }
 </div>
 
 <!-- Modal Container -->
+<dialog id="ops" aria-labelledby="op-title"></dialog>
 <div id="modal-root" class="modal-backdrop hidden"></div>
 <div id="toast" class="toast hidden"></div>
 
@@ -722,6 +724,7 @@ async function copyText(text) {
 // --- Auth ---
 
 function showLogin() {
+  document.getElementById('ops')?.close();
   state.user = null;
   Object.assign(fleet,{status:'all',group:'',search:'',expanded:null});
   closeModal();
@@ -813,6 +816,7 @@ function startTimer() {
   if (!document.getElementById('auto-refresh').checked) return;
   state.timer = setInterval(() => {
     // Do not interrupt profile editing or open modals
+    if (opRoot.open) return;
     if (!document.getElementById('modal-root').classList.contains('hidden')) return;
     if (state.view === 'agents' && document.activeElement?.closest('.fleet-links')) return;
     if (state.view === 'events' && document.querySelector('#events-filter-form:focus-within, #events-filter-form[data-editing]')) return;
@@ -884,23 +888,25 @@ async function loadCurrentView(silent = false) {
   const stale=document.getElementById('stale-data');
   try {
     if (state.view === 'dashboard') {
-      const [overview, analytics] = await Promise.all([
+      const [overview, analytics, health] = await Promise.all([
         api('/api/v1/admin/overview'),
-        api('/api/v1/admin/analytics')
+        api('/api/v1/admin/analytics'),api('/api/v1/admin/health')
       ]);
       if (state.view !== 'dashboard') return;
       state.overview = overview;
+      healthMap(health);
       state.analytics = analytics;
       updateServerChrome(overview);
       renderDashboard();
     } else if (state.view === 'health') {
       await loadHealth(silent);
     } else if (state.view === 'agents') {
-      const [ag, pr] = await Promise.all([
+      const [ag, pr, health] = await Promise.all([
         api('/api/v1/admin/agents'),
-        api('/api/v1/admin/profiles')
+        api('/api/v1/admin/profiles'),api('/api/v1/admin/health')
       ]);
       if (state.view !== 'agents') return;
+      healthMap(health);
       state.agents = ag.agents || [];
       state.profiles = pr.profiles || [];
       renderAgents();
@@ -927,8 +933,9 @@ async function loadCurrentView(silent = false) {
       state.agents = ag.agents || [];
       renderLists();
     } else if (state.view === 'profiles') {
-      const pr = await api('/api/v1/admin/profiles');
+      const [pr,ag]=await Promise.all([api('/api/v1/admin/profiles'),api('/api/v1/admin/agents')]);
       if (state.view !== 'profiles') return;
+      state.agents=ag.agents||[];
       state.profiles = pr.profiles || [];
       if (!state.selectedProfileId && state.profiles.length > 0) {
         state.selectedProfileId = state.profiles[0].id;
@@ -1033,14 +1040,17 @@ function timeSyncControl(a) {
   const code = (winCode >>> 16) === 0x8007 ? (winCode & 0xffff) : winCode;
   const issue = ({5:'Нет прав',1058:'Служба отключена',1060:'Служба не установлена',
     1062:'Служба остановлена',1223:'Служба агента перезапущена',1460:'Истекло время ожидания'})[code] || 'Ошибка Windows Time';
-  const text = t.phase === 'done' ? 'Команда выполнена' + (a.clock_measured_at > t.finished_at ? '' : ' · ждём замер')
+  const text = t.phase === 'done' ? 'Команда выполнена' + ({verified:' · время проверено',remaining:' · отклонение осталось',expired:' · нет свежих замеров',measuring:' · ждём два замера'}[t.verification] || (a.clock_measured_at > t.finished_at ? '' : ' · ждём замер'))
     : t.phase === 'failed' ? issue+' (0x'+winCode.toString(16).padStart(8,'0').toUpperCase()+')'
     : t.phase === 'expired' ? 'Нет подтверждения за 15 мин' : pending[t.phase] || '';
-  const colour = ['failed','expired'].includes(t.phase) ? 'var(--red)' : 'var(--muted)';
+  const colour = ['failed','expired'].includes(t.phase) || t.verification==='remaining' ? 'var(--red)' : 'var(--muted)';
   return `<div><button class="btn btn-sm sync-time" data-time-sync onclick="requestTimeSync(${a.id})"
     ${!canResync(a) || timeSyncSubmitting?'disabled':''}>Синхронизировать время</button></div>`
     + (text ? `<div class="small" style="color:${colour}">${esc(text)}</div>
-      <div class="small muted">${esc(fmtTime(t.finished_at || t.requested_at))} · ${esc(t.requested_by)}</div>` : '');
+      <div class="small muted">${esc(fmtTime(t.finished_at || t.requested_at))} · ${esc(t.requested_by)}</div>` : '')
+    + (t.before_ms!=null?`<div class="small muted">До команды · ${healthDuration(t.before_ms,true)}</div>`:'')
+    + (t.after_ms?.length?`<div class="small muted">После · ${t.after_ms.map(v=>healthDuration(v,true)).join(' / ')}</div>`:'')
+    + (a.fleet?.time_source?`<div class="small muted">${esc(a.fleet.time_source)}<br>${esc(a.fleet.last_time_sync||'')}</div>`:'');
 }
 
 function healthDuration(ms, signed = false) {
@@ -1346,6 +1356,7 @@ function renderDashboard() {
         <div class="kpi-sub">Без исключений в базе: ${esc(o.total_events)} · Исключений за 24 ч: ${esc(o.exempt_24h)}</div>
       </div>
     </div>
+    ${attentionPanel()}
     ${renderAnalyticsSection(state.analytics)}
     <div class="grid-2">
       <div class="panel">
@@ -1381,7 +1392,9 @@ function delivery(a) {
   const needsUpdate = state.profiles.find(p=>p.id === a.profile_id)?.protection && a.ban_status?.pull_settings == null;
   const ok = a.profile_confirmed && !off && !needsUpdate;
   const label = off ? 'Приём выключен' : needsUpdate ? 'Обновите клиент' : ok ? 'Подтверждён' : 'Ждём подтверждения';
-  return `<div class="small" style="color:var(--${ok?'green':'amber'})">${label} · №${a.profile_revision}</div>`;
+  const drift=a.fleet?.drift;
+  const match=ok&&Array.isArray(drift)?(drift.length?`<button class="icon-link" onclick="showDrift(${a.id})">Различий · ${drift.length}</button>`:'<div class="small muted">Совпадает</div>'):'';
+  return `<div class="small" style="color:var(--${ok?'green':'amber'})">${ok?'Получен':label} · №${a.profile_revision}</div>${match}`;
 }
 
 async function applyProfile(id, agentId = null) {
@@ -1555,6 +1568,8 @@ function updateStatus(a) {
   const errors = {
     start:'Не удалось запустить PowerShell',busy:'Установщик занят',github:'GitHub недоступен',
     release:'Проверьте файлы релиза',download:'Ошибка загрузки',checksum:'Не совпала SHA-256',
+    zip_library:'Нет библиотеки ZIP',zip_open:'Не удалось открыть ZIP',zip_entry:'Нет файла в архиве',
+    zip_extract:'Ошибка извлечения файла',zip_launch:'Ошибка запуска новой версии',zip_version:'Получена другая версия',
     archive:'Ошибка архива или версии',install:'Служба изменилась',rollback:'Проверьте службу вручную',
     restored:'Восстановлена прежняя версия',interrupted:'Обновление прервано',version:'Версия не совпала',
     state:'Ошибка записи состояния'
@@ -1628,6 +1643,7 @@ function fleetDetails(a,issue) {
     ['Назначено · Применено · Ошибок',waiting?'—':`${esc(a.desired_count)} · ${esc(r?.applied??'—')} · ${esc(r?.errors??'—')}`],
     ['Последняя ошибка службы',recent],
     ...(r?.current_error?[['Ошибка применения',`<span class="failed">${esc(r.current_error)}</span>`]]:[]),
+    ...fleetMeta(a),
     ['Обмен блокировками',issue?esc(issue):'Отправлено на сервер · '+esc(a.published_bans)],
     ['Обновления',a.updater?esc(!a.updater.auto_check?'Расписание выключено':a.updater.auto_install?'Автоустановка включена':'Только проверка')+
       '<div class="small muted">'+esc(fmtTime(a.updater.checked_at))+'</div>':waiting?'—':'Требуется первое обновление']
@@ -1702,11 +1718,13 @@ function filterFleet() {
   const candidates=state.agents.filter(a=>
     (!fleet.group || a.group_name===fleet.group)
     && (!q || [a.name,a.hostname,a.group_name,a.profile_name,a.agent_version,a.os_version,'№'+a.id].join(' ').toLowerCase().includes(q)));
-  const rows=candidates.filter(a=>fleet.status==='all' || linkState(a)===fleet.status);
+  const matches=(a,key)=>key==='all'||(key==='attention'?needsAttention(a):linkState(a)===key);
+  const rows=candidates.filter(a=>matches(a,fleet.status));
+  if(fleet.status==='attention')rows.sort((a,b)=>(state.byAgent.get(a.id)?.priority??5)-(state.byAgent.get(b.id)?.priority??5));
   for(const el of document.querySelectorAll('[data-fleet-status]')) {
     const key=el.dataset.fleetStatus;
     el.setAttribute('aria-pressed',String(fleet.status===key));
-    el.querySelector('span').textContent=key==='all'?candidates.length:candidates.filter(a=>linkState(a)===key).length;
+    el.querySelector('span').textContent=candidates.filter(a=>matches(a,key)).length;
   }
   document.getElementById('fleet-count').textContent='Показано '+rows.length+' из '+state.agents.length;
   document.getElementById('fleet-rows').innerHTML=rows.map(fleetRow).join('');
@@ -1723,12 +1741,12 @@ function renderAgents() {
   content.innerHTML=`<section class="panel fleet" aria-label="Подключённые серверы Windows">
     <div class="fleet-tools">
       <div class="fleet-tabs" role="group" aria-label="Состояние связи">
-        ${[['all','Все'],['online','Онлайн'],['offline','Офлайн'],['waiting','Ожидают']].map(([key,title])=>
+        ${[['all','Все'],['attention','Требуют внимания'],['online','Онлайн'],['offline','Офлайн'],['waiting','Ожидают']].map(([key,title])=>
           `<button data-fleet-status="${key}" id="status-${key}">${title} <span></span></button>`).join('')}
       </div>
       <div class="fleet-actions">
         <button class="btn" onclick="openDiagnostics()">Диагностика</button>
-        <button class="btn" onclick="queueUpdate()" ${empty?'disabled':''}>Обновить все</button>
+        <button class="btn" onclick="openRollout()" ${empty?'disabled':''}>Обновление…</button>
         <button class="btn btn-primary" onclick="openCreateAgentModal()">+ Добавить сервер</button>
       </div>
     </div>
@@ -2065,6 +2083,8 @@ function sender(item) {
 }
 
 function senderLabel(item) {
+  if(item.source==='escalation')return 'Продление центром';
+  if(item.source.startsWith('feed:'))return item.comment || 'Внешний список';
   const a=sender(item);
   return a ? agentName(a) : item.scope.startsWith('@agent:') ? item.source.replace(/^shared:/,'') : 'Администратор';
 }
@@ -2087,6 +2107,7 @@ async function ipInfo(id) {
   const blocks=sources.map(item=>{
     const a=sender(item);
     const attrs = [
+      ['Запись',item.address],
       ['Источник',senderLabel(item)],
       ...(a ? [['Компьютер',a.hostname],['Группа',a.group_name],['Профиль',a.profile_name],['ОС',a.os_version],['Агент',a.agent_version],['Синхронизация',fmtTime(a.last_seen_at)]] : [['Область',item.scope]]),
       ['Причина',item.comment || 'Ручная блокировка'],
@@ -2098,6 +2119,7 @@ async function ipInfo(id) {
   openModal(`<div class="modal"><div class="modal-head"><h3>${esc(ip)} · ${esc(country)}</h3>
       <button class="btn btn-sm" onclick="closeModal()">Закрыть</button></div>
       <div class="modal-body">${blocks || 'Активных блокировок больше нет.'}
+        ${ip.includes('/')?'':`<button class="btn btn-primary" onclick="startIpCheck(this.dataset.ip)" data-ip="${esc(ip)}">Проверить на серверах</button>`}
         <h4>Последние события по IP</h4>
         <div class="table-wrap" id="ip-events">Загрузка…</div>
       </div></div>`);
@@ -2135,7 +2157,7 @@ function renderLists() {
       <td class="small muted">${esc(fmtTime(item.created_at))}</td>
       <td>${item.scope.startsWith('@agent:')
         ? '<span class="small muted">Снять на клиенте</span>'
-        : '<button class="btn btn-sm btn-danger" onclick="deleteListItem(' + item.id + ')">Удалить</button>'}</td>
+        : '<button class="btn btn-sm btn-danger" onclick="removeReason(' + item.id + ')">Удалить</button>'}</td>
     </tr>
   `).join('') || `<tr><td colspan="8" class="muted">${state.listQuery ? 'Ничего не найдено' : 'Список пуст'}</td></tr>`;
 
@@ -2154,16 +2176,15 @@ function renderLists() {
       <div class="panel-body">
         <form id="add-list-form" data-kind="${state.listTab}" class="inline-form">
           <div class="field" style="flex:1.4 1 200px">
-            <label>${isAllow ? 'IP или CIDR (например 192.168.10.0/24)' : 'IP-адрес (IPv4 или IPv6)'}</label>
+            <label>${isAllow ? 'IP или CIDR · временно только IP' : 'IP-адрес (IPv4 или IPv6)'}</label>
             <input name="address" type="text" placeholder="${isAllow ? '10.0.0.0/8' : '203.0.113.50'}" required>
           </div>
-          ${!isAllow ? `
           <div class="field" style="flex:0.8 1 185px">
-            <label for="deny-time">Срок блокировки</label>
-            ${timeField('deny-time', 86400, 'Срок блокировки', true)}
-          </div>` : ''}
+            <label for="deny-time">${isAllow?'Срок исключения для IP':'Срок блокировки'}</label>
+            ${timeField('deny-time',isAllow?900:86400,isAllow?'Срок исключения':'Срок блокировки',true)}
+          </div>
           <div class="field" style="flex:0.8 1 130px">
-            <label>Область (scope)</label>
+            <label>Все или группа</label>
             <input name="scope" type="text" value="global" placeholder="global или группа">
           </div>
           <div class="field" style="flex:1.4 1 180px">
@@ -2171,7 +2192,7 @@ function renderLists() {
             <input name="comment" type="text" placeholder="Причина добавления">
           </div>
           <button type="submit" class="btn ${isAllow ? 'btn-primary' : 'btn-danger'}">
-            ${isAllow ? '+ Добавить в Allow' : '+ Заблокировать'}
+            ${isAllow ? '+ Разрешить' : '+ Заблокировать'}
           </button>
         </form>
       </div>
@@ -2183,6 +2204,7 @@ function renderLists() {
           <label for="list-q">Поиск по всему списку</label>
           <input type="search" maxlength="128" id="list-q" placeholder="IP, CIDR, область, источник или комментарий">
         </div>
+        <button type="button" class="btn" onclick="startIpCheck(document.getElementById('list-q').value)">Проверить IP на серверах</button>
         <button type="submit" class="btn btn-primary">Найти</button>
         <button type="button" class="btn" onclick="state.listQuery='';listGo(1)">Сбросить</button>
         <div class="field"><label for="list-size">Строк на странице</label>
@@ -2215,6 +2237,7 @@ function renderLists() {
   };
   const listForm = document.getElementById('add-list-form');
   if (draft) { listForm.replaceWith(draft); return; }
+  if(isAllow)document.getElementById('deny-time-unit').value='0';
   bindTimeFields(listForm);
   listForm.addEventListener('input', () => { listForm.dataset.editing = 'true'; });
   listForm.addEventListener('submit', async (e) => {
@@ -2226,7 +2249,7 @@ function renderLists() {
         body: JSON.stringify({
           allow: isAllow,
           address: fd.get('address'),
-          seconds: isAllow ? null : timeSeconds('deny-time'),
+          seconds: timeSeconds('deny-time'),
           scope: fd.get('scope') || 'global',
           comment: fd.get('comment') || ''
         })
@@ -2256,16 +2279,6 @@ function setListTab(tab) {
   state.listTab = tab;
   state.listQuery = '';
   listGo(1);
-}
-
-async function deleteListItem(id) {
-  try {
-    await api('/api/v1/admin/lists/' + id, { method: 'DELETE' });
-    toast('Запись удалена');
-    loadCurrentView();
-  } catch (err) {
-    toast('Ошибка: ' + err.message);
-  }
 }
 
 // The API stores seconds. Choose the largest exact unit so editing an existing
@@ -2495,8 +2508,9 @@ function renderProfiles() {
           <h3>Редактирование профиля: ${esc(sel.name)} <span class="muted small">(ревизия #${esc(sel.revision)})</span></h3>
           <div style="display:flex;gap:8px">
             <button type="button" class="btn btn-sm btn-danger" onclick="deleteProfile(${sel.id}, this.dataset.name)" data-name="${esc(sel.name)}">Удалить</button>
+            <button type="button" class="btn btn-sm" onclick="profileHistory(${sel.id})">История профиля</button>
             <button type="button" class="btn btn-sm" id="reapply" onclick="applyProfile(${sel.id})" ${sel.agent_count?'':'disabled'}>Применить повторно (${sel.agent_count})</button>
-            <button type="submit" class="btn btn-sm btn-primary">Сохранить и применить</button>
+            <button type="submit" class="btn btn-sm btn-primary">Проверить и применить…</button>
           </div>
         </div>
         <div class="panel-body">
@@ -2587,9 +2601,7 @@ function renderProfiles() {
           });
         });
         const requested = timeSeconds('pf-ret');
-        const saved = await api('/api/v1/admin/profiles/' + sel.id, {
-          method: 'PUT',
-          body: JSON.stringify({
+        previewProfile(sel,{
             name: document.getElementById('pf-name').value.trim(),
             mode: document.getElementById('pf-mode').value,
             poll_secs: Number(document.getElementById('pf-poll').value),
@@ -2597,12 +2609,7 @@ function renderProfiles() {
             share_bans: document.getElementById('pf-share').checked,
             protection: protectionSettings(),
             protocols
-          })
         });
-        toast(saved.profile?.retention_secs > requested
-          ? 'Профиль сохранён. Хранение событий — ' + timeText(saved.profile.retention_secs) + '.'
-          : 'Профиль сохранён. Применится при следующей синхронизации.');
-        loadCurrentView();
       } catch (err) {
         toast('Ошибка: ' + err.message);
       }
@@ -2777,10 +2784,11 @@ function renderFeeds() {
       <td class="mono small" style="max-width:340px;overflow-wrap:anywhere">${esc(f.url)}</td>
       <td>${f.enabled ? '<span class="badge badge-green">Вкл.</span>' : '<span class="badge badge-gray">Выкл.</span>'}</td>
       <td class="small muted">${esc(f.refresh_mins)} мин</td>
-      <td class="small muted">${f.last_fetch_at ? esc(fmtTime(f.last_fetch_at)) : 'Не загружался'}</td>
-      <td><span class="badge badge-blue">${esc(f.last_count)}</span></td>
+      <td class="small muted">${f.last_fetch_at ? esc(fmtTime(f.last_fetch_at)) : 'Не загружался'}<div>Успех · ${esc(fmtTime(f.last_good_at))}</div></td>
+      <td><span class="badge badge-blue">${esc(f.last_count)}</span><div class="small muted">Отброшено ${f.rejected} · удалено ${f.removed}</div></td>
       <td class="small" style="max-width:220px;overflow-wrap:anywhere">${f.last_error ? `<span style="color:var(--red)">${esc(f.last_error)}</span>` : '<span class="muted">—</span>'}</td>
       <td style="white-space:nowrap">
+        ${f.review_token?`<button class="btn btn-sm" onclick="reviewFeed(${f.id})">Проверить · ${f.last_count} → ${f.review_count}</button>`:''}
         <button class="btn btn-sm" onclick="toggleFeed(${f.id})">${f.enabled ? 'Выкл' : 'Вкл'}</button>
         <button class="btn btn-sm" id="feed-ref-${f.id}" onclick="refreshFeed(${f.id})">Обновить</button>
         <button class="btn btn-sm btn-danger" onclick="deleteFeed(${f.id}, this.dataset.name)" data-name="${esc(f.name)}">Удалить</button>
@@ -2891,6 +2899,7 @@ async function refreshFeed(id) {
     loadCurrentView();
   } catch (err) {
     toast('Ошибка: ' + err.message);
+    if(state.view==='feeds')await loadCurrentView();
     if (btn) { btn.disabled = false; btn.textContent = 'Обновить'; }
   }
 }
@@ -2913,6 +2922,10 @@ function renderSettings() {
   const cloudBanSecs = Number(s.cloud_escalation_ban_secs) > 0 ? Number(s.cloud_escalation_ban_secs) : 2592000;
 
   document.getElementById('main-content').innerHTML = `
+    <section class="panel"><div class="panel-head"><h3>Обслуживание центра</h3><div class="maintenance-actions">
+      <button class="btn btn-sm" onclick="showAudit()">Журнал администратора</button>
+      <button class="btn btn-sm" onclick="showBackups()">Резервные копии</button>
+    </div></div></section>
     <form id="server-settings-form">
       <div class="settings-stack">
         <div class="panel">
@@ -2966,6 +2979,10 @@ function renderSettings() {
                 <span>Оповещать при отключении Windows Firewall на сервере</span>
               </label>
             </div>
+            <div class="field"><label class="checkbox-row">
+              <input id="set-alert-health" type="checkbox" ${s.alert_on_health?'checked':''}>
+              <span>Сообщать о сбоях фильтров, источников, времени и профиля, а также о восстановлении</span>
+            </label></div>
             <div class="field">
               <label class="checkbox-row">
                 <input id="set-alert-upd" type="checkbox" ${s.alert_on_update_error !== false ? 'checked' : ''}>
@@ -3038,6 +3055,7 @@ function renderSettings() {
         offline_alert_mins: Number(document.getElementById('set-offline-mins').value) || 0,
         spike_threshold_per_min: Number(document.getElementById('set-spike').value) || 0,
         alert_on_firewall_off: document.getElementById('set-alert-fw').checked,
+        alert_on_health:document.getElementById('set-alert-health').checked,
         alert_on_update_error: document.getElementById('set-alert-upd').checked,
         cloud_escalation_min_agents: Number(document.getElementById('set-cloud-agents').value) || 0,
         cloud_escalation_ban_secs: timeSeconds('set-cloud-ban') || 2592000,
@@ -3105,6 +3123,7 @@ async function sendTestAlert() {
   }
 }
 
+/* RUSTGUARD_TOOLS_SCRIPT */
 checkAuth();
 </script>
 </body>

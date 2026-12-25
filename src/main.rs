@@ -36,6 +36,7 @@ struct Monitor {
     db: Store,
     engine: Engine,
     last: u64,
+    pending_filters: std::collections::BTreeMap<std::net::IpAddr, std::time::Instant>,
     retention: u64,
 }
 
@@ -57,7 +58,8 @@ impl Monitor {
         let mut trusted = cfg.trusted;
         trusted.extend(db.lists(now)?.allow);
         if cfg.central.enabled && cfg.central.pull_lists {
-            trusted.extend(db.central_lists(now)?.allow);
+            // Expiry uses the persisted centre clock in Control, including immediately after restart.
+            trusted.extend(db.central_lists(0)?.allow);
         }
         let mut engine = Engine::new(cfg.policy, trusted);
         engine.set_blocking_rules(cfg.blocking_rules);
@@ -81,8 +83,17 @@ impl Monitor {
             db,
             engine,
             last,
+            pending_filters: Default::default(),
             retention: cfg.retention_secs,
         })
+    }
+
+    fn track_decision(&mut self, ip: std::net::IpAddr, d: Decision) {
+        if matches!(d, Decision::BlockUntil(_)) && self.pending_filters.len() < 100_000 {
+            self.pending_filters
+                .entry(ip)
+                .or_insert_with(std::time::Instant::now);
+        }
     }
 
     fn process(&mut self, ev: events::Event, now: u64) -> Result<Option<Decision>> {
@@ -116,6 +127,7 @@ impl Monitor {
             .engine
             .failure_with_user(at, protocol, ip, ev.username.as_deref())
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        self.track_decision(ip, decision);
         let recorded = match ev.username.as_deref() {
             Some(user) => self.db.record_stream_with_user(
                 storage::label(protocol),

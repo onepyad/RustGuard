@@ -150,13 +150,31 @@ impl AppState {
     }
 }
 
+static PAGE: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    include_str!("ui.html")
+        .replace(
+            "/* RUSTGUARD_TOOLS_STYLE */",
+            include_str!("ui/operations.css"),
+        )
+        .replace(
+            "/* RUSTGUARD_TOOLS_SCRIPT */",
+            concat!(
+                include_str!("ui/operations.js"),
+                "\n",
+                include_str!("ui/profiles.js"),
+                "\n",
+                include_str!("ui/maintenance.js")
+            ),
+        )
+});
+
 pub fn handle_request(state: &AppState, req: &HttpRequest) -> HttpResponse {
     let method = req.method.as_str();
     let path = req.path.trim_end_matches('/');
     let path = if path.is_empty() { "/" } else { path };
 
     match (method, path) {
-        ("GET", "/") => HttpResponse::html(include_str!("ui.html")),
+        ("GET", "/") => HttpResponse::html(&PAGE),
         ("GET", "/health") => HttpResponse::json(
             200,
             &json!({
@@ -320,6 +338,7 @@ fn handle_login(state: &AppState, req: &HttpRequest) -> HttpResponse {
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
     match db.login(&body.username, &body.password, now) {
         Ok(Some(token)) => {
+            let _ = db.record_admin(&body.username, "auth/login", 200, "", now);
             state.login_limiter.record_success(&client_ip);
             let secure_flag = if req.is_https() { "; Secure" } else { "" };
             let cookie = format!(
@@ -335,6 +354,7 @@ fn handle_login(state: &AppState, req: &HttpRequest) -> HttpResponse {
             .with_header("Set-Cookie", cookie)
         }
         Ok(None) => {
+            let _ = db.record_admin("anonymous", "auth/login", 401, "", now);
             if let Some(retry_after) = state.login_limiter.record_failure(&client_ip, now) {
                 HttpResponse::error(
                     429,
@@ -354,6 +374,9 @@ fn handle_login(state: &AppState, req: &HttpRequest) -> HttpResponse {
 fn handle_logout(state: &AppState, req: &HttpRequest) -> HttpResponse {
     if let Some(token) = req.cookie(SESSION_COOKIE) {
         let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(Some(user)) = db.validate_session(token, now_secs()) {
+            let _ = db.record_admin(&user.username, "auth/logout", 200, "", now_secs());
+        }
         let _ = db.delete_session(token);
     }
     let secure_flag = if req.is_https() { "; Secure" } else { "" };
@@ -404,7 +427,8 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
     let sub = &path["/api/v1/admin/".len()..];
     let segments: Vec<&str> = sub.split('/').collect();
 
-    match (method, segments.as_slice()) {
+    let response = (|| match (method, segments.as_slice()) {
+        (_, ["manage", rest @ ..]) => crate::operations::serve(state, req, rest),
         ("POST", ["auth", "change-password"]) => admin_change_password(state, req, &user),
 
         ("GET", ["overview"]) => admin_overview(state),
@@ -443,6 +467,17 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
         ("POST", ["feeds"]) => admin_create_feed(state, req),
         ("PUT", ["feeds", id_str]) => admin_update_feed(state, req, id_str),
         ("DELETE", ["feeds", id_str]) => admin_delete_feed(state, id_str),
+        ("POST", ["feeds", id_str, "approve"]) => {
+            let Ok(id) = id_str.parse::<i64>() else {
+                return HttpResponse::error(400, "invalid feed");
+            };
+            let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            match db.approve_feed(id, v["token"].as_str().unwrap_or(""), now_secs()) {
+                Ok(n) => HttpResponse::json(200, &json!({"ok":true,"count":n})),
+                Err(e) => HttpResponse::error(409, e.to_string()),
+            }
+        }
         ("POST", ["feeds", id_str, "refresh"]) => admin_refresh_feed(state, id_str),
 
         ("POST", ["agents", "update-all"]) => admin_queue_updates(state, req, None),
@@ -481,7 +516,12 @@ fn handle_admin(state: &AppState, req: &HttpRequest, method: &str, path: &str) -
         ("GET", ["events"]) => admin_events(state, req),
 
         _ => HttpResponse::error(404, "unknown admin endpoint"),
+    })();
+    if method != "GET" {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::operations::audit(&db, &user.username, req, &segments, &response);
     }
+    response
 }
 
 fn parse_id(raw: &str) -> Result<i64, HttpResponse> {
@@ -586,6 +626,7 @@ struct SettingsUpdateReq {
     offline_alert_mins: u64,
     spike_threshold_per_min: u32,
     alert_on_firewall_off: bool,
+    alert_on_health: bool,
     alert_on_update_error: bool,
     cloud_escalation_min_agents: u32,
     cloud_escalation_ban_secs: u64,
@@ -603,6 +644,7 @@ impl Default for SettingsUpdateReq {
             offline_alert_mins: d.offline_alert_mins,
             spike_threshold_per_min: d.spike_threshold_per_min,
             alert_on_firewall_off: d.alert_on_firewall_off,
+            alert_on_health: d.alert_on_health,
             alert_on_update_error: d.alert_on_update_error,
             cloud_escalation_min_agents: d.cloud_escalation_min_agents,
             cloud_escalation_ban_secs: d.cloud_escalation_ban_secs,
@@ -635,6 +677,7 @@ fn admin_put_settings(state: &AppState, req: &HttpRequest) -> HttpResponse {
         offline_alert_mins: body.offline_alert_mins,
         spike_threshold_per_min: body.spike_threshold_per_min,
         alert_on_firewall_off: body.alert_on_firewall_off,
+        alert_on_health: body.alert_on_health,
         alert_on_update_error: body.alert_on_update_error,
         cloud_escalation_min_agents: body.cloud_escalation_min_agents,
         cloud_escalation_ban_secs: body.cloud_escalation_ban_secs,
@@ -1029,6 +1072,13 @@ fn admin_update_profile(state: &AppState, req: &HttpRequest, id_str: &str) -> Ht
         Err(e) => return HttpResponse::error(400, format!("invalid profile JSON: {e}")),
     };
     let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(expected) = serde_json::from_slice::<serde_json::Value>(&req.body)
+        .ok()
+        .and_then(|v| v["expected_revision"].as_u64())
+        && !matches!(db.get_profile(id),Ok(Some(p)) if p.revision==expected)
+    {
+        return HttpResponse::error(409, "Профиль изменён. Загрузите текущую редакцию");
+    }
     match db.update_profile(id, &input, now_secs()) {
         Ok(Some(profile)) => HttpResponse::json(200, &json!({ "ok": true, "profile": profile })),
         Ok(None) => HttpResponse::error(404, "profile not found"),

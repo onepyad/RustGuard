@@ -58,7 +58,7 @@ fn ensure_time_service() -> Result<(), u32> {
     }
 }
 
-fn command() -> io::Result<Command> {
+fn time_command(args: &[&str]) -> io::Result<Command> {
     let mut buffer = [0u16; 32768];
     // SAFETY: the length in UTF-16 code units matches the writable buffer.
     let n = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
@@ -68,12 +68,85 @@ fn command() -> io::Result<Command> {
     let system = PathBuf::from(OsString::from_wide(&buffer[..n]));
     let mut cmd = Command::new(system.join("w32tm.exe"));
     cmd.current_dir(system)
-        .args(["/resync", "/rediscover"])
+        .args(args)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok(cmd)
+}
+
+fn command() -> io::Result<Command> {
+    time_command(&["/resync", "/rediscover"])
+}
+
+// Runs solely on the sync worker. Never change time settings during inventory.
+pub(crate) fn query_status() -> Option<(String, Option<String>)> {
+    use std::io::Read;
+    let mut child = time_command(&["/query", "/status"])
+        .ok()?
+        .stdout(Stdio::piped())
+        .spawn()
+        .ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => break,
+            Ok(None) if start.elapsed() < Duration::from_secs(3) => {
+                thread::sleep(Duration::from_millis(40))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut bytes = Vec::new();
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let mut wide = [0u16; 4096];
+    // SAFETY: the two provided regions are disjoint and length-bounded.
+    let n = unsafe {
+        windows_sys::Win32::Globalization::MultiByteToWideChar(
+            windows_sys::Win32::Globalization::CP_OEMCP,
+            0,
+            bytes.as_ptr(),
+            bytes.len() as i32,
+            wide.as_mut_ptr(),
+            wide.len() as i32,
+        )
+    };
+    parse_status(&String::from_utf16_lossy(&wide[..n as usize]))
+}
+
+fn parse_status(text: &str) -> Option<(String, Option<String>)> {
+    // The basic w32tm report has nine labelled fields. Labels are localized.
+    let fields: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.split_once(':').map(|(_, v)| v.trim()))
+        .collect();
+    if fields.len() != 9 || fields[7].is_empty() {
+        return None;
+    }
+    let when = fields[6];
+    let last = (when.contains(':') && when.bytes().any(|b| b.is_ascii_digit()))
+        .then(|| when.chars().take(80).collect());
+    Some((fields[7].chars().take(140).collect(), last))
+}
+
+#[test]
+fn read_time_source_and_last_success_with_localized_labels() {
+    let report = "1: 0\n2: 1\n3: 2\n4: 0\n5: 1\n6: 0\nУспех: 20.12.2026 10:11:12\nИсточник: dc.example\n9: 10";
+    assert_eq!(
+        parse_status(report),
+        Some(("dc.example".into(), Some("20.12.2026 10:11:12".into())))
+    );
+    assert!(parse_status("No data").is_none());
 }
 
 fn resync() -> Result<(), u32> {

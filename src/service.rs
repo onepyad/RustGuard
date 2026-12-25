@@ -1037,6 +1037,46 @@ mod tests {
     }
 
     #[test]
+    fn continuous_queue_decisions_reach_the_sandbox_filter_between_batches() -> Result<()> {
+        // The unit-test driver is isolated from live Windows filters.
+        let cfg = crate::load(Path::new("guard.example.toml"))?;
+        let mut c = crate::control::Control::new(&cfg)?;
+        let mut m = Monitor::restore(Store::open(Path::new(":memory:"))?, cfg, 100)?;
+        let mut elapsed = Duration::ZERO;
+        let mut record = 0;
+        for batch in 0..20u32 {
+            for i in 0..50 {
+                let ip = std::net::Ipv4Addr::from(0xc612_0001 + batch * 50 + i);
+                for _ in 0..3 {
+                    record += 1;
+                    m.process(
+                        crate::events::Event {
+                            ip: Some(ip.into()),
+                            at: 100,
+                            record,
+                            username: None,
+                        },
+                        100,
+                    )?;
+                }
+            }
+            elapsed += Duration::from_millis(50);
+            if reconciliation_due(true, elapsed, false, false) {
+                assert_eq!(m.pending_filters.len(), 250);
+                c.update(&mut m, 100, false)?;
+                let status = c.handle(&mut m, 100, crate::cli::Request::Status)?;
+                let expected = 50 * (batch + 1);
+                assert_eq!(status["filter_latency"][0], expected);
+                assert_eq!(status["enforcement"]["applied"], expected);
+                assert!(m.pending_filters.is_empty());
+                elapsed = Duration::ZERO;
+            }
+        }
+        assert_eq!(record, 3_000);
+        Ok(())
+    }
+
+    #[test]
     fn safe_data_dir_guard_rejects_system_roots() {
         for unsafe_dir in [
             r"C:\",

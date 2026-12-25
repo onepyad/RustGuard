@@ -1,9 +1,6 @@
 use crate::api::AppState;
-use crate::db::{
-    DEFAULT_FEED_MAX_IPS, ServerSettings, ThreatFeed, now_secs, parse_feed_ips, validate_http_url,
-};
+use crate::db::{ServerSettings, ThreatFeed, now_secs, validate_http_url};
 use anyhow::{Context, Result, bail};
-use guard_core::UpdatePhase;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -166,9 +163,8 @@ pub fn refresh_feed_now(state: &AppState, feed_id: i64) -> Result<Option<ThreatF
     let now = now_secs();
     match fetch_feed_body(&feed.url) {
         Ok(body) => {
-            let ips = parse_feed_ips(&body, DEFAULT_FEED_MAX_IPS);
             let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-            db.apply_feed_ips(feed_id, &ips, now)?;
+            db.accept_feed(&feed, &body, now)?;
             db.get_feed(feed_id)
         }
         Err(err) => {
@@ -227,7 +223,38 @@ pub fn start_background_worker(state: Arc<AppState>) {
 
             loop {
                 let now = now_secs();
-                state.diagnostics.lock().unwrap_or_else(|e| e.into_inner()).expire(now);
+                state
+                    .diagnostics
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expire(now);
+
+                {
+                    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(e) = crate::rollout::tick(&db, now) {
+                        eprintln!("rollout: {e}");
+                    }
+                }
+
+                // Daily backups have a separate SQLite handle so integrity checks and
+                // checksum calculation do not block service reports behind the API mutex.
+                let backup_path = {
+                    let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+                    db.conn
+                        .path()
+                        .filter(|_| crate::backups::due(&db, now).unwrap_or(false))
+                        .map(str::to_owned)
+                };
+                if let Some(path) = backup_path {
+                    let backup =
+                        crate::db::ServerDb::open(std::path::Path::new(&path)).and_then(|db| {
+                            crate::backups::create(&db, "daily", now)?;
+                            db.record_admin("system", "backups/daily", 200, "", now)
+                        });
+                    if let Err(e) = backup {
+                        eprintln!("daily backup: {e}");
+                    }
+                }
 
                 // 1. Fleet monitoring & alerts
                 run_monitor_tick(&state, &mut alert_cooldowns, now);
@@ -282,67 +309,20 @@ fn run_monitor_tick(
 
     let mut pending_alerts: Vec<(String, &'static str, String)> = Vec::new();
 
-    for agent in &agents {
-        let display_name = if agent.name.is_empty() {
-            if agent.hostname.is_empty() {
-                format!("Agent #{}", agent.id)
-            } else {
-                agent.hostname.clone()
-            }
+    let notices = {
+        let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+        crate::incidents::evaluate(&db, &settings, &agents, now).unwrap_or_default()
+    };
+    for notice in notices {
+        let kind = if notice.recovered {
+            "recovered"
         } else {
-            agent.name.clone()
+            notice.kind
         };
-
-        // Offline check
-        let offline_key = format!("offline:{}", agent.id);
-        if settings.offline_alert_mins > 0
-            && let Some(last_seen) = agent.last_seen_at
-        {
-            let age = now.saturating_sub(last_seen);
-            if age > settings.offline_alert_mins.saturating_mul(60) {
-                pending_alerts.push((
-                    offline_key,
-                    "agent_offline",
-                    format!(
-                        "[RustGuard] Сервер «{display_name}» не на связи уже {} мин.",
-                        age / 60
-                    ),
-                ));
-            } else {
-                alert_cooldowns.remove(&offline_key);
-            }
-        } else {
-            alert_cooldowns.remove(&offline_key);
-        }
-
-        // Disabled Windows Firewall check
-        let fw_key = format!("fw_off:{}", agent.id);
-        if settings.alert_on_firewall_off && agent.online && agent.firewall_enabled == Some(false) {
-            pending_alerts.push((
-                fw_key,
-                "firewall_disabled",
-                format!("[RustGuard] На сервере «{display_name}» недоступна фильтрация или отключён профиль Windows Firewall."),
-            ));
-        } else if agent.firewall_enabled == Some(true) || !settings.alert_on_firewall_off {
-            alert_cooldowns.remove(&fw_key);
-        }
-
-        // Update error check
-        let upd_key = format!("upd_err:{}", agent.id);
-        if settings.alert_on_update_error
-            && let Some(ref upd) = agent.updater
-            && upd.phase == UpdatePhase::Failed
-        {
-            let err_detail = upd.error.as_deref().unwrap_or("неизвестная ошибка");
-            pending_alerts.push((
-                upd_key,
-                "update_error",
-                format!(
-                    "[RustGuard] Ошибка обновления агента «{display_name}»: {err_detail}"
-                ),
-            ));
-        } else {
-            alert_cooldowns.remove(&upd_key);
+        let (sent, _) = dispatch_alert(&settings, kind, &notice.text);
+        if sent > 0 {
+            let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = crate::incidents::delivered(&db, &notice);
         }
     }
 
@@ -401,9 +381,8 @@ fn run_feeds_tick(state: &AppState, now: u64) {
     for feed in due {
         match fetch_feed_body(&feed.url) {
             Ok(body) => {
-                let ips = parse_feed_ips(&body, DEFAULT_FEED_MAX_IPS);
                 let db = state.db.lock().unwrap_or_else(|e| e.into_inner());
-                let _ = db.apply_feed_ips(feed.id, &ips, now_secs());
+                let _ = db.accept_feed(&feed, &body, now_secs());
             }
             Err(err) => {
                 let db = state.db.lock().unwrap_or_else(|e| e.into_inner());

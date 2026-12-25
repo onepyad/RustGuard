@@ -16,6 +16,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[path = "agent_fleet.rs"]
+mod agent_fleet;
 #[path = "enforcement.rs"]
 mod enforcement;
 
@@ -47,6 +49,9 @@ pub struct Control {
     wfp: Option<crate::wfp::WfpBlocker>,
     wfp_retry: enforcement::Retry,
     fw_retry: enforcement::Retry,
+    fallback_active: bool,
+    filter_latency: [u64; 3],
+    start_times: Option<[u64; 3]>,
     wfp_active: bool,
     update_error: Option<String>,
     last_service_error: Option<(u64, String)>,
@@ -61,6 +66,7 @@ pub struct Control {
     last_firewall_errors: Vec<String>,
     central: CentralConfig,
     central_state: CentralSyncState,
+    fleet: agent_fleet::LocalFleet,
     list_cursor: Option<String>,
     central_allow_count: usize,
     central_deny_count: usize,
@@ -140,6 +146,9 @@ impl Control {
             wfp: None,
             wfp_retry: Default::default(),
             fw_retry: Default::default(),
+            fallback_active: false,
+            filter_latency: Default::default(),
+            start_times: None,
             wfp_active: false,
             update_error: None,
             last_service_error: None,
@@ -154,6 +163,7 @@ impl Control {
             last_firewall_errors: vec![],
             central: cfg.central.clone(),
             central_state: CentralSyncState::default(),
+            fleet: Default::default(),
             list_cursor: None,
             central_allow_count: 0,
             central_deny_count: 0,
@@ -201,6 +211,7 @@ impl Control {
         control.mode_overridden = mode_overridden;
         control.debug = debug;
         control.sources.set_debug(debug);
+        control.fleet = agent_fleet::LocalFleet::load(db)?;
         control.central_state = central_state;
         control.central_allow_count = cached_central.allow.len();
         control.central_deny_count =
@@ -498,6 +509,7 @@ impl Control {
         m.db.set_mode_override(Some(mode_name(next_mode)))?;
         if self.mode != next_mode {
             self.wfp = None;
+            self.fallback_active = false;
             self.wfp_active = false;
             self.wfp_retry = Default::default();
             self.fw_retry = Default::default();
@@ -542,45 +554,6 @@ impl Control {
 
     // A cursor belongs to a successfully committed SQLite snapshot. It is
     // deliberately volatile: after a crash/restart the server must send a baseline.
-    fn apply_remote_lists(&mut self, db: &mut Store, resp: &Value) -> Result<()> {
-        let revision = resp["lists_revision"]
-            .as_u64()
-            .context("missing list revision")?;
-        let cursor = resp["list_cursor"].as_str();
-        if let Some(key) = cursor {
-            ensure!(
-                key.len() == 32 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-                "invalid list cursor"
-            );
-        }
-        if !resp["list_delta"].is_null() {
-            let change: guard_core::sync_lists::Delta =
-                serde_json::from_value(resp["list_delta"].clone())?;
-            ensure!(
-                resp["lists"].is_null()
-                    && cursor.is_some()
-                    && self.list_cursor.as_deref() == Some(&change.base)
-                    && self.central_state.lists_revision == change.base_revision
-                    && revision > change.base_revision,
-                "list baseline mismatch"
-            );
-            db.apply_list_delta(&change)?;
-        } else if !resp["lists"].is_null() {
-            let full: guard_core::sync_lists::Snapshot =
-                serde_json::from_value(resp["lists"].clone())?;
-            db.replace_central_lists(&full.allow, &full.deny, &full.deny_networks)?;
-        } else {
-            ensure!(
-                revision == self.central_state.lists_revision
-                    && (cursor.is_none() || cursor == self.list_cursor.as_deref()),
-                "missing list changes"
-            );
-        }
-        self.central_state.lists_revision = revision;
-        self.list_cursor = cursor.map(str::to_owned);
-        Ok(())
-    }
-
     fn apply_central_response(
         &mut self,
         m: &mut Monitor,
@@ -601,9 +574,16 @@ impl Control {
             self.central_state.last_event_seq = self.central_state.last_event_seq.max(seq);
         }
 
+        self.fleet.receive(
+            &m.db,
+            resp,
+            self.central.pull_lists,
+            &mut self.last_sync_attempt,
+        )?;
         if self.central.pull_lists
             && let Err(err) = self.apply_remote_lists(&mut m.db, resp)
         {
+            self.fleet.reset_page();
             // Keep the last working rules until a complete replacement is received.
             self.list_cursor = None;
             self.central_state.lists_revision = 0;
@@ -872,7 +852,7 @@ impl Control {
         let recent_events: Vec<Value> = pending_events.into_iter().map(|(_, v)| v).collect();
 
         let local = m.db.lists(now)?;
-        let cloud = m.db.central_lists(now)?;
+        let cloud = self.fleet.lists(&m.db, now)?;
         let (shared_bans, manual_bans, next_ban) =
             self.shared_ban_page(m.engine.ban_details(), &local.deny, now);
         let mut local_applied = 0usize;
@@ -936,6 +916,7 @@ impl Control {
             "policy_revision": self.central_state.policy_revision,
             "protocols": self.sources.status(),
             "recent_events": recent_events,
+            "fleet": self.fleet_report(&shared_bans,&manual_bans,now),
             "shared_bans": shared_bans,
             "ban_status": {
                 "pull_settings": self.central.pull_settings,
@@ -959,6 +940,7 @@ impl Control {
             .name("rustguard-central".into())
             .spawn(move || {
                 let mut payload = payload;
+                agent_fleet::time_status(&mut payload);
                 let report = || {
                     let mut data = health.report(cfg.sync_secs);
                     if let Some(task) = &time_sync {
@@ -1012,7 +994,10 @@ impl Control {
         if response["ok"] == true {
             self.diagnostic_job = response.get("diagnostic_job").cloned();
         }
-        if response["ok"] == true && let Some(updater) = &mut self.updater {
+        if response["ok"] == true
+            && let Some(updater) = &mut self.updater
+        {
+            updater.hold_schedule(response["fleet"]["hold_update"] == true);
             updater.receive(response["update_job"].as_str());
         }
         let previous = (self.central_state.policy_revision, self.central_state.profile_revision);
@@ -1205,7 +1190,7 @@ impl Control {
             }
         }
         let lists = m.db.lists(now)?;
-        let central_lists = m.db.central_lists(now)?;
+        let central_lists = self.fleet.lists(&m.db, now)?;
         self.central_allow_count = central_lists.allow.len();
         self.central_deny_count = central_lists.deny.len() + central_lists.deny_networks.len();
         let mut trusted = self.trusted.clone();
@@ -1229,6 +1214,12 @@ impl Control {
         } else {
             None
         };
+        let use_central = self.central.enabled && self.central.pull_lists;
+        let fixed_count = trusted.len();
+        if use_central {
+            trusted.extend(self.fleet.pauses(now));
+        }
+        self.fleet.trusted.clone_from(&trusted);
         self.desired = m
             .engine
             .ban_details()
@@ -1239,20 +1230,48 @@ impl Control {
             .copied()
             .filter(|ip| !trusted.iter().any(|net| net.contains(*ip)))
             .collect();
-        self.desired_networks = if self.central.enabled && self.central.pull_lists {
-            central_lists
-                .deny_networks
-                .keys()
-                .copied()
-                .filter(|net| !trusted.iter().any(|allow_net| allow_net.overlaps(net)))
-                .collect()
-        } else {
-            BTreeSet::new()
-        };
+        self.desired_networks.clear();
+        if use_central {
+            for net in central_lists.deny_networks.keys() {
+                // Keep pre-existing gateway, host and permanent trust behaviour.
+                if trusted[..fixed_count].iter().any(|a| a.overlaps(net)) {
+                    continue;
+                }
+                let mut parts = vec![*net];
+                for allow in trusted[fixed_count..].iter().filter(|a| a.overlaps(net)) {
+                    parts = parts
+                        .into_iter()
+                        .flat_map(|part| part.without(*allow))
+                        .collect();
+                }
+                for part in parts {
+                    if part.is_host() {
+                        self.desired.insert(part.base());
+                    } else {
+                        self.desired_networks.insert(part);
+                    }
+                }
+            }
+        }
         self.sources.set_blocked_ips(&self.desired);
         m.engine.set_trusted(trusted);
         self.sources.sync_exclusions(&mut m.engine)?;
         self.reconcile_filters(rescan);
+        // Decide -> durable journal -> backend acknowledgement. Never count
+        // exclusions, observation-only decisions or failed filters as successes.
+        m.pending_filters.retain(|ip, when| {
+            if self.mode != Mode::Enforce || !self.desired.contains(ip) {
+                return false;
+            }
+            if !self.applied_ips.contains(ip) {
+                return true;
+            }
+            let elapsed = when.elapsed().as_millis() as u64;
+            self.filter_latency[0] = self.filter_latency[0].saturating_add(1);
+            self.filter_latency[1] = elapsed;
+            self.filter_latency[2] = self.filter_latency[2].max(elapsed);
+            false
+        });
         self.flush_diagnostics();
         if self.debug && self.last_heartbeat.elapsed() >= Duration::from_secs(300) {
             self.last_heartbeat = Instant::now();
@@ -1305,6 +1324,7 @@ impl Control {
             "desired_count": self.desired.len() + self.desired_networks.len(),
             "firewall_errors": self.errors,
             "firewall_profiles": fw_profiles,
+            "filter_latency": self.filter_latency,
             "wfp_active": self.wfp_active,
             "enforcement": self.enforcement(),
             "wfp_entries": self.wfp.as_ref().map_or(0, |w| w.rule_count()),
@@ -1490,12 +1510,12 @@ impl Control {
             Request::Status => return self.status_json(m),
             Request::Blocked => {
                 let lists = m.db.lists(now)?;
-                let central = m.db.central_lists(now)?;
+                let central = self.fleet.lists(&m.db, now)?;
                 return Ok(self.blocked_json(m, &lists, &central));
             }
             Request::Lists => {
                 let lists = m.db.lists(now)?;
-                let central = m.db.central_lists(now)?;
+                let central = self.fleet.lists(&m.db, now)?;
                 return Ok(self.lists_json(&lists, &central));
             }
             Request::History {
@@ -1515,7 +1535,7 @@ impl Control {
             Request::Snapshot { history_limit } => {
                 ensure!((1..=1000).contains(&history_limit), "invalid limit");
                 let lists = m.db.lists(now)?;
-                let central = m.db.central_lists(now)?;
+                let central = self.fleet.lists(&m.db, now)?;
                 return Ok(json!({
                     "status": self.status_json(m)?,
                     "blocked": self.blocked_json(m, &lists, &central),
@@ -1807,9 +1827,12 @@ impl Control {
                 if (identity_changed || !enabled)
                     && let Some(updater) = &mut self.updater
                 {
+                    updater.hold_schedule(false);
                     updater.receive(None);
                 }
                 if identity_changed {
+                    self.fleet = Default::default();
+                    self.fleet.save(&m.db)?;
                     self.sync_health = Default::default();
                     if let Some(task) = &mut self.time_sync {
                         *task = Default::default();
@@ -2722,6 +2745,7 @@ mod tests {
         let mut m = Monitor::restore(Store::open(std::path::Path::new(":memory:"))?, cfg, 100)?;
         // Simulate acknowledgement without ever constructing the Windows adapter.
         let mut fw = TestFirewall::default();
+        let mut independent = Reconciler::default();
         c.mode = Mode::Enforce;
         c.central.enabled = true;
         let local: IpAddr = "198.51.100.7".parse()?;
@@ -2752,7 +2776,8 @@ mod tests {
             None,
         )?;
         c.update(&mut m, 104, false)?;
-        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert!(independent.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, c.applied_ips);
         assert_eq!(fw.0, BTreeSet::from([local, auto, remote]));
         let snapshot = c.handle(&mut m, 104, Request::Blocked)?;
         let entries = snapshot["details"].as_array().unwrap();
@@ -2777,13 +2802,15 @@ mod tests {
 
         m.db.change(false, false, &local.to_string(), None)?;
         c.update(&mut m, 150, false)?;
-        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert!(independent.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, c.applied_ips);
         assert_eq!(fw.0, BTreeSet::from([local, auto]));
         let (_, outgoing, _) =
             c.shared_ban_page(m.engine.ban_details(), &m.db.lists(150)?.deny, 150);
         assert!(outgoing.is_empty());
         c.update(&mut m, 200, false)?;
-        assert!(c.reconciler.sync(&c.desired, &mut fw).is_empty());
+        assert!(independent.sync(&c.desired, &mut fw).is_empty());
+        assert_eq!(fw.0, c.applied_ips);
         assert_eq!(fw.0, BTreeSet::from([auto]));
         Ok(())
     }

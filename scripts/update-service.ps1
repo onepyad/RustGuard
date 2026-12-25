@@ -9,13 +9,18 @@ $ErrorActionPreference = 'Stop'
 $work = Split-Path -LiteralPath $MyInvocation.MyCommand.Path
 $install = Split-Path -LiteralPath $work
 $target = ''
+$archiveFile = ''
+$actual = ''
+$winCode = ''
 $step = 'start'
 $lock = $null
 $serviceName = 'GuardObserver'
 $project = 'onepyad/RustGuard'
 
 function Write-ProgressFile([string]$Phase, [string]$Reason = '') {
-    [IO.File]::AppendAllText((Join-Path $work 'progress'), "$Phase|$target|$Reason" + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    $fields = "$Phase|$target|$Reason"
+    if ($Phase -eq 'failed') { $fields += "|$archiveFile|$winCode|$actual" }
+    [IO.File]::AppendAllText((Join-Path $work 'progress'), $fields + [Environment]::NewLine, [Text.Encoding]::ASCII)
 }
 
 function Get-ReleaseFile([string]$Url, [string]$Name, [long]$Limit) {
@@ -64,18 +69,65 @@ function Assert-Checksum([string]$Name) {
     } finally { $file.Dispose(); $sha.Dispose() }
 }
 
+function Get-GuardBuild([string]$Path) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $Path
+    $psi.Arguments = '--version'
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+    $psi.WorkingDirectory = $work
+    $process = [Diagnostics.Process]::Start($psi)
+    try {
+        if (!$process.WaitForExit(20000)) {
+            try { $process.Kill() } catch {}
+            $script:winCode = '1460'
+            throw 'launch timeout'
+        }
+        if ($process.ExitCode -ne 0) {
+            $script:winCode = '0x{0:X8}' -f $process.ExitCode
+            throw 'launch exit'
+        }
+        return $process.StandardOutput.ReadToEnd().Trim()
+    } finally { $process.Dispose() }
+}
+
 function Expand-Release([string]$Name, [string[]]$Files) {
+    $script:archiveFile = $Name
+    $script:winCode = ''
+    $script:actual = ''
+    $script:step = 'zip_library'
     Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $script:step = 'zip_open'
     $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path $work $Name))
     try {
         foreach ($file in $Files) {
+            $script:archiveFile = $file
+            $script:step = 'zip_entry'
             $entry = $zip.GetEntry($file)
-            if (!$entry -or $entry.Length -le 0 -or $entry.Length -gt 100MB) { throw 'archive' }
+            if (!$entry -or $entry.Length -le 0 -or $entry.Length -gt 100MB) { throw 'entry' }
+            $script:step = 'zip_extract'
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $work $file))
         }
     } finally { $zip.Dispose() }
-    $version = & (Join-Path $work 'guard-core.exe') --version
-    if ($LASTEXITCODE -ne 0 -or $version -cne "guard-core $target") { throw 'version' }
+    $script:archiveFile = 'guard-core.exe'
+    $script:step = 'zip_launch'
+    $version = Get-GuardBuild (Join-Path $work 'guard-core.exe')
+    $script:step = 'zip_version'
+    if ($version -cmatch '^guard-core ([0-9]{1,10}\.[0-9]{1,10}\.[0-9]{1,10})$') {
+        $script:actual = $Matches[1]
+    }
+    if ($version -cne "guard-core $target") { throw 'version' }
+    $script:archiveFile = ''
+}
+
+function Get-WindowsFailure($Failure) {
+    $e = $Failure.Exception.GetBaseException()
+    if ($e -is [ComponentModel.Win32Exception]) { return $e.NativeErrorCode.ToString() }
+    if ($e -is [IO.IOException] -or $e -is [UnauthorizedAccessException] -or $e -is [System.Security.SecurityException]) {
+        return ('0x{0:X8}' -f $e.HResult)
+    }
+    return ''
 }
 
 function Stop-Guard {
@@ -227,6 +279,7 @@ try {
     Install-Release $files
     Write-ProgressFile 'updated'
 } catch {
+    if (!$winCode) { $winCode = Get-WindowsFailure $_ }
     Write-ProgressFile 'failed' $step
     exit 1
 } finally {

@@ -83,6 +83,32 @@ impl Network {
         }
     }
 
+    /// Return the disjoint prefixes of this network outside a trusted subnetwork.
+    /// The number of fragments is bounded by the address width.
+    pub fn without(self, exception: Network) -> Vec<Self> {
+        if !self.overlaps(&exception) {
+            return vec![self];
+        }
+        if exception.prefix <= self.prefix {
+            return vec![];
+        }
+        let mut out = Vec::with_capacity((exception.prefix - self.prefix) as usize);
+        for prefix in self.prefix + 1..=exception.prefix {
+            let base = match exception.base {
+                IpAddr::V4(ip) => IpAddr::V4(
+                    ((u32::from(ip) & (u32::MAX << (32 - prefix))) ^ (1u32 << (32 - prefix)))
+                        .into(),
+                ),
+                IpAddr::V6(ip) => IpAddr::V6(
+                    ((u128::from(ip) & (u128::MAX << (128 - prefix))) ^ (1u128 << (128 - prefix)))
+                        .into(),
+                ),
+            };
+            out.push(Self { base, prefix });
+        }
+        out
+    }
+
     /// Returns `true` if `self` and `other` share at least one IP address.
     pub fn overlaps(&self, other: &Network) -> bool {
         self.contains(other.base) || other.contains(self.base)
@@ -197,5 +223,30 @@ mod tests {
         ] {
             assert!(value.parse::<Network>().is_err(), "{value}");
         }
+    }
+}
+
+#[test]
+fn exception_does_not_exempt_neighbours() {
+    for (cidr, host, neighbour, size) in [
+        ("203.0.113.0/24", "203.0.113.42", "203.0.113.43", 8),
+        ("2001:db8::/64", "2001:db8::1", "2001:db8::2", 64),
+    ] {
+        let prefix: Network = cidr.parse().unwrap();
+        let host = host.parse().unwrap();
+        let parts = prefix.without(Network::from_ip(host));
+        assert_eq!(parts.len(), size);
+        assert!(
+            parts
+                .iter()
+                .all(|n| !n.contains(host) && prefix.contains(n.base()))
+        );
+        assert_eq!(
+            parts
+                .iter()
+                .filter(|n| n.contains(neighbour.parse().unwrap()))
+                .count(),
+            1
+        );
     }
 }

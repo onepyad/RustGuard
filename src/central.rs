@@ -335,7 +335,11 @@ pub fn send_sync(cfg: &CentralConfig, body: Vec<u8>, gzip: bool) -> Result<(Valu
         bail!("central server returned HTTP {status_code}: {snippet}");
     }
 
-    let resp = serde_json::from_slice(&resp_bytes).context("parse central server JSON response")?;
+    let mut resp: Value =
+        serde_json::from_slice(&resp_bytes).context("parse central server JSON response")?;
+    if resp["fleet"].is_object() {
+        resp["_wire_bytes"] = Value::from(resp_bytes.len());
+    }
     let sample = crate::sync_health::Sample::measure(start_ms, end_ms, elapsed, &resp);
     Ok((resp, sample))
 }

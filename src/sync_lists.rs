@@ -38,3 +38,66 @@ pub struct Enforcement {
     pub last_error: Option<String>,
     pub last_error_at: Option<u64>,
 }
+
+/// A full transfer consists of ordered pieces of one immutable effective list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Continuation {
+    pub key: String,
+    pub revision: u64,
+    pub offset: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Page {
+    pub offset: usize,
+    pub total: usize,
+    pub items: Snapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Probe {
+    pub id: String,
+    pub ip: std::net::IpAddr,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProbeResult {
+    pub id: String,
+    pub ip: std::net::IpAddr,
+    pub state: String,
+    pub via: Option<String>,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FleetReport {
+    pub page: Option<Continuation>,
+    pub leases: BTreeMap<String, u64>,
+    pub probe: Option<ProbeResult>,
+    pub effective: serde_json::Value,
+    pub time_source: Option<String>,
+    pub last_time_sync: Option<String>,
+    pub filter_latency: [u64; 3],
+    pub start_times: Option<[u64; 3]>,
+    pub transfer_bytes: usize,
+    pub transfer_kind: String,
+    pub last_change: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct FleetReply {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub page: Option<Page>,
+    #[serde(default)]
+    pub hold_update: bool,
+    pub pauses: BTreeMap<std::net::IpAddr, u64>,
+    pub probe: Option<Probe>,
+    pub reason: String,
+}
+
+impl Snapshot {
+    pub fn count(&self) -> usize {
+        self.allow.len() + self.deny.len() + self.deny_networks.len()
+    }
+}
